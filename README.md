@@ -19,7 +19,7 @@ A Go Discord bot that exposes itself as a native **Spotify Connect** device (`go
 
 1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and create an application.
 2. Under **Bot**, copy the **Token** (no privileged gateway intents are needed; the bot only uses `Guilds` and `GuildVoiceStates`).
-3. Under **OAuth2 → URL Generator**, select scopes `bot` and `applications.commands`, and grant permissions `Connect` and `Speak` (plus `View Channels`). Invite the bot to your server(s).
+3. Under **OAuth2 → URL Generator**, select scopes `bot` and `applications.commands`, and grant permissions `Connect` and `Speak` (plus `View Channels`). Alternatively, start the container first and click the `invite_url` printed in `docker compose logs` (or run `/invite` inside an existing server).
 
 ### 2. Configure `.env`
 
@@ -55,3 +55,4 @@ Open the printed `https://accounts.spotify.com/pair` (or `spotify.com/pair`) lin
 | `/leave` | Leave the voice channel and pause Spotify playback |
 | `/volume <percent>` | Set Spotify playback volume (`0–100`) |
 | `/status` | Show Spotify pairing prompt (if unauthenticated) or current device, track, volume, and voice state |
+| `/invite` | Show the Discord OAuth2 link to add the bot to another server |

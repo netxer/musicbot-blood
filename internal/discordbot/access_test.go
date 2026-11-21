@@ -59,3 +59,11 @@ func TestAccessControl_MemberAndForceTakeover(t *testing.T) {
 		t.Fatal("explicitly allowed user should be permitted force takeover")
 	}
 }
+
+func TestInviteURL(t *testing.T) {
+	got := InviteURL(snowflake.ID(123456789012345678))
+	want := "https://discord.com/oauth2/authorize?client_id=123456789012345678&permissions=3146752&integration_type=0&scope=bot%20applications.commands"
+	if got != want {
+		t.Fatalf("InviteURL() = %q, want %q", got, want)
+	}
+}

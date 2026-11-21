@@ -27,7 +27,17 @@ const (
 	spotifyCallTimeout  = 5 * time.Second
 	spotifyGreenColor   = 0x1DB954
 	amberAlertColor     = 0xF59E0B
+	invitePermissions   = discord.PermissionViewChannel | discord.PermissionConnect | discord.PermissionSpeak
 )
+
+// InviteURL returns the Discord OAuth2 URL to add the bot with voice permissions to a server.
+func InviteURL(appID snowflake.ID) string {
+	return fmt.Sprintf(
+		"https://discord.com/oauth2/authorize?client_id=%s&permissions=%d&integration_type=0&scope=bot%%20applications.commands",
+		appID,
+		uint64(invitePermissions),
+	)
+}
 
 // AudioProviderFactory supplies fresh OpusFrameProvider instances for voice connections.
 type AudioProviderFactory interface {
@@ -94,7 +104,13 @@ func (b *Bot) Start(ctx context.Context) error {
 	if err := b.registerCommands(); err != nil {
 		return fmt.Errorf("register slash commands: %w", err)
 	}
+	b.log.Info("add bot to a Discord server", slog.String("invite_url", b.InviteURL()))
 	return nil
+}
+
+// InviteURL returns the OAuth2 invite link for this bot's Discord application ID.
+func (b *Bot) InviteURL() string {
+	return InviteURL(b.client.ApplicationID)
 }
 
 // Close disconnects any active voice session, pauses Spotify, and closes the Discord client.
@@ -141,6 +157,10 @@ func (b *Bot) registerCommands() error {
 		discord.SlashCommandCreate{
 			Name:        "status",
 			Description: "Show Spotify Connect, current track, and voice connection status",
+		},
+		discord.SlashCommandCreate{
+			Name:        "invite",
+			Description: "Get the link to add this bot to a Discord server",
 		},
 	}
 
@@ -193,6 +213,8 @@ func (b *Bot) onApplicationCommand(e *events.ApplicationCommandInteractionCreate
 		go b.handleVolume(e, guildID, userID, roleIDs)
 	case "status":
 		go b.handleStatus(e, guildID, userID, roleIDs)
+	case "invite":
+		go b.handleInvite(e, userID, roleIDs)
 	}
 }
 
@@ -480,6 +502,23 @@ func (b *Bot) handleStatus(
 	}); err != nil {
 		b.log.Warn("failed to update /status response", slog.Any("err", err))
 	}
+}
+
+func (b *Bot) handleInvite(
+	e *events.ApplicationCommandInteractionCreate,
+	userID snowflake.ID,
+	roleIDs []snowflake.ID,
+) {
+	if !b.access.IsMemberAuthorized(userID, roleIDs) {
+		b.replyEphemeral(e, "You are not authorized to control this bot.")
+		return
+	}
+
+	msg := fmt.Sprintf("Use this link to add the bot to a Discord server:\n%s", b.InviteURL())
+	if len(b.cfg.GuildIDs) > 0 {
+		msg += "\n\nNote: `GUILD_IDS` is currently set, so add the new server ID to `GUILD_IDS` (or clear `GUILD_IDS`) for commands to work there."
+	}
+	b.replyEphemeral(e, msg)
 }
 
 func (b *Bot) onVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
