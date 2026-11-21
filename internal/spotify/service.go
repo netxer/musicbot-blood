@@ -15,7 +15,7 @@ import (
 	"musicbot/internal/config"
 )
 
-const audioCacheSizeLimitBytes = 256 * 1024 * 1024 // 256 MiB
+const audioCacheSizeLimitBytes = 128 * 1024 * 1024 // 128 MiB per user
 
 // Service wraps go-librespot's embedded daemon.App using device_auth and pipe output.
 type Service struct {
@@ -25,23 +25,23 @@ type Service struct {
 	log        *slog.Logger
 }
 
-// NewService constructs the embedded Spotify Connect receiver.
-func NewService(cfg *config.Config, log *slog.Logger) (*Service, error) {
+// newUserService constructs an embedded Spotify Connect receiver for one user session.
+func newUserService(cfg *config.Config, statePath, cacheDir, pipePath string, log *slog.Logger) (*Service, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create data directory %q: %w", cfg.DataDir, err)
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+		return nil, fmt.Errorf("create user state directory: %w", err)
 	}
 
-	store := NewFileStateStore(filepath.Join(cfg.DataDir, "state.json"))
+	store := NewFileStateStore(statePath)
 	bridge := NewBridge(log)
 
 	dCfg := &daemon.Config{
 		DeviceName:                   cfg.SpotifyDeviceName,
 		DeviceType:                   cfg.SpotifyDeviceType,
 		AudioBackend:                 "pipe",
-		AudioOutputPipe:              cfg.AudioPipePath,
+		AudioOutputPipe:              pipePath,
 		AudioOutputPipeFormat:        "s16le",
 		AudioOutputPipeWaitForReader: false,
 		Bitrate:                      cfg.SpotifyBitrate,
@@ -54,7 +54,7 @@ func NewService(cfg *config.Config, log *slog.Logger) (*Service, error) {
 		},
 		Cache: daemon.CacheConfig{
 			Enabled:   true,
-			Dir:       filepath.Join(cfg.DataDir, "cache"),
+			Dir:       cacheDir,
 			SizeLimit: audioCacheSizeLimitBytes,
 		},
 		Metadata: daemon.MetadataConfig{
@@ -80,6 +80,16 @@ func NewService(cfg *config.Config, log *slog.Logger) (*Service, error) {
 		deviceName: cfg.SpotifyDeviceName,
 		log:        log,
 	}, nil
+}
+
+// Ready is closed once Spotify Connect playback is ready.
+func (s *Service) Ready() <-chan struct{} {
+	return s.bridge.Ready()
+}
+
+// AuthRequired is closed if stored credentials failed and device_auth was prompted.
+func (s *Service) AuthRequired() <-chan struct{} {
+	return s.bridge.AuthRequired()
 }
 
 // Run blocks while serving the Spotify Connect session until ctx is cancelled or a fatal error occurs.

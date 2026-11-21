@@ -22,6 +22,12 @@ type Bridge struct {
 	requests chan daemon.ApiRequest
 	authCode atomic.Pointer[daemon.ApiDeviceAuth]
 
+	readyCh   chan struct{}
+	readyOnce sync.Once
+
+	authReqCh   chan struct{}
+	authReqOnce sync.Once
+
 	done      chan struct{}
 	closeOnce sync.Once
 }
@@ -32,9 +38,11 @@ func NewBridge(log *slog.Logger) *Bridge {
 		log = slog.Default()
 	}
 	return &Bridge{
-		log:      log.With("component", "spotify-bridge"),
-		requests: make(chan daemon.ApiRequest, 16),
-		done:     make(chan struct{}),
+		log:       log.With("component", "spotify-bridge"),
+		requests:  make(chan daemon.ApiRequest, 16),
+		readyCh:   make(chan struct{}),
+		authReqCh: make(chan struct{}),
+		done:      make(chan struct{}),
 	}
 }
 
@@ -44,12 +52,14 @@ func (b *Bridge) Emit(ev *daemon.ApiEvent) {
 		return
 	}
 	switch ev.Type {
+	case daemon.ApiEventTypePlaybackReady:
+		b.readyOnce.Do(func() { close(b.readyCh) })
+		b.log.Info("spotify player event", slog.String("event", string(ev.Type)))
 	case daemon.ApiEventTypeActive,
 		daemon.ApiEventTypeInactive,
 		daemon.ApiEventTypePlaying,
 		daemon.ApiEventTypePaused,
-		daemon.ApiEventTypeStopped,
-		daemon.ApiEventTypePlaybackReady:
+		daemon.ApiEventTypeStopped:
 		b.log.Info("spotify player event", slog.String("event", string(ev.Type)))
 	case daemon.ApiEventTypePlaybackError:
 		b.log.Warn("spotify playback error", slog.Any("data", ev.Data))
@@ -70,12 +80,23 @@ func (b *Bridge) SetAuthCode(auth *daemon.ApiDeviceAuth) {
 		b.log.Info("spotify device pairing code cleared (authenticated)")
 		return
 	}
+	b.authReqOnce.Do(func() { close(b.authReqCh) })
 	b.log.Warn(
 		"Spotify login required: visit pairing URL and enter code (or run /status in Discord)",
 		slog.String("url", auth.Url),
 		slog.String("code", auth.Code),
 		slog.Time("expires_at", auth.ExpiresAt),
 	)
+}
+
+// Ready is closed once go-librespot emits ApiEventTypePlaybackReady.
+func (b *Bridge) Ready() <-chan struct{} {
+	return b.readyCh
+}
+
+// AuthRequired is closed if go-librespot requests interactive/device authentication.
+func (b *Bridge) AuthRequired() <-chan struct{} {
+	return b.authReqCh
 }
 
 // AuthCode returns the pending Device Auth payload, or nil if authenticated/idle.

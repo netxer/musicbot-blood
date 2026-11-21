@@ -2,10 +2,22 @@ package spotify
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	"github.com/disgoorg/disgo/voice"
 )
 
-// Controller abstracts the embedded Spotify Connect receiver for the Discord bot layer.
+var (
+	// ErrAlreadyLinked indicates the Discord user already has saved Spotify credentials.
+	ErrAlreadyLinked = errors.New("spotify account already linked")
+	// ErrNotLinked indicates the Discord user has not linked a Spotify account yet.
+	ErrNotLinked = errors.New("spotify account not linked")
+	// ErrAuthExpired indicates saved Spotify credentials were rejected or expired.
+	ErrAuthExpired = errors.New("spotify credentials expired or revoked")
+)
+
+// Controller abstracts playback control and status for an active Spotify Connect session.
 type Controller interface {
 	Status(ctx context.Context) (*Status, error)
 	AuthPrompt() *AuthPrompt
@@ -13,6 +25,36 @@ type Controller interface {
 	Resume(ctx context.Context) error
 	SetVolume(ctx context.Context, percent int) error
 	DeviceName() string
+}
+
+// Session represents an active on-demand per-user Spotify Connect session + audio pipeline.
+type Session interface {
+	Controller
+	NewFrameProvider() voice.OpusFrameProvider
+	Close(ctx context.Context) error
+}
+
+// LinkStatus describes whether a Discord user has linked a Spotify account.
+type LinkStatus struct {
+	Linked   bool
+	Username string
+	Pending  bool
+}
+
+// LinkResult holds an active Device Auth pairing prompt and a completion handle.
+type LinkResult struct {
+	Prompt *AuthPrompt
+	Done   <-chan struct{}
+	Result func() (username string, err error)
+}
+
+// Manager coordinates per-user Spotify linking (/link, /unlink) and on-demand streaming sessions.
+type Manager interface {
+	LinkStatus(userID string) (LinkStatus, error)
+	StartLink(ctx context.Context, userID string) (*LinkResult, error)
+	Unlink(userID string) error
+	StartSession(ctx context.Context, userID, sessionKey string) (Session, error)
+	Close() error
 }
 
 // AuthPrompt holds pending Spotify Device Authorization pairing details.

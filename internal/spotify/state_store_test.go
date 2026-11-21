@@ -61,3 +61,54 @@ func TestFileStateStore_LoadMissingAndRoundTrip(t *testing.T) {
 		t.Fatalf("LastVolume after overwrite = %v, want %d", reloaded.LastVolume, vol2)
 	}
 }
+
+func TestUserStore_ValidateAndLinkLifecycle(t *testing.T) {
+	if err := validateUserID("../etc"); err == nil {
+		t.Fatal("expected path traversal user ID to fail")
+	}
+	if err := validateUserID(""); err == nil {
+		t.Fatal("expected empty user ID to fail")
+	}
+	if err := validateUserID("123456789012345678"); err != nil {
+		t.Fatalf("unexpected error for valid snowflake: %v", err)
+	}
+
+	dataDir := t.TempDir()
+	userID := "123456789012345678"
+
+	st, err := readLinkStatusFromDisk(dataDir, userID)
+	if err != nil {
+		t.Fatalf("readLinkStatusFromDisk unlinked: %v", err)
+	}
+	if st.Linked || st.Username != "" {
+		t.Fatalf("expected unlinked status, got %+v", st)
+	}
+
+	store := NewFileStateStore(userStatePath(dataDir, userID))
+	saved := &librespot.AppState{DeviceId: "abcdef"}
+	saved.Credentials.Username = "bob"
+	saved.Credentials.Data = []byte("token-bytes")
+	if err := store.Save(saved); err != nil {
+		t.Fatalf("Save user state: %v", err)
+	}
+
+	st, err = readLinkStatusFromDisk(dataDir, userID)
+	if err != nil {
+		t.Fatalf("readLinkStatusFromDisk linked: %v", err)
+	}
+	if !st.Linked || st.Username != "bob" {
+		t.Fatalf("expected linked bob, got %+v", st)
+	}
+
+	if err := deleteUserData(dataDir, userID); err != nil {
+		t.Fatalf("deleteUserData: %v", err)
+	}
+
+	st, err = readLinkStatusFromDisk(dataDir, userID)
+	if err != nil {
+		t.Fatalf("readLinkStatusFromDisk after unlink: %v", err)
+	}
+	if st.Linked {
+		t.Fatalf("expected unlinked after deleteUserData, got %+v", st)
+	}
+}

@@ -42,8 +42,8 @@ func TestLoadFromLookup_Defaults(t *testing.T) {
 	if cfg.DataDir != "/data" {
 		t.Fatalf("DataDir = %q", cfg.DataDir)
 	}
-	if cfg.AudioPipePath != "/tmp/musicbot-spotify.fifo" {
-		t.Fatalf("AudioPipePath = %q", cfg.AudioPipePath)
+	if cfg.AudioPipeDir != "/tmp" {
+		t.Fatalf("AudioPipeDir = %q", cfg.AudioPipeDir)
 	}
 	if cfg.LogLevel != slog.LevelInfo {
 		t.Fatalf("LogLevel = %v", cfg.LogLevel)
@@ -111,6 +111,21 @@ func TestLoadFromLookup_AllowListsAndSettings(t *testing.T) {
 	}
 	if cfg.LogLevel != slog.LevelDebug {
 		t.Fatalf("unexpected log level: %v", cfg.LogLevel)
+	}
+	if cfg.AudioPipeDir != "/tmp" {
+		t.Fatalf("AudioPipeDir fallback from AUDIO_PIPE_PATH = %q, want /tmp", cfg.AudioPipeDir)
+	}
+
+	cfg2, err := LoadFromLookup(mapLookup(map[string]string{
+		"DISCORD_TOKEN":   "tok",
+		"AUDIO_PIPE_DIR":  "/run/pipes",
+		"AUDIO_PIPE_PATH": "/tmp/custom.fifo",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg2.AudioPipeDir != "/run/pipes" {
+		t.Fatalf("expected AUDIO_PIPE_DIR to take precedence, got %q", cfg2.AudioPipeDir)
 	}
 }
 

@@ -2,6 +2,7 @@ package discordbot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -23,11 +24,12 @@ import (
 )
 
 const (
-	voiceConnectTimeout = 15 * time.Second
-	spotifyCallTimeout  = 5 * time.Second
-	spotifyGreenColor   = 0x1DB954
-	amberAlertColor     = 0xF59E0B
-	invitePermissions   = discord.PermissionViewChannel | discord.PermissionConnect | discord.PermissionSpeak
+	voiceConnectTimeout  = 15 * time.Second
+	spotifyCallTimeout   = 5 * time.Second
+	spotifyStartTimeout  = 20 * time.Second
+	spotifyLinkTimeout   = 20 * time.Second
+	spotifyGreenColor    = 0x1DB954
+	invitePermissions    = discord.PermissionViewChannel | discord.PermissionConnect | discord.PermissionSpeak
 )
 
 // InviteURL returns the Discord OAuth2 URL to add the bot with voice permissions to a server.
@@ -39,40 +41,29 @@ func InviteURL(appID snowflake.ID) string {
 	)
 }
 
-// AudioProviderFactory supplies fresh OpusFrameProvider instances for voice connections.
-type AudioProviderFactory interface {
-	NewFrameProvider() voice.OpusFrameProvider
-}
-
-// Bot manages the Discord gateway, slash commands, voice connections, and Spotify session lock.
+// Bot manages the Discord gateway, slash commands, per-server voice connections, and Spotify sessions.
 type Bot struct {
-	cfg     *config.Config
-	access  *AccessControl
-	spotify spotify.Controller
-	audio   AudioProviderFactory
-	log     *slog.Logger
-	client  *bot.Client
+	cfg      *config.Config
+	access   *AccessControl
+	spotify  spotify.Manager
+	log      *slog.Logger
+	client   *bot.Client
+	sessions *sessionRegistry
 
-	opMu sync.Mutex // serializes voice join/leave/auto-leave transitions
-
-	stateMu         sync.Mutex
-	activeGuildID   snowflake.ID
-	activeChannelID snowflake.ID
-	activeConn      voice.Conn
-	activeProvider  voice.OpusFrameProvider
+	opMu sync.Mutex // serializes voice/Spotify session lifecycle transitions
 }
 
 // New creates a configured DisGo bot with DAVE E2EE voice support and caches enabled.
-func New(cfg *config.Config, sp spotify.Controller, audioFactory AudioProviderFactory, log *slog.Logger) (*Bot, error) {
+func New(cfg *config.Config, spManager spotify.Manager, log *slog.Logger) (*Bot, error) {
 	if log == nil {
 		log = slog.Default()
 	}
 	b := &Bot{
-		cfg:     cfg,
-		access:  NewAccessControl(cfg.GuildIDs, cfg.AllowedUserIDs, cfg.AllowedRoleIDs),
-		spotify: sp,
-		audio:   audioFactory,
-		log:     log.With("component", "discordbot"),
+		cfg:      cfg,
+		access:   NewAccessControl(cfg.GuildIDs, cfg.AllowedUserIDs, cfg.AllowedRoleIDs),
+		spotify:  spManager,
+		log:      log.With("component", "discordbot"),
+		sessions: newSessionRegistry(),
 	}
 
 	client, err := disgo.New(cfg.DiscordToken,
@@ -113,12 +104,14 @@ func (b *Bot) InviteURL() string {
 	return InviteURL(b.client.ApplicationID)
 }
 
-// Close disconnects any active voice session, pauses Spotify, and closes the Discord client.
+// Close disconnects all active server voice/Spotify sessions and closes the Discord client.
 func (b *Bot) Close(ctx context.Context) {
-	conn, provider := b.clearActiveSession()
-	if conn != nil || provider != nil {
-		b.finishDisconnect(ctx, conn, provider, "bot shutting down")
+	b.opMu.Lock()
+	for _, sess := range b.sessions.PopAll() {
+		b.teardownSession(ctx, sess, "bot shutting down")
 	}
+	b.opMu.Unlock()
+
 	b.client.Close(ctx)
 }
 
@@ -127,23 +120,31 @@ func (b *Bot) registerCommands() error {
 	maxVol := 100
 	commands := []discord.ApplicationCommandCreate{
 		discord.SlashCommandCreate{
+			Name:        "link",
+			Description: "Get a private link to connect your personal Spotify account",
+		},
+		discord.SlashCommandCreate{
+			Name:        "unlink",
+			Description: "Disconnect and delete your saved Spotify account credentials",
+		},
+		discord.SlashCommandCreate{
 			Name:        "join",
-			Description: "Join your voice channel and stream Spotify Connect audio",
+			Description: "Join your voice channel using your linked Spotify account",
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionBool{
 					Name:        "force",
-					Description: "Move the bot here even if it is active in another server",
+					Description: "Switch this server's Spotify host or move your active stream from another server",
 					Required:    false,
 				},
 			},
 		},
 		discord.SlashCommandCreate{
 			Name:        "leave",
-			Description: "Leave the voice channel and pause Spotify playback",
+			Description: "Leave this server's voice channel and disconnect Spotify",
 		},
 		discord.SlashCommandCreate{
 			Name:        "volume",
-			Description: "Set Spotify Connect playback volume (0-100%)",
+			Description: "Set Spotify playback volume for this server (0-100%)",
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionInt{
 					Name:        "percent",
@@ -156,7 +157,7 @@ func (b *Bot) registerCommands() error {
 		},
 		discord.SlashCommandCreate{
 			Name:        "status",
-			Description: "Show Spotify Connect, current track, and voice connection status",
+			Description: "Show this server's playback status and your Spotify link status",
 		},
 		discord.SlashCommandCreate{
 			Name:        "invite",
@@ -205,6 +206,10 @@ func (b *Bot) onApplicationCommand(e *events.ApplicationCommandInteractionCreate
 	userID := e.User().ID
 
 	switch e.SlashCommandInteractionData().CommandName() {
+	case "link":
+		go b.handleLink(e, userID, roleIDs)
+	case "unlink":
+		go b.handleUnlink(e, userID, roleIDs)
 	case "join":
 		go b.handleJoin(e, guildID, userID, roleIDs, perms)
 	case "leave":
@@ -212,10 +217,116 @@ func (b *Bot) onApplicationCommand(e *events.ApplicationCommandInteractionCreate
 	case "volume":
 		go b.handleVolume(e, guildID, userID, roleIDs)
 	case "status":
-		go b.handleStatus(e, guildID, userID, roleIDs)
+		go b.handleStatus(e, guildID, userID)
 	case "invite":
 		go b.handleInvite(e, userID, roleIDs)
 	}
+}
+
+func (b *Bot) handleLink(
+	e *events.ApplicationCommandInteractionCreate,
+	userID snowflake.ID,
+	roleIDs []snowflake.ID,
+) {
+	if !b.access.IsMemberAuthorized(userID, roleIDs) {
+		b.replyEphemeral(e, "You are not authorized to control this bot.")
+		return
+	}
+
+	if err := e.DeferCreateMessage(true); err != nil {
+		b.log.Warn("failed to defer /link interaction", slog.Any("err", err))
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), spotifyLinkTimeout)
+	defer cancel()
+
+	res, err := b.spotify.StartLink(ctx, userID.String())
+	if err != nil {
+		if errors.Is(err, spotify.ErrAlreadyLinked) {
+			b.updateDeferredText(e, "Your Spotify account is already linked. Run `/join` in a voice channel to listen, or `/unlink` to switch accounts.")
+			return
+		}
+		b.updateDeferredText(e, fmt.Sprintf("Could not start Spotify linking: %v", err))
+		return
+	}
+
+	if res.Prompt == nil {
+		go b.watchLinkCompletion(e.Token(), res)
+		b.updateDeferredText(e, "Completing Spotify login...")
+		return
+	}
+
+	embed := discord.Embed{
+		Title: "Link Your Spotify Account",
+		Description: fmt.Sprintf(
+			"Open **%s** and enter code **`%s`**.\nExpires <t:%d:R>.\n\nOnly you can see this message.",
+			res.Prompt.URL,
+			res.Prompt.Code,
+			res.Prompt.ExpiresAt.Unix(),
+		),
+		Color: spotifyGreenColor,
+	}
+	if _, err := b.client.Rest.UpdateInteractionResponse(b.client.ApplicationID, e.Token(), discord.MessageUpdate{
+		Embeds: &[]discord.Embed{embed},
+	}); err != nil {
+		b.log.Warn("failed to update /link prompt", slog.Any("err", err))
+	}
+
+	go b.watchLinkCompletion(e.Token(), res)
+}
+
+func (b *Bot) watchLinkCompletion(interactionToken string, res *spotify.LinkResult) {
+	<-res.Done
+	username, err := res.Result()
+
+	var msg string
+	if err == nil {
+		msg = fmt.Sprintf("Spotify account linked (**%s**)! Join a voice channel and run `/join` to start listening.", username)
+	} else if errors.Is(err, context.Canceled) {
+		return
+	} else {
+		msg = fmt.Sprintf("Spotify pairing did not complete: %v\nRun `/link` again to get a new code.", err)
+	}
+
+	emptyEmbeds := []discord.Embed{}
+	if _, editErr := b.client.Rest.UpdateInteractionResponse(b.client.ApplicationID, interactionToken, discord.MessageUpdate{
+		Content: &msg,
+		Embeds:  &emptyEmbeds,
+	}); editErr != nil {
+		b.log.Debug("could not update ephemeral /link completion message", slog.Any("err", editErr))
+	}
+}
+
+func (b *Bot) handleUnlink(
+	e *events.ApplicationCommandInteractionCreate,
+	userID snowflake.ID,
+	roleIDs []snowflake.ID,
+) {
+	if !b.access.IsMemberAuthorized(userID, roleIDs) {
+		b.replyEphemeral(e, "You are not authorized to control this bot.")
+		return
+	}
+
+	if err := e.DeferCreateMessage(true); err != nil {
+		b.log.Warn("failed to defer /unlink interaction", slog.Any("err", err))
+		return
+	}
+
+	b.opMu.Lock()
+	defer b.opMu.Unlock()
+
+	if sess, ok := b.sessions.PopByUser(userID); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
+		b.teardownSession(ctx, sess, "user ran /unlink")
+		cancel()
+	}
+
+	if err := b.spotify.Unlink(userID.String()); err != nil {
+		b.updateDeferredText(e, fmt.Sprintf("Failed to unlink Spotify account: %v", err))
+		return
+	}
+	b.updateDeferredText(e, "Your Spotify account has been unlinked and your saved credentials were deleted. Run `/link` anytime to reconnect.")
 }
 
 func (b *Bot) handleJoin(
@@ -235,22 +346,39 @@ func (b *Bot) handleJoin(
 		return
 	}
 	targetChannelID := *vs.ChannelID
-	force := e.SlashCommandInteractionData().Bool("force")
 
-	activeGuild, activeChannel := b.activeLocation()
-	if activeGuild == guildID && activeChannel == targetChannelID {
-		b.replyEphemeral(e, fmt.Sprintf("Already connected to <#%s>.", targetChannelID))
+	ls, err := b.spotify.LinkStatus(userID.String())
+	if err != nil {
+		b.replyEphemeral(e, fmt.Sprintf("Could not check your Spotify link status: %v", err))
 		return
 	}
-	if activeGuild != 0 && activeGuild != guildID {
-		if !force {
-			b.replyEphemeral(e, "I'm currently active in another server. Wait until that session ends, or run `/join force:true` to move me here.")
+	if !ls.Linked {
+		b.replyEphemeral(e, "You haven't linked Spotify yet. Run `/link` first to connect your Spotify Premium account.")
+		return
+	}
+
+	force := e.SlashCommandInteractionData().Bool("force")
+
+	if guildSess, hasGuild := b.sessions.GetByGuild(guildID); hasGuild {
+		if guildSess.ownerUserID == userID && guildSess.channelID == targetChannelID {
+			b.replyEphemeral(e, fmt.Sprintf("Already connected to <#%s>.", targetChannelID))
 			return
 		}
-		if !b.access.CanForceTakeover(userID, roleIDs, perms) {
-			b.replyEphemeral(e, "You don't have permission to force-move the bot from another server.")
-			return
+		if guildSess.ownerUserID != userID {
+			if !force {
+				b.replyEphemeral(e, fmt.Sprintf("This server already has an active Spotify session hosted by <@%s>. Wait until it ends, or run `/join force:true` to switch to your Spotify account.", guildSess.ownerUserID))
+				return
+			}
+			if !b.access.CanForceTakeover(userID, roleIDs, perms) {
+				b.replyEphemeral(e, "You don't have permission to force-switch another user's session.")
+				return
+			}
 		}
+	}
+
+	if userSess, hasUser := b.sessions.GetByUser(userID); hasUser && userSess.guildID != guildID && !force {
+		b.replyEphemeral(e, "Your Spotify account is already streaming in another server. Run `/leave` there first, or run `/join force:true` to move your stream here.")
+		return
 	}
 
 	if err := e.DeferCreateMessage(false); err != nil {
@@ -261,56 +389,106 @@ func (b *Bot) handleJoin(
 	b.opMu.Lock()
 	defer b.opMu.Unlock()
 
-	// Re-check session lock under opMu in case another /join completed while waiting.
-	activeGuild, activeChannel = b.activeLocation()
-	if activeGuild == guildID && activeChannel == targetChannelID {
-		b.updateDeferredText(e, fmt.Sprintf("Already connected to <#%s>.", targetChannelID))
-		return
-	}
-	if activeGuild != 0 && activeGuild != guildID && !force {
-		b.updateDeferredText(e, "I'm currently active in another server. Wait until that session ends, or run `/join force:true` to move me here.")
+	ls, err = b.spotify.LinkStatus(userID.String())
+	if err != nil || !ls.Linked {
+		b.updateDeferredText(e, "You haven't linked Spotify yet. Run `/link` first to connect your Spotify Premium account.")
 		return
 	}
 
-	if oldConn, oldProvider := b.clearActiveSession(); oldConn != nil || oldProvider != nil {
-		if oldProvider != nil {
-			oldProvider.Close()
+	guildSess, hasGuild := b.sessions.GetByGuild(guildID)
+	if hasGuild && guildSess.ownerUserID == userID {
+		if guildSess.channelID == targetChannelID {
+			b.updateDeferredText(e, fmt.Sprintf("Already connected to <#%s>.", targetChannelID))
+			return
 		}
-		if oldConn != nil {
+		connectCtx, cancel := context.WithTimeout(context.Background(), voiceConnectTimeout)
+		err := guildSess.conn.Open(connectCtx, targetChannelID, false, true)
+		cancel()
+		if err != nil {
+			b.updateDeferredText(e, fmt.Sprintf("Failed to move to <#%s>: %v", targetChannelID, err))
+			return
+		}
+		b.sessions.UpdateChannel(guildID, targetChannelID)
+		b.updateDeferredText(e, fmt.Sprintf("Moved to <#%s>.", targetChannelID))
+		return
+	}
+
+	if hasGuild && guildSess.ownerUserID != userID {
+		if !force {
+			b.updateDeferredText(e, fmt.Sprintf("This server already has an active Spotify session hosted by <@%s>. Wait until it ends, or run `/join force:true` to switch to your Spotify account.", guildSess.ownerUserID))
+			return
+		}
+		if !b.access.CanForceTakeover(userID, roleIDs, perms) {
+			b.updateDeferredText(e, "You don't have permission to force-switch another user's session.")
+			return
+		}
+	}
+
+	if userSess, hasUser := b.sessions.GetByUser(userID); hasUser && userSess.guildID != guildID {
+		if !force {
+			b.updateDeferredText(e, "Your Spotify account is already streaming in another server. Run `/leave` there first, or run `/join force:true` to move your stream here.")
+			return
+		}
+		if popped, ok := b.sessions.PopByUser(userID); ok {
 			closeCtx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
-			oldConn.Close(closeCtx)
+			b.teardownSession(closeCtx, popped, "user moved stream to another server")
 			cancel()
 		}
 	}
 
-	conn := b.client.VoiceManager.CreateConn(guildID)
-	connectCtx, cancel := context.WithTimeout(context.Background(), voiceConnectTimeout)
-	defer cancel()
+	if hasGuild {
+		if popped, ok := b.sessions.PopByGuild(guildID); ok {
+			closeCtx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
+			b.teardownSession(closeCtx, popped, "switched server host via /join force")
+			cancel()
+		}
+	}
 
-	if err := conn.Open(connectCtx, targetChannelID, false, true); err != nil {
+	startCtx, startCancel := context.WithTimeout(context.Background(), spotifyStartTimeout)
+	spSess, err := b.spotify.StartSession(startCtx, userID.String(), guildID.String())
+	startCancel()
+	if err != nil {
+		switch {
+		case errors.Is(err, spotify.ErrAuthExpired):
+			b.updateDeferredText(e, "Your Spotify login expired or was revoked. Run `/unlink` and then `/link` to reconnect.")
+		case errors.Is(err, spotify.ErrNotLinked):
+			b.updateDeferredText(e, "Run `/link` first to connect your Spotify account.")
+		default:
+			b.updateDeferredText(e, fmt.Sprintf("Failed to start Spotify Connect session: %v", err))
+		}
+		return
+	}
+
+	conn := b.client.VoiceManager.CreateConn(guildID)
+	connectCtx, connectCancel := context.WithTimeout(context.Background(), voiceConnectTimeout)
+	err = conn.Open(connectCtx, targetChannelID, false, true)
+	connectCancel()
+	if err != nil {
 		b.log.Error("failed to open voice connection", slog.Any("err", err), slog.String("guild_id", guildID.String()), slog.String("channel_id", targetChannelID.String()))
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
+		closeCtx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
 		conn.Close(closeCtx)
-		closeCancel()
+		_ = spSess.Close(closeCtx)
+		cancel()
 		b.updateDeferredText(e, fmt.Sprintf("Failed to join <#%s>: %v", targetChannelID, err))
 		return
 	}
 
-	provider := b.audio.NewFrameProvider()
+	provider := spSess.NewFrameProvider()
 	conn.SetOpusFrameProvider(provider)
 
-	b.stateMu.Lock()
-	b.activeGuildID = guildID
-	b.activeChannelID = targetChannelID
-	b.activeConn = conn
-	b.activeProvider = provider
-	b.stateMu.Unlock()
+	b.sessions.Set(guildSession{
+		guildID:     guildID,
+		channelID:   targetChannelID,
+		ownerUserID: userID,
+		conn:        conn,
+		provider:    provider,
+		spSession:   spSess,
+	})
 
-	msg := fmt.Sprintf("Joined <#%s>. Select **%s** in Spotify to start streaming.", targetChannelID, b.spotify.DeviceName())
-	if b.spotify.AuthPrompt() != nil {
-		msg += "\nSpotify isn't linked yet — run `/status` to complete Device Auth pairing."
-	}
-	b.updateDeferredText(e, msg)
+	b.updateDeferredText(
+		e,
+		fmt.Sprintf("Joined <#%s> using <@%s>'s Spotify. Select **%s** in Spotify to start streaming.", targetChannelID, userID, spSess.DeviceName()),
+	)
 }
 
 func (b *Bot) handleLeave(
@@ -323,13 +501,8 @@ func (b *Bot) handleLeave(
 		return
 	}
 
-	activeGuild, _ := b.activeLocation()
-	if activeGuild == 0 {
-		b.replyEphemeral(e, "I'm not connected to a voice channel.")
-		return
-	}
-	if activeGuild != guildID {
-		b.replyEphemeral(e, "I'm currently connected in another server.")
+	if _, ok := b.sessions.GetByGuild(guildID); !ok {
+		b.replyEphemeral(e, "I'm not connected to a voice channel in this server.")
 		return
 	}
 
@@ -341,18 +514,17 @@ func (b *Bot) handleLeave(
 	b.opMu.Lock()
 	defer b.opMu.Unlock()
 
-	activeGuild, _ = b.activeLocation()
-	if activeGuild != guildID {
+	sess, ok := b.sessions.PopByGuild(guildID)
+	if !ok {
 		b.updateDeferredText(e, "No longer connected to a voice channel in this server.")
 		return
 	}
 
-	conn, provider := b.clearActiveSession()
 	ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
-	defer cancel()
-	b.finishDisconnectLocked(ctx, conn, provider, "user ran /leave")
+	b.teardownSession(ctx, sess, "user ran /leave")
+	cancel()
 
-	b.updateDeferredText(e, "Left the voice channel and paused Spotify playback.")
+	b.updateDeferredText(e, "Left the voice channel and disconnected this server's Spotify session.")
 }
 
 func (b *Bot) handleVolume(
@@ -365,9 +537,9 @@ func (b *Bot) handleVolume(
 		return
 	}
 
-	activeGuild, _ := b.activeLocation()
-	if activeGuild != 0 && activeGuild != guildID {
-		b.replyEphemeral(e, "I'm currently active in another server.")
+	sess, ok := b.sessions.GetByGuild(guildID)
+	if !ok {
+		b.replyEphemeral(e, "I'm not connected to a voice channel in this server. Run `/join` first.")
 		return
 	}
 
@@ -385,7 +557,7 @@ func (b *Bot) handleVolume(
 
 	ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
 	defer cancel()
-	if err := b.spotify.SetVolume(ctx, percent); err != nil {
+	if err := sess.spSession.SetVolume(ctx, percent); err != nil {
 		b.updateDeferredText(e, fmt.Sprintf("Could not update Spotify volume: %v", err))
 		return
 	}
@@ -395,50 +567,54 @@ func (b *Bot) handleVolume(
 func (b *Bot) handleStatus(
 	e *events.ApplicationCommandInteractionCreate,
 	guildID, userID snowflake.ID,
-	roleIDs []snowflake.ID,
 ) {
-	if auth := b.spotify.AuthPrompt(); auth != nil {
-		if !b.access.IsMemberAuthorized(userID, roleIDs) {
-			b.replyEphemeral(e, "Spotify is waiting for an authorized user to complete Device Auth pairing.")
-			return
-		}
-		embed := discord.Embed{
-			Title:       "Spotify Device Pairing Required",
-			Description: fmt.Sprintf("Open **%s** and enter code **`%s`**.\nExpires <t:%d:R>.", auth.URL, auth.Code, auth.ExpiresAt.Unix()),
-			Color:       amberAlertColor,
-		}
-		if err := e.CreateMessage(discord.MessageCreate{
-			Embeds: []discord.Embed{embed},
-			Flags:  discord.MessageFlagEphemeral,
-		}); err != nil {
-			b.log.Warn("failed to send auth prompt status", slog.Any("err", err))
-		}
-		return
-	}
-
 	if err := e.DeferCreateMessage(false); err != nil {
 		b.log.Warn("failed to defer /status interaction", slog.Any("err", err))
 		return
 	}
 
+	inlineTrue := true
+	linkSt, linkErr := b.spotify.LinkStatus(userID.String())
+	linkText := "Not linked (run `/link`)"
+	if linkErr != nil {
+		linkText = "Unavailable"
+	} else if linkSt.Linked {
+		if linkSt.Username != "" {
+			linkText = fmt.Sprintf("Linked (`%s`)", linkSt.Username)
+		} else {
+			linkText = "Linked"
+		}
+	} else if linkSt.Pending {
+		linkText = "Pairing in progress (run `/link`)"
+	}
+
+	sess, hasSess := b.sessions.GetByGuild(guildID)
+	if !hasSess {
+		embed := discord.Embed{
+			Title: "Spotify Connect Status",
+			Color: spotifyGreenColor,
+			Fields: []discord.EmbedField{
+				{Name: "Server Session", Value: "Idle — run `/join` in a voice channel", Inline: &inlineTrue},
+				{Name: "Your Spotify", Value: linkText, Inline: &inlineTrue},
+			},
+		}
+		if _, err := b.client.Rest.UpdateInteractionResponse(b.client.ApplicationID, e.Token(), discord.MessageUpdate{
+			Embeds: &[]discord.Embed{embed},
+		}); err != nil {
+			b.log.Warn("failed to update /status response", slog.Any("err", err))
+		}
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
 	defer cancel()
-	st, err := b.spotify.Status(ctx)
+	st, err := sess.spSession.Status(ctx)
 	if err != nil {
 		b.updateDeferredText(e, fmt.Sprintf("Failed to query Spotify status: %v", err))
 		return
 	}
 
-	inlineTrue := true
-	voiceText := "Not connected"
-	activeGuild, activeChannel := b.activeLocation()
-	if activeGuild == guildID && activeChannel != 0 {
-		voiceText = fmt.Sprintf("<#%s>", activeChannel)
-	} else if activeGuild != 0 {
-		voiceText = "Active in another server"
-	}
-
-	playbackState := "Waiting for Spotify login"
+	playbackState := "Connecting"
 	if st.Connected {
 		switch {
 		case st.Stopped || st.Track == nil:
@@ -453,15 +629,13 @@ func (b *Bot) handleStatus(
 	}
 
 	fields := []discord.EmbedField{
+		{Name: "Voice", Value: fmt.Sprintf("<#%s>", sess.channelID), Inline: &inlineTrue},
+		{Name: "Host", Value: fmt.Sprintf("<@%s>", sess.ownerUserID), Inline: &inlineTrue},
 		{Name: "Spotify Device", Value: st.DeviceName, Inline: &inlineTrue},
 		{Name: "State", Value: playbackState, Inline: &inlineTrue},
-		{Name: "Voice", Value: voiceText, Inline: &inlineTrue},
 	}
 
 	if st.Connected {
-		if st.Username != "" {
-			fields = append(fields, discord.EmbedField{Name: "Account", Value: st.Username, Inline: &inlineTrue})
-		}
 		maxSteps := st.VolumeSteps
 		if maxSteps == 0 {
 			maxSteps = 100
@@ -473,6 +647,7 @@ func (b *Bot) handleStatus(
 			Inline: &inlineTrue,
 		})
 	}
+	fields = append(fields, discord.EmbedField{Name: "Your Spotify", Value: linkText, Inline: &inlineTrue})
 
 	embed := discord.Embed{
 		Title:  "Spotify Connect Status",
@@ -522,11 +697,9 @@ func (b *Bot) handleInvite(
 }
 
 func (b *Bot) onVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
-	b.stateMu.Lock()
-	activeGuild := b.activeGuildID
-	activeChannel := b.activeChannelID
-	if activeGuild == 0 || e.VoiceState.GuildID != activeGuild {
-		b.stateMu.Unlock()
+	guildID := e.VoiceState.GuildID
+	sess, ok := b.sessions.GetByGuild(guildID)
+	if !ok {
 		return
 	}
 
@@ -534,36 +707,26 @@ func (b *Bot) onVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 	if selfID == 0 {
 		selfID = b.client.ApplicationID
 	}
+
+	channelID := sess.channelID
 	if e.VoiceState.UserID == selfID {
 		if e.VoiceState.ChannelID == nil {
-			conn := b.activeConn
-			provider := b.activeProvider
-			b.activeGuildID = 0
-			b.activeChannelID = 0
-			b.activeConn = nil
-			b.activeProvider = nil
-			b.stateMu.Unlock()
-			go b.finishDisconnect(context.Background(), conn, provider, "bot disconnected from voice")
+			if popped, exists := b.sessions.PopByGuild(guildID); exists {
+				go b.teardownWithLock(popped, "bot disconnected from voice")
+			}
 			return
 		}
-		activeChannel = *e.VoiceState.ChannelID
-		b.activeChannelID = activeChannel
+		channelID = *e.VoiceState.ChannelID
+		b.sessions.UpdateChannel(guildID, channelID)
 	}
 
-	if b.countHumanListeners(activeGuild, activeChannel, selfID) > 0 {
-		b.stateMu.Unlock()
+	if b.countHumanListeners(guildID, channelID, selfID) > 0 {
 		return
 	}
 
-	conn := b.activeConn
-	provider := b.activeProvider
-	b.activeGuildID = 0
-	b.activeChannelID = 0
-	b.activeConn = nil
-	b.activeProvider = nil
-	b.stateMu.Unlock()
-
-	go b.finishDisconnect(context.Background(), conn, provider, "voice channel empty")
+	if popped, exists := b.sessions.PopByGuild(guildID); exists {
+		go b.teardownWithLock(popped, "voice channel empty")
+	}
 }
 
 func (b *Bot) countHumanListeners(guildID, channelID, selfID snowflake.ID) int {
@@ -580,46 +743,27 @@ func (b *Bot) countHumanListeners(guildID, channelID, selfID snowflake.ID) int {
 	return humans
 }
 
-func (b *Bot) activeLocation() (snowflake.ID, snowflake.ID) {
-	b.stateMu.Lock()
-	defer b.stateMu.Unlock()
-	return b.activeGuildID, b.activeChannelID
-}
-
-func (b *Bot) clearActiveSession() (voice.Conn, voice.OpusFrameProvider) {
-	b.stateMu.Lock()
-	defer b.stateMu.Unlock()
-	conn := b.activeConn
-	provider := b.activeProvider
-	b.activeGuildID = 0
-	b.activeChannelID = 0
-	b.activeConn = nil
-	b.activeProvider = nil
-	return conn, provider
-}
-
-func (b *Bot) finishDisconnect(parentCtx context.Context, conn voice.Conn, provider voice.OpusFrameProvider, reason string) {
+func (b *Bot) teardownWithLock(sess guildSession, reason string) {
 	b.opMu.Lock()
 	defer b.opMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(parentCtx, spotifyCallTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
 	defer cancel()
-	b.finishDisconnectLocked(ctx, conn, provider, reason)
+	b.teardownSession(ctx, sess, reason)
 }
 
-func (b *Bot) finishDisconnectLocked(ctx context.Context, conn voice.Conn, provider voice.OpusFrameProvider, reason string) {
-	if provider != nil {
-		provider.Close()
+func (b *Bot) teardownSession(ctx context.Context, sess guildSession, reason string) {
+	if sess.provider != nil {
+		sess.provider.Close()
 	}
-	if conn != nil {
-		conn.Close(ctx)
+	if sess.conn != nil {
+		sess.conn.Close(ctx)
 	}
-	// Only pause Spotify if another server hasn't already claimed the stream.
-	if activeGuild, _ := b.activeLocation(); activeGuild == 0 {
-		if err := b.spotify.Pause(ctx); err != nil {
-			b.log.Warn("failed to pause spotify on disconnect", slog.String("reason", reason), slog.Any("err", err))
+	if sess.spSession != nil {
+		if err := sess.spSession.Close(ctx); err != nil {
+			b.log.Warn("failed to close spotify session", slog.String("guild_id", sess.guildID.String()), slog.String("reason", reason), slog.Any("err", err))
 		} else {
-			b.log.Info("disconnected voice and paused spotify", slog.String("reason", reason))
+			b.log.Info("closed voice and spotify session", slog.String("guild_id", sess.guildID.String()), slog.String("reason", reason))
 		}
 	}
 }

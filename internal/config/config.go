@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -16,7 +18,7 @@ const (
 	defaultBitrate       = 160
 	defaultInitialVolume = 80
 	defaultDataDir       = "/data"
-	defaultAudioPipePath = "/tmp/musicbot-spotify.fifo"
+	defaultAudioPipeDir  = "/tmp"
 )
 
 // Config holds runtime configuration loaded from environment variables.
@@ -30,7 +32,7 @@ type Config struct {
 	SpotifyBitrate       int
 	SpotifyInitialVolume int
 	DataDir              string
-	AudioPipePath        string
+	AudioPipeDir         string
 	LogLevel             slog.Level
 }
 
@@ -106,6 +108,18 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		logLevel = parsed
 	}
 
+	audioPipeDir := defaultAudioPipeDir
+	if raw, ok := lookup("AUDIO_PIPE_DIR"); ok && strings.TrimSpace(raw) != "" {
+		audioPipeDir = strings.TrimSpace(raw)
+	} else if rawPath, ok := lookup("AUDIO_PIPE_PATH"); ok && strings.TrimSpace(rawPath) != "" {
+		trimmed := strings.TrimSpace(rawPath)
+		if strings.Contains(trimmed, "\\") {
+			audioPipeDir = filepath.Dir(trimmed)
+		} else {
+			audioPipeDir = path.Dir(trimmed)
+		}
+	}
+
 	return &Config{
 		DiscordToken:         token,
 		GuildIDs:             guildIDs,
@@ -116,7 +130,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		SpotifyBitrate:       bitrate,
 		SpotifyInitialVolume: initialVolume,
 		DataDir:              stringOrDefault(lookup, "DATA_DIR", defaultDataDir),
-		AudioPipePath:        stringOrDefault(lookup, "AUDIO_PIPE_PATH", defaultAudioPipePath),
+		AudioPipeDir:         audioPipeDir,
 		LogLevel:             logLevel,
 	}, nil
 }
