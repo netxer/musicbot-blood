@@ -1,0 +1,12 @@
+services:
+  musicbot:
+    build: .
+    container_name: spotify-discord-musicbot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - musicbot_data:/data
+
+volumes:
+  musicbot_data:
