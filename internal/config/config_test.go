@@ -14,15 +14,37 @@ func mapLookup(env map[string]string) func(string) (string, bool) {
 	}
 }
 
+func baseValidEnv() map[string]string {
+	return map[string]string{
+		"DISCORD_TOKEN":         "bot-secret-token",
+		"SPOTIFY_CLIENT_ID":     "sp-client-id",
+		"SPOTIFY_CLIENT_SECRET": "sp-client-secret",
+		"SPOTIFY_REDIRECT_URI":  "http://127.0.0.1:8080/callback",
+	}
+}
+
 func TestLoadFromLookup_Defaults(t *testing.T) {
-	cfg, err := LoadFromLookup(mapLookup(map[string]string{
-		"DISCORD_TOKEN": "bot-secret-token",
-	}))
+	cfg, err := LoadFromLookup(mapLookup(baseValidEnv()))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if cfg.DiscordToken != "bot-secret-token" {
 		t.Fatalf("DiscordToken = %q", cfg.DiscordToken)
+	}
+	if cfg.SpotifyClientID != "sp-client-id" || cfg.SpotifyClientSecret != "sp-client-secret" {
+		t.Fatalf("unexpected Spotify credentials: %q / %q", cfg.SpotifyClientID, cfg.SpotifyClientSecret)
+	}
+	if cfg.SpotifyRedirectURI != "http://127.0.0.1:8080/callback" {
+		t.Fatalf("SpotifyRedirectURI = %q", cfg.SpotifyRedirectURI)
+	}
+	if cfg.SpotifyOAuthListenAddr != ":8080" {
+		t.Fatalf("SpotifyOAuthListenAddr = %q", cfg.SpotifyOAuthListenAddr)
+	}
+	if cfg.ChromeBin != "google-chrome-stable" {
+		t.Fatalf("ChromeBin = %q", cfg.ChromeBin)
+	}
+	if cfg.ChromeDisplay != ":99" {
+		t.Fatalf("ChromeDisplay = %q", cfg.ChromeDisplay)
 	}
 	if len(cfg.GuildIDs) != 0 {
 		t.Fatalf("expected empty GuildIDs, got %v", cfg.GuildIDs)
@@ -30,37 +52,34 @@ func TestLoadFromLookup_Defaults(t *testing.T) {
 	if cfg.SpotifyDeviceName != "Discord Music Bot" {
 		t.Fatalf("SpotifyDeviceName = %q", cfg.SpotifyDeviceName)
 	}
-	if cfg.SpotifyDeviceType != "speaker" {
-		t.Fatalf("SpotifyDeviceType = %q", cfg.SpotifyDeviceType)
-	}
-	if cfg.SpotifyBitrate != 160 {
-		t.Fatalf("SpotifyBitrate = %d", cfg.SpotifyBitrate)
-	}
 	if cfg.SpotifyInitialVolume != 80 {
 		t.Fatalf("SpotifyInitialVolume = %d", cfg.SpotifyInitialVolume)
 	}
 	if cfg.DataDir != "/data" {
 		t.Fatalf("DataDir = %q", cfg.DataDir)
 	}
-	if cfg.AudioPipeDir != "/tmp" {
-		t.Fatalf("AudioPipeDir = %q", cfg.AudioPipeDir)
-	}
 	if cfg.LogLevel != slog.LevelInfo {
 		t.Fatalf("LogLevel = %v", cfg.LogLevel)
 	}
 }
 
-func TestLoadFromLookup_MissingToken(t *testing.T) {
-	if _, err := LoadFromLookup(mapLookup(map[string]string{})); err == nil {
-		t.Fatal("expected error when DISCORD_TOKEN is missing")
+func TestLoadFromLookup_MissingRequiredVars(t *testing.T) {
+	required := []string{"DISCORD_TOKEN", "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "SPOTIFY_REDIRECT_URI"}
+	for _, key := range required {
+		t.Run("missing_"+key, func(t *testing.T) {
+			env := baseValidEnv()
+			delete(env, key)
+			if _, err := LoadFromLookup(mapLookup(env)); err == nil {
+				t.Fatalf("expected error when %s is missing", key)
+			}
+		})
 	}
 }
 
 func TestLoadFromLookup_GuildFallbackAndDedup(t *testing.T) {
-	cfg, err := LoadFromLookup(mapLookup(map[string]string{
-		"DISCORD_TOKEN": "tok",
-		"GUILD_ID":      "111111111111111111",
-	}))
+	env := baseValidEnv()
+	env["GUILD_ID"] = "111111111111111111"
+	cfg, err := LoadFromLookup(mapLookup(env))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -68,11 +87,9 @@ func TestLoadFromLookup_GuildFallbackAndDedup(t *testing.T) {
 		t.Fatalf("unexpected GuildIDs: %v", cfg.GuildIDs)
 	}
 
-	cfg, err = LoadFromLookup(mapLookup(map[string]string{
-		"DISCORD_TOKEN": "tok",
-		"GUILD_IDS":     " 111 , 222 , 111 ",
-		"GUILD_ID":      "333",
-	}))
+	env["GUILD_IDS"] = " 111 , 222 , 111 "
+	env["GUILD_ID"] = "333"
+	cfg, err = LoadFromLookup(mapLookup(env))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -82,18 +99,22 @@ func TestLoadFromLookup_GuildFallbackAndDedup(t *testing.T) {
 }
 
 func TestLoadFromLookup_AllowListsAndSettings(t *testing.T) {
-	cfg, err := LoadFromLookup(mapLookup(map[string]string{
-		"DISCORD_TOKEN":          "tok",
-		"ALLOWED_USER_IDS":       "10, 20",
-		"ALLOWED_ROLE_IDS":       "30, 40",
-		"SPOTIFY_DEVICE_NAME":    "Living Room Bot",
-		"SPOTIFY_DEVICE_TYPE":    "Computer",
-		"SPOTIFY_BITRATE":        "320",
-		"SPOTIFY_INITIAL_VOLUME": "45",
-		"DATA_DIR":               "./state",
-		"AUDIO_PIPE_PATH":        "/tmp/custom.fifo",
-		"LOG_LEVEL":              "debug",
-	}))
+	env := baseValidEnv()
+	env["ALLOWED_USER_IDS"] = "10, 20"
+	env["ALLOWED_ROLE_IDS"] = "30, 40"
+	env["SPOTIFY_DEVICE_NAME"] = "Living Room Bot"
+	env["SPOTIFY_INITIAL_VOLUME"] = "45"
+	env["SPOTIFY_OAUTH_LISTEN_ADDR"] = "127.0.0.1:9090"
+	env["CHROME_BIN"] = "/opt/chrome/chrome"
+	env["CHROME_DISPLAY"] = ":42"
+	env["DATA_DIR"] = "./state"
+	env["LOG_LEVEL"] = "debug"
+	// Legacy env vars from go-librespot should be harmlessly ignored.
+	env["SPOTIFY_DEVICE_TYPE"] = "speaker"
+	env["SPOTIFY_BITRATE"] = "160"
+	env["AUDIO_PIPE_DIR"] = "/tmp"
+
+	cfg, err := LoadFromLookup(mapLookup(env))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -103,45 +124,69 @@ func TestLoadFromLookup_AllowListsAndSettings(t *testing.T) {
 	if _, ok := cfg.AllowedRoleIDs[snowflake.ID(30)]; !ok || len(cfg.AllowedRoleIDs) != 2 {
 		t.Fatalf("unexpected AllowedRoleIDs: %v", cfg.AllowedRoleIDs)
 	}
-	if cfg.SpotifyDeviceType != "computer" {
-		t.Fatalf("expected lowercased device type, got %q", cfg.SpotifyDeviceType)
+	if cfg.SpotifyDeviceName != "Living Room Bot" || cfg.SpotifyInitialVolume != 45 {
+		t.Fatalf("unexpected device/volume: %q/%d", cfg.SpotifyDeviceName, cfg.SpotifyInitialVolume)
 	}
-	if cfg.SpotifyBitrate != 320 || cfg.SpotifyInitialVolume != 45 {
-		t.Fatalf("unexpected bitrate/volume: %d/%d", cfg.SpotifyBitrate, cfg.SpotifyInitialVolume)
+	if cfg.SpotifyOAuthListenAddr != "127.0.0.1:9090" || cfg.ChromeBin != "/opt/chrome/chrome" || cfg.ChromeDisplay != ":42" {
+		t.Fatalf("unexpected oauth/chrome settings: %+v", cfg)
 	}
 	if cfg.LogLevel != slog.LevelDebug {
 		t.Fatalf("unexpected log level: %v", cfg.LogLevel)
 	}
-	if cfg.AudioPipeDir != "/tmp" {
-		t.Fatalf("AudioPipeDir fallback from AUDIO_PIPE_PATH = %q, want /tmp", cfg.AudioPipeDir)
+}
+
+func TestLoadFromLookup_RedirectURIValidation(t *testing.T) {
+	accepted := []string{
+		"http://127.0.0.1:8080/callback",
+		"http://[::1]:8080/callback",
+		"https://bot.example.com/callback",
+		"https://localhost:5000/callback",
+	}
+	for _, uri := range accepted {
+		t.Run("accept_"+uri, func(t *testing.T) {
+			env := baseValidEnv()
+			env["SPOTIFY_REDIRECT_URI"] = uri
+			if _, err := LoadFromLookup(mapLookup(env)); err != nil {
+				t.Fatalf("expected %q to be accepted, got error: %v", uri, err)
+			}
+		})
 	}
 
-	cfg2, err := LoadFromLookup(mapLookup(map[string]string{
-		"DISCORD_TOKEN":   "tok",
-		"AUDIO_PIPE_DIR":  "/run/pipes",
-		"AUDIO_PIPE_PATH": "/tmp/custom.fifo",
-	}))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	rejected := []string{
+		"http://localhost:8080/callback",
+		"http://LOCALHOST/callback",
+		"http://example.com/callback",
+		"http://127.0.0.1:8080",
+		"ftp://127.0.0.1:8080/callback",
+		"not-a-url",
 	}
-	if cfg2.AudioPipeDir != "/run/pipes" {
-		t.Fatalf("expected AUDIO_PIPE_DIR to take precedence, got %q", cfg2.AudioPipeDir)
+	for _, uri := range rejected {
+		t.Run("reject_"+uri, func(t *testing.T) {
+			env := baseValidEnv()
+			env["SPOTIFY_REDIRECT_URI"] = uri
+			if _, err := LoadFromLookup(mapLookup(env)); err == nil {
+				t.Fatalf("expected %q to be rejected", uri)
+			}
+		})
 	}
 }
 
 func TestLoadFromLookup_ValidationErrors(t *testing.T) {
+	withEnv := func(k, v string) map[string]string {
+		env := baseValidEnv()
+		env[k] = v
+		return env
+	}
 	cases := []struct {
 		name string
 		env  map[string]string
 	}{
-		{"invalid guild id", map[string]string{"DISCORD_TOKEN": "t", "GUILD_IDS": "not-a-snowflake"}},
-		{"invalid user id", map[string]string{"DISCORD_TOKEN": "t", "ALLOWED_USER_IDS": "abc"}},
-		{"invalid role id", map[string]string{"DISCORD_TOKEN": "t", "ALLOWED_ROLE_IDS": "xyz"}},
-		{"bad bitrate", map[string]string{"DISCORD_TOKEN": "t", "SPOTIFY_BITRATE": "128"}},
-		{"non-int bitrate", map[string]string{"DISCORD_TOKEN": "t", "SPOTIFY_BITRATE": "high"}},
-		{"volume negative", map[string]string{"DISCORD_TOKEN": "t", "SPOTIFY_INITIAL_VOLUME": "-1"}},
-		{"volume over 100", map[string]string{"DISCORD_TOKEN": "t", "SPOTIFY_INITIAL_VOLUME": "101"}},
-		{"bad log level", map[string]string{"DISCORD_TOKEN": "t", "LOG_LEVEL": "verbose"}},
+		{"invalid guild id", withEnv("GUILD_IDS", "not-a-snowflake")},
+		{"invalid user id", withEnv("ALLOWED_USER_IDS", "abc")},
+		{"invalid role id", withEnv("ALLOWED_ROLE_IDS", "xyz")},
+		{"volume negative", withEnv("SPOTIFY_INITIAL_VOLUME", "-1")},
+		{"volume over 100", withEnv("SPOTIFY_INITIAL_VOLUME", "101")},
+		{"bad log level", withEnv("LOG_LEVEL", "verbose")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

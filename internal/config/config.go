@@ -3,9 +3,8 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
-	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -13,27 +12,30 @@ import (
 )
 
 const (
-	defaultDeviceName    = "Discord Music Bot"
-	defaultDeviceType    = "speaker"
-	defaultBitrate       = 160
-	defaultInitialVolume = 80
-	defaultDataDir       = "/data"
-	defaultAudioPipeDir  = "/tmp"
+	defaultDeviceName          = "Discord Music Bot"
+	defaultInitialVolume       = 80
+	defaultDataDir             = "/data"
+	defaultOAuthListenAddr     = ":8080"
+	defaultChromeBin           = "google-chrome-stable"
+	defaultChromeDisplay       = ":99"
 )
 
 // Config holds runtime configuration loaded from environment variables.
 type Config struct {
-	DiscordToken         string
-	GuildIDs             []snowflake.ID
-	AllowedUserIDs       map[snowflake.ID]struct{}
-	AllowedRoleIDs       map[snowflake.ID]struct{}
-	SpotifyDeviceName    string
-	SpotifyDeviceType    string
-	SpotifyBitrate       int
-	SpotifyInitialVolume int
-	DataDir              string
-	AudioPipeDir         string
-	LogLevel             slog.Level
+	DiscordToken           string
+	GuildIDs               []snowflake.ID
+	AllowedUserIDs         map[snowflake.ID]struct{}
+	AllowedRoleIDs         map[snowflake.ID]struct{}
+	SpotifyClientID        string
+	SpotifyClientSecret    string
+	SpotifyRedirectURI     string
+	SpotifyOAuthListenAddr string
+	SpotifyDeviceName      string
+	SpotifyInitialVolume   int
+	ChromeBin              string
+	ChromeDisplay          string
+	DataDir                string
+	LogLevel               slog.Level
 }
 
 // LoadFromEnv reads and validates configuration from process environment variables.
@@ -47,6 +49,27 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return nil, fmt.Errorf("DISCORD_TOKEN is required")
+	}
+
+	spotifyClientID, _ := lookup("SPOTIFY_CLIENT_ID")
+	spotifyClientID = strings.TrimSpace(spotifyClientID)
+	if spotifyClientID == "" {
+		return nil, fmt.Errorf("SPOTIFY_CLIENT_ID is required")
+	}
+
+	spotifyClientSecret, _ := lookup("SPOTIFY_CLIENT_SECRET")
+	spotifyClientSecret = strings.TrimSpace(spotifyClientSecret)
+	if spotifyClientSecret == "" {
+		return nil, fmt.Errorf("SPOTIFY_CLIENT_SECRET is required")
+	}
+
+	spotifyRedirectURI, _ := lookup("SPOTIFY_REDIRECT_URI")
+	spotifyRedirectURI = strings.TrimSpace(spotifyRedirectURI)
+	if spotifyRedirectURI == "" {
+		return nil, fmt.Errorf("SPOTIFY_REDIRECT_URI is required")
+	}
+	if err := validateRedirectURI(spotifyRedirectURI); err != nil {
+		return nil, err
 	}
 
 	rawGuilds, _ := lookup("GUILD_IDS")
@@ -71,21 +94,9 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 	}
 
 	deviceName := stringOrDefault(lookup, "SPOTIFY_DEVICE_NAME", defaultDeviceName)
-	deviceType := strings.ToLower(stringOrDefault(lookup, "SPOTIFY_DEVICE_TYPE", defaultDeviceType))
-
-	bitrate := defaultBitrate
-	if raw, ok := lookup("SPOTIFY_BITRATE"); ok && strings.TrimSpace(raw) != "" {
-		parsed, err := strconv.Atoi(strings.TrimSpace(raw))
-		if err != nil {
-			return nil, fmt.Errorf("invalid SPOTIFY_BITRATE %q: %w", raw, err)
-		}
-		switch parsed {
-		case 96, 160, 320:
-			bitrate = parsed
-		default:
-			return nil, fmt.Errorf("SPOTIFY_BITRATE must be 96, 160, or 320 (got %d)", parsed)
-		}
-	}
+	oauthListenAddr := stringOrDefault(lookup, "SPOTIFY_OAUTH_LISTEN_ADDR", defaultOAuthListenAddr)
+	chromeBin := stringOrDefault(lookup, "CHROME_BIN", defaultChromeBin)
+	chromeDisplay := stringOrDefault(lookup, "CHROME_DISPLAY", defaultChromeDisplay)
 
 	initialVolume := defaultInitialVolume
 	if raw, ok := lookup("SPOTIFY_INITIAL_VOLUME"); ok && strings.TrimSpace(raw) != "" {
@@ -108,31 +119,50 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		logLevel = parsed
 	}
 
-	audioPipeDir := defaultAudioPipeDir
-	if raw, ok := lookup("AUDIO_PIPE_DIR"); ok && strings.TrimSpace(raw) != "" {
-		audioPipeDir = strings.TrimSpace(raw)
-	} else if rawPath, ok := lookup("AUDIO_PIPE_PATH"); ok && strings.TrimSpace(rawPath) != "" {
-		trimmed := strings.TrimSpace(rawPath)
-		if strings.Contains(trimmed, "\\") {
-			audioPipeDir = filepath.Dir(trimmed)
-		} else {
-			audioPipeDir = path.Dir(trimmed)
-		}
+	return &Config{
+		DiscordToken:           token,
+		GuildIDs:               guildIDs,
+		AllowedUserIDs:         allowedUsers,
+		AllowedRoleIDs:         allowedRoles,
+		SpotifyClientID:        spotifyClientID,
+		SpotifyClientSecret:    spotifyClientSecret,
+		SpotifyRedirectURI:     spotifyRedirectURI,
+		SpotifyOAuthListenAddr: oauthListenAddr,
+		SpotifyDeviceName:      deviceName,
+		SpotifyInitialVolume:   initialVolume,
+		ChromeBin:              chromeBin,
+		ChromeDisplay:          chromeDisplay,
+		DataDir:                stringOrDefault(lookup, "DATA_DIR", defaultDataDir),
+		LogLevel:               logLevel,
+	}, nil
+}
+
+func validateRedirectURI(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid SPOTIFY_REDIRECT_URI %q: %w", raw, err)
+	}
+	if u.Host == "" || u.Path == "" {
+		return fmt.Errorf("invalid SPOTIFY_REDIRECT_URI %q: host and path are required", raw)
 	}
 
-	return &Config{
-		DiscordToken:         token,
-		GuildIDs:             guildIDs,
-		AllowedUserIDs:       allowedUsers,
-		AllowedRoleIDs:       allowedRoles,
-		SpotifyDeviceName:    deviceName,
-		SpotifyDeviceType:    deviceType,
-		SpotifyBitrate:       bitrate,
-		SpotifyInitialVolume: initialVolume,
-		DataDir:              stringOrDefault(lookup, "DATA_DIR", defaultDataDir),
-		AudioPipeDir:         audioPipeDir,
-		LogLevel:             logLevel,
-	}, nil
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+
+	switch scheme {
+	case "https":
+		return nil
+	case "http":
+		if host == "localhost" {
+			return fmt.Errorf("SPOTIFY_REDIRECT_URI %q cannot use http://localhost (Spotify bans http://localhost; use http://127.0.0.1:<port>/..., http://[::1]:<port>/..., or https://...)", raw)
+		}
+		if host == "127.0.0.1" || host == "::1" {
+			return nil
+		}
+		return fmt.Errorf("SPOTIFY_REDIRECT_URI %q must use https:// (http:// is only permitted for 127.0.0.1 or [::1])", raw)
+	default:
+		return fmt.Errorf("invalid SPOTIFY_REDIRECT_URI %q: scheme must be http or https", raw)
+	}
 }
 
 func stringOrDefault(lookup func(string) (string, bool), key, def string) string {

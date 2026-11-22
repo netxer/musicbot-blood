@@ -1,8 +1,12 @@
 services:
   musicbot:
     build: .
+    platform: linux/amd64
     container_name: spotify-discord-musicbot
     restart: unless-stopped
+    shm_size: "512m"
+    ports:
+      - "127.0.0.1:8080:8080"
     env_file:
       - .env
     volumes:

@@ -5,18 +5,26 @@ package spotify
 import (
 	"context"
 	"crypto/rand"
+	"embed"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"html"
+	"html/template"
 	"log/slog"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
-	"path/filepath"
+	"os/exec"
 	"strings"
 	"sync"
-	"sync/atomic"
+	"syscall"
 	"time"
 
-	devicespb "github.com/devgianlu/go-librespot/proto/spotify/connectstate/devices"
-	"github.com/devgianlu/go-librespot/session"
+	"github.com/coder/websocket"
 	"github.com/disgoorg/disgo/voice"
 
 	"musicbot/internal/audio"
@@ -24,29 +32,49 @@ import (
 )
 
 const (
-	linkFlowTimeout      = 15 * time.Minute
-	linkPromptWaitWindow = 15 * time.Second
-	sessionStartTimeout  = 15 * time.Second
-	sessionStopTimeout   = 3 * time.Second
+	linkFlowTimeout     = 15 * time.Minute
+	sessionStartTimeout = 30 * time.Second
+	sessionStopTimeout  = 3 * time.Second
+	cmdTimeout          = 5 * time.Second
+	httpShutdownTimeout = 5 * time.Second
 )
 
+//go:embed web/player.html
+var playerWebFS embed.FS
+
+var playerPageTmpl = template.Must(template.ParseFS(playerWebFS, "web/player.html"))
+
+type playerPageConfig struct {
+	SessionToken  string  `json:"sessionToken"`
+	DeviceName    string  `json:"deviceName"`
+	InitialVolume float64 `json:"initialVolume"`
+}
+
 type pendingLink struct {
-	cancel      context.CancelFunc
-	prompt      atomic.Pointer[AuthPrompt]
-	promptReady chan struct{}
-	promptOnce  sync.Once
-	done        chan struct{}
+	userID    string
+	state     string
+	url       string
+	expiresAt time.Time
+	cancel    context.CancelFunc
+	done      chan struct{}
+	closeOnce sync.Once
 
 	mu       sync.Mutex
 	username string
 	err      error
 }
 
-func (p *pendingLink) setResult(username string, err error) {
-	p.mu.Lock()
-	p.username = username
-	p.err = err
-	p.mu.Unlock()
+func (p *pendingLink) finish(username string, err error) {
+	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		p.username = username
+		p.err = err
+		p.mu.Unlock()
+		close(p.done)
+		if p.cancel != nil {
+			p.cancel()
+		}
+	})
 }
 
 func (p *pendingLink) result() (string, error) {
@@ -56,33 +84,107 @@ func (p *pendingLink) result() (string, error) {
 	return p.username, p.err
 }
 
-// ManagerImpl manages per-user Spotify credentials and on-demand streaming sessions.
+// ManagerImpl manages per-user Spotify OAuth2 credentials and Chrome Web Playback SDK sessions.
 type ManagerImpl struct {
 	cfg        *config.Config
 	log        *slog.Logger
+	oauth      *oauthClient
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 
-	mu      sync.Mutex
-	pending map[string]*pendingLink
+	oauthSrv        *http.Server
+	internalSrv     *http.Server
+	internalBaseURL string
+	redirectPath    string
+
+	mu             sync.Mutex
+	pendingByUser  map[string]*pendingLink
+	pendingByState map[string]*pendingLink
+	sessions       map[string]*websdkSession
 }
 
-// NewManager creates a per-user Spotify Manager.
-func NewManager(cfg *config.Config, log *slog.Logger) Manager {
+// NewManager initializes the Spotify OAuth2 callback server, internal player server, and session manager.
+func NewManager(cfg *config.Config, log *slog.Logger) (Manager, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	rootCtx, rootCancel := context.WithCancel(context.Background())
-	return &ManagerImpl{
-		cfg:        cfg,
-		log:        log.With("component", "spotify-manager"),
-		rootCtx:    rootCtx,
-		rootCancel: rootCancel,
-		pending:    make(map[string]*pendingLink),
+
+	parsedRedirect, err := url.Parse(cfg.SpotifyRedirectURI)
+	if err != nil {
+		return nil, fmt.Errorf("parse SPOTIFY_REDIRECT_URI: %w", err)
 	}
+	redirectPath := parsedRedirect.Path
+	if redirectPath == "" {
+		redirectPath = "/"
+	}
+
+	oauthLn, err := net.Listen("tcp", cfg.SpotifyOAuthListenAddr)
+	if err != nil {
+		return nil, fmt.Errorf("listen OAuth callback %s: %w", cfg.SpotifyOAuthListenAddr, err)
+	}
+
+	internalLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = oauthLn.Close()
+		return nil, fmt.Errorf("listen internal player server: %w", err)
+	}
+
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	m := &ManagerImpl{
+		cfg:             cfg,
+		log:             log.With("component", "spotify-manager"),
+		oauth:           newOAuthClient(cfg.SpotifyClientID, cfg.SpotifyClientSecret, cfg.SpotifyRedirectURI, nil),
+		rootCtx:         rootCtx,
+		rootCancel:      rootCancel,
+		internalBaseURL: fmt.Sprintf("http://%s", internalLn.Addr().String()),
+		redirectPath:    redirectPath,
+		pendingByUser:   make(map[string]*pendingLink),
+		pendingByState:  make(map[string]*pendingLink),
+		sessions:        make(map[string]*websdkSession),
+	}
+
+	oauthMux := http.NewServeMux()
+	oauthMux.HandleFunc(redirectPath, m.handleOAuthCallback)
+	oauthMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+
+	internalMux := http.NewServeMux()
+	internalMux.HandleFunc("/player/", m.handlePlayerPage)
+	internalMux.HandleFunc("/ws/", m.handlePlayerWS)
+
+	m.oauthSrv = &http.Server{
+		Handler:           oauthMux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	m.internalSrv = &http.Server{
+		Handler:           internalMux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		if err := m.oauthSrv.Serve(oauthLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			m.log.Error("OAuth HTTP server failed", slog.Any("err", err))
+		}
+	}()
+	go func() {
+		if err := m.internalSrv.Serve(internalLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			m.log.Error("internal Web Playback SDK HTTP server failed", slog.Any("err", err))
+		}
+	}()
+
+	m.log.Info(
+		"Spotify OAuth callback and internal player servers listening",
+		slog.String("oauth_addr", oauthLn.Addr().String()),
+		slog.String("redirect_path", redirectPath),
+		slog.String("internal_url", m.internalBaseURL),
+	)
+	return m, nil
 }
 
-// LinkStatus returns whether the Discord user has linked Spotify credentials or an active /link flow.
+// LinkStatus returns whether the Discord user has linked Spotify OAuth tokens or an active /link flow.
 func (m *ManagerImpl) LinkStatus(userID string) (LinkStatus, error) {
 	st, err := readLinkStatusFromDisk(m.cfg.DataDir, userID)
 	if err != nil {
@@ -90,15 +192,16 @@ func (m *ManagerImpl) LinkStatus(userID string) (LinkStatus, error) {
 	}
 
 	m.mu.Lock()
-	_, isPending := m.pending[userID]
+	p := m.pendingByUser[userID]
+	isPending := p != nil && time.Now().Before(p.expiresAt)
 	m.mu.Unlock()
 
 	st.Pending = isPending
 	return st, nil
 }
 
-// StartLink starts (or reuses) a per-user Spotify Device Authorization pairing flow.
-func (m *ManagerImpl) StartLink(ctx context.Context, userID string) (*LinkResult, error) {
+// StartLink creates or reuses a per-user Spotify OAuth2 authorization link.
+func (m *ManagerImpl) StartLink(_ context.Context, userID string) (*LinkResult, error) {
 	if err := validateUserID(userID); err != nil {
 		return nil, err
 	}
@@ -112,154 +215,208 @@ func (m *ManagerImpl) StartLink(ctx context.Context, userID string) (*LinkResult
 	}
 
 	m.mu.Lock()
-	existing := m.pending[userID]
-	if existing != nil {
-		pr := existing.prompt.Load()
-		if pr != nil && time.Now().After(pr.ExpiresAt) {
-			existing.cancel()
+	if existing := m.pendingByUser[userID]; existing != nil {
+		if time.Now().Before(existing.expiresAt) {
 			m.mu.Unlock()
-			select {
-			case <-existing.done:
-			case <-time.After(2 * time.Second):
-			}
-			m.mu.Lock()
-			existing = m.pending[userID]
-		}
-	}
-
-	p := existing
-	if p == nil {
-		if err := os.MkdirAll(userDir(m.cfg.DataDir, userID), 0o700); err != nil {
-			m.mu.Unlock()
-			return nil, fmt.Errorf("create user state dir: %w", err)
-		}
-
-		store := NewFileStateStore(userStatePath(m.cfg.DataDir, userID))
-		appState, err := store.Load()
-		if err != nil {
-			m.mu.Unlock()
-			return nil, err
-		}
-		if appState.DeviceId == "" {
-			deviceBytes := make([]byte, 20)
-			if _, err := rand.Read(deviceBytes); err != nil {
-				m.mu.Unlock()
-				return nil, fmt.Errorf("generate spotify device id: %w", err)
-			}
-			appState.DeviceId = hex.EncodeToString(deviceBytes)
-		}
-
-		linkCtx, cancel := context.WithTimeout(m.rootCtx, linkFlowTimeout)
-		p = &pendingLink{
-			cancel:      cancel,
-			promptReady: make(chan struct{}),
-			done:        make(chan struct{}),
-		}
-		m.pending[userID] = p
-
-		userLog := m.log.With("discord_user_id", userID)
-		devType := parseDeviceType(m.cfg.SpotifyDeviceType)
-
-		go func(link *pendingLink) {
-			defer cancel()
-			defer close(link.done)
-			defer func() {
-				m.mu.Lock()
-				if m.pending[userID] == link {
-					delete(m.pending, userID)
-				}
-				m.mu.Unlock()
-			}()
-
-			sess, err := session.NewSessionFromOptions(linkCtx, &session.Options{
-				Log:        NewSlogAdapter(userLog),
-				DeviceType: devType,
-				DeviceId:   appState.DeviceId,
-				StateStore: store,
-				Credentials: session.DeviceAuthCredentials{
-					OnCode: func(code *session.DeviceAuthCode) {
-						if code == nil {
-							return
-						}
-						link.prompt.Store(&AuthPrompt{
-							URL:       code.VerificationUrl,
-							Code:      code.UserCode,
-							ExpiresAt: code.ExpiresAt,
-						})
-						link.promptOnce.Do(func() { close(link.promptReady) })
-					},
+			return &LinkResult{
+				Prompt: &AuthPrompt{
+					URL:       existing.url,
+					ExpiresAt: existing.expiresAt,
 				},
-			})
-			if err != nil {
-				link.setResult("", err)
-				return
-			}
-
-			username := sess.Username()
-			appState.Credentials.Username = username
-			appState.Credentials.Data = sess.StoredCredentials()
-			sess.Close()
-
-			if saveErr := store.Save(appState); saveErr != nil {
-				link.setResult("", saveErr)
-				return
-			}
-
-			userLog.Info("linked personal Spotify account", slog.String("spotify_user", username))
-			link.setResult(username, nil)
-		}(p)
+				Done:   existing.done,
+				Result: existing.result,
+			}, nil
+		}
+		m.removePendingLocked(existing)
+		m.mu.Unlock()
+		existing.finish("", context.DeadlineExceeded)
+		m.mu.Lock()
 	}
+
+	state, err := randomHex(16)
+	if err != nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("generate oauth state: %w", err)
+	}
+
+	expiresAt := time.Now().Add(linkFlowTimeout)
+	linkCtx, cancel := context.WithDeadline(m.rootCtx, expiresAt)
+	p := &pendingLink{
+		userID:    userID,
+		state:     state,
+		url:       m.oauth.AuthorizeURL(state),
+		expiresAt: expiresAt,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+	}
+	m.pendingByUser[userID] = p
+	m.pendingByState[state] = p
 	m.mu.Unlock()
 
-	timer := time.NewTimer(linkPromptWaitWindow)
-	defer timer.Stop()
-
-	select {
-	case <-p.promptReady:
-		return &LinkResult{
-			Prompt: p.prompt.Load(),
-			Done:   p.done,
-			Result: p.result,
-		}, nil
-	case <-p.done:
-		username, resErr := p.result()
-		if resErr != nil {
-			return nil, resErr
+	go func(link *pendingLink) {
+		<-linkCtx.Done()
+		m.mu.Lock()
+		m.removePendingLocked(link)
+		m.mu.Unlock()
+		if errors.Is(linkCtx.Err(), context.DeadlineExceeded) {
+			link.finish("", fmt.Errorf("Spotify authorization link expired"))
+		} else {
+			link.finish("", linkCtx.Err())
 		}
-		return &LinkResult{
-			Prompt: p.prompt.Load(),
-			Done:   p.done,
-			Result: func() (string, error) { return username, nil },
-		}, nil
-	case <-timer.C:
-		p.cancel()
-		return nil, fmt.Errorf("timed out requesting Spotify pairing link")
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	}(p)
+
+	return &LinkResult{
+		Prompt: &AuthPrompt{
+			URL:       p.url,
+			ExpiresAt: p.expiresAt,
+		},
+		Done:   p.done,
+		Result: p.result,
+	}, nil
+}
+
+// CompleteLinkFromURL completes a pending /link flow manually from a redirected callback URL.
+func (m *ManagerImpl) CompleteLinkFromURL(ctx context.Context, userID, rawURL string) (string, error) {
+	if err := validateUserID(userID); err != nil {
+		return "", err
+	}
+
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.RawQuery == "" {
+		return "", fmt.Errorf("invalid callback URL; paste the full redirected URL including ?code=...&state=...")
+	}
+
+	q := u.Query()
+	return m.completeOAuthParams(ctx, userID, q.Get("state"), q.Get("code"), q.Get("error"), q.Get("error_description"))
+}
+
+func (m *ManagerImpl) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	username, err := m.completeOAuthParams(
+		r.Context(),
+		"",
+		q.Get("state"),
+		q.Get("code"),
+		q.Get("error"),
+		q.Get("error_description"),
+	)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, ErrPremiumRequired) {
+			status = http.StatusForbidden
+		}
+		writeHTMLResponse(w, status, "Spotify Linking Failed", fmt.Sprintf("Could not link Spotify: %s", err.Error()))
+		return
+	}
+
+	writeHTMLResponse(
+		w,
+		http.StatusOK,
+		"Spotify Linked",
+		fmt.Sprintf("Linked Spotify account %s! You can close this window and run /join in Discord.", username),
+	)
+}
+
+func (m *ManagerImpl) completeOAuthParams(
+	ctx context.Context,
+	expectedUserID string,
+	state string,
+	code string,
+	oauthErr string,
+	oauthErrDesc string,
+) (string, error) {
+	state = strings.TrimSpace(state)
+	if state == "" {
+		return "", fmt.Errorf("missing OAuth state parameter")
+	}
+
+	m.mu.Lock()
+	p := m.pendingByState[state]
+	if p == nil || (expectedUserID != "" && p.userID != expectedUserID) {
+		m.mu.Unlock()
+		return "", fmt.Errorf("no matching pending /link session found; run /link to generate a new link")
+	}
+	if time.Now().After(p.expiresAt) {
+		m.removePendingLocked(p)
+		m.mu.Unlock()
+		p.finish("", fmt.Errorf("Spotify authorization link expired"))
+		return "", fmt.Errorf("Spotify authorization link expired; run /link again")
+	}
+	m.removePendingLocked(p)
+	m.mu.Unlock()
+
+	if oauthErr != "" {
+		desc := strings.TrimSpace(oauthErrDesc)
+		if desc == "" {
+			desc = oauthErr
+		}
+		err := fmt.Errorf("spotify authorization denied: %s", desc)
+		p.finish("", err)
+		return "", err
+	}
+
+	code = strings.TrimSpace(code)
+	if code == "" {
+		err := fmt.Errorf("missing authorization code")
+		p.finish("", err)
+		return "", err
+	}
+
+	tok, err := m.oauth.ExchangeCode(ctx, code)
+	if err != nil {
+		p.finish("", err)
+		return "", err
+	}
+
+	if err := saveUserTokens(m.cfg.DataDir, p.userID, tok); err != nil {
+		p.finish("", err)
+		return "", err
+	}
+
+	username := tok.DisplayName
+	if username == "" {
+		username = tok.SpotifyUserID
+	}
+
+	m.log.Info(
+		"linked personal Spotify account",
+		slog.String("discord_user_id", p.userID),
+		slog.String("spotify_user", username),
+	)
+	p.finish(username, nil)
+	return username, nil
+}
+
+func (m *ManagerImpl) removePendingLocked(p *pendingLink) {
+	if p == nil {
+		return
+	}
+	if cur, ok := m.pendingByState[p.state]; ok && cur == p {
+		delete(m.pendingByState, p.state)
+	}
+	if cur, ok := m.pendingByUser[p.userID]; ok && cur == p {
+		delete(m.pendingByUser, p.userID)
 	}
 }
 
-// Unlink cancels any pending pairing and deletes saved credentials/cache for the user.
+// Unlink cancels any pending OAuth linking and deletes saved credentials for the user.
 func (m *ManagerImpl) Unlink(userID string) error {
 	if err := validateUserID(userID); err != nil {
 		return err
 	}
 
 	m.mu.Lock()
-	p := m.pending[userID]
+	p := m.pendingByUser[userID]
+	m.removePendingLocked(p)
 	m.mu.Unlock()
-	if p != nil {
-		p.cancel()
-		select {
-		case <-p.done:
-		case <-time.After(sessionStopTimeout):
-		}
-	}
 
+	if p != nil {
+		p.finish("", context.Canceled)
+	}
 	return deleteUserData(m.cfg.DataDir, userID)
 }
 
-// StartSession launches an on-demand Spotify Connect receiver + FIFO Opus pipeline for one guild session.
+// StartSession launches an isolated PulseAudio sink, parec capture, Opus pipeline, and Chrome Web Playback SDK player.
 func (m *ManagerImpl) StartSession(ctx context.Context, userID, sessionKey string) (Session, error) {
 	st, err := readLinkStatusFromDisk(m.cfg.DataDir, userID)
 	if err != nil {
@@ -270,144 +427,674 @@ func (m *ManagerImpl) StartSession(ctx context.Context, userID, sessionKey strin
 	}
 
 	userLog := m.log.With("discord_user_id", userID, "session_key", sessionKey)
-	fifoPath := filepath.Join(
-		m.cfg.AudioPipeDir,
-		fmt.Sprintf("musicbot-%s-%s-%d.fifo", sanitizeKey(sessionKey), userID, time.Now().UnixNano()),
-	)
+	tokens := NewTokenProvider(m.oauth, m.cfg.DataDir, userID)
 
-	pipeline, err := audio.NewPipeline(fifoPath, userLog)
+	// Fail fast before launching Chrome if the refresh token expired or was revoked.
+	if _, err := tokens.AccessToken(ctx); err != nil {
+		return nil, err
+	}
+
+	suffix, err := randomHex(4)
+	if err != nil {
+		return nil, fmt.Errorf("generate sink suffix: %w", err)
+	}
+	sinkName := fmt.Sprintf("mb_%s_%s", sanitizeKey(sessionKey), suffix)
+
+	sinkModuleID, err := createNullSink(ctx, sinkName)
 	if err != nil {
 		return nil, err
 	}
 
-	svc, err := newUserService(
-		m.cfg,
-		userStatePath(m.cfg.DataDir, userID),
-		userCacheDir(m.cfg.DataDir, userID),
-		fifoPath,
-		userLog,
-	)
+	cleanupSink := true
+	defer func() {
+		if cleanupSink {
+			unloadCtx, cancel := context.WithTimeout(context.Background(), sessionStopTimeout)
+			_ = unloadModule(unloadCtx, sinkModuleID)
+			cancel()
+		}
+	}()
+
+	capture, err := startMonitorCapture(sinkName)
+	if err != nil {
+		return nil, err
+	}
+
+	pipeline, err := audio.NewPipeline48k(capture, userLog)
+	if err != nil {
+		_ = capture.Close()
+		return nil, err
+	}
+
+	profileDir, err := os.MkdirTemp("", "musicbot-chrome-*")
 	if err != nil {
 		_ = pipeline.Close()
-		return nil, err
+		return nil, fmt.Errorf("create temp Chrome profile: %w", err)
 	}
 
-	runCtx, runCancel := context.WithCancel(m.rootCtx)
-	errCh := make(chan error, 1)
+	sessionToken, err := randomHex(16)
+	if err != nil {
+		_ = os.RemoveAll(profileDir)
+		_ = pipeline.Close()
+		return nil, fmt.Errorf("generate session token: %w", err)
+	}
+
+	initialVol := float64(m.cfg.SpotifyInitialVolume) / 100.0
+	sess := &websdkSession{
+		manager:      m,
+		sessionToken: sessionToken,
+		deviceName:   m.cfg.SpotifyDeviceName,
+		username:     tokens.Username(),
+		tokens:       tokens,
+		pipeline:     pipeline,
+		sinkModuleID: sinkModuleID,
+		profileDir:   profileDir,
+		log:          userLog,
+		volume:       initialVol,
+		stopped:      true,
+		readyCh:      make(chan struct{}),
+		fatalCh:      make(chan error, 1),
+		chromeDone:   make(chan struct{}),
+		pendingCmds:  make(map[int64]chan error),
+	}
+
+	m.registerSession(sess)
+
+	playerURL := fmt.Sprintf("%s/player/%s", m.internalBaseURL, sessionToken)
+	chromeArgs := []string{
+		"--no-sandbox",
+		"--disable-setuid-sandbox",
+		"--disable-dev-shm-usage",
+		"--disable-gpu",
+		"--autoplay-policy=no-user-gesture-required",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-background-timer-throttling",
+		"--disable-backgrounding-occluded-windows",
+		"--disable-renderer-backgrounding",
+		"--disable-features=Translate,MediaRouter,CalculateNativeWinOcclusion",
+		"--window-size=800,600",
+		"--user-data-dir=" + profileDir,
+		"--app=" + playerURL,
+	}
+
+	cmd := exec.Command(m.cfg.ChromeBin, chromeArgs...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = withEnvOverrides(
+		os.Environ(),
+		"DISPLAY="+m.cfg.ChromeDisplay,
+		"PULSE_SINK="+sinkName,
+	)
+	cmd.Stderr = &sess.chromeStderr
+
+	if err := cmd.Start(); err != nil {
+		cleanupSink = false
+		_ = sess.Close(context.Background())
+		return nil, fmt.Errorf("start %s: %w", m.cfg.ChromeBin, err)
+	}
+	sess.chromeCmd = cmd
+	cleanupSink = false
+
 	go func() {
-		errCh <- svc.Run(runCtx)
+		err := cmd.Wait()
+		sess.mu.Lock()
+		sess.chromeExitErr = err
+		sess.mu.Unlock()
+		close(sess.chromeDone)
 	}()
 
 	waitCtx, waitCancel := context.WithTimeout(ctx, sessionStartTimeout)
 	defer waitCancel()
 
 	select {
-	case <-svc.Ready():
-		return &activeSession{
-			svc:       svc,
-			pipeline:  pipeline,
-			runCancel: runCancel,
-			errCh:     errCh,
-			log:       userLog,
-		}, nil
-	case <-svc.AuthRequired():
-		runCancel()
-		select {
-		case <-errCh:
-		case <-time.After(sessionStopTimeout):
+	case <-sess.readyCh:
+		return sess, nil
+	case fatalErr := <-sess.fatalCh:
+		_ = sess.Close(context.Background())
+		return nil, fatalErr
+	case <-sess.chromeDone:
+		sess.mu.Lock()
+		exitErr := sess.chromeExitErr
+		stderrText := strings.TrimSpace(sess.chromeStderr.String())
+		sess.mu.Unlock()
+		_ = sess.Close(context.Background())
+		if stderrText != "" {
+			return nil, fmt.Errorf("chrome exited before Web Playback SDK became ready (%v): %s", exitErr, stderrText)
 		}
-		_ = pipeline.Close()
-		return nil, ErrAuthExpired
-	case runErr := <-errCh:
-		runCancel()
-		_ = pipeline.Close()
-		if runErr == nil {
-			runErr = fmt.Errorf("spotify session exited before becoming ready")
-		}
-		return nil, runErr
+		return nil, fmt.Errorf("chrome exited before Web Playback SDK became ready: %v", exitErr)
 	case <-waitCtx.Done():
-		runCancel()
-		select {
-		case <-errCh:
-		case <-time.After(sessionStopTimeout):
-		}
-		_ = pipeline.Close()
-		return nil, waitCtx.Err()
+		_ = sess.Close(context.Background())
+		return nil, fmt.Errorf("timed out waiting for Spotify Web Playback SDK (%w)", waitCtx.Err())
 	}
 }
 
-// Close stops all pending pairing flows. Active sessions should be closed via Session.Close.
+// Close stops the OAuth callback server, internal player server, and background contexts.
 func (m *ManagerImpl) Close() error {
 	m.rootCancel()
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
+	defer cancel()
+
+	var firstErr error
+	if m.oauthSrv != nil {
+		if err := m.oauthSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			firstErr = err
+		}
+	}
+	if m.internalSrv != nil {
+		if err := m.internalSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (m *ManagerImpl) registerSession(sess *websdkSession) {
+	m.mu.Lock()
+	m.sessions[sess.sessionToken] = sess
+	m.mu.Unlock()
+}
+
+func (m *ManagerImpl) unregisterSession(token string) {
+	m.mu.Lock()
+	delete(m.sessions, token)
+	m.mu.Unlock()
+}
+
+func (m *ManagerImpl) lookupSession(token string) *websdkSession {
+	m.mu.Lock()
+	sess := m.sessions[token]
+	m.mu.Unlock()
+	return sess
+}
+
+func (m *ManagerImpl) handlePlayerPage(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimPrefix(r.URL.Path, "/player/")
+	if token == "" || strings.Contains(token, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	sess := m.lookupSession(token)
+	if sess == nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	sess.mu.Lock()
+	vol := sess.volume
+	sess.mu.Unlock()
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+
+	if err := playerPageTmpl.Execute(w, playerPageConfig{
+		SessionToken:  token,
+		DeviceName:    sess.deviceName,
+		InitialVolume: vol,
+	}); err != nil {
+		m.log.Warn("failed rendering Web Playback SDK page", slog.Any("err", err))
+	}
+}
+
+func (m *ManagerImpl) handlePlayerWS(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimPrefix(r.URL.Path, "/ws/")
+	if token == "" || strings.Contains(token, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	sess := m.lookupSession(token)
+	if sess == nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		sess.log.Warn("failed accepting player WebSocket", slog.Any("err", err))
+		return
+	}
+	sess.serveWS(m.rootCtx, conn)
+}
+
+type websdkSession struct {
+	manager      *ManagerImpl
+	sessionToken string
+	deviceName   string
+	username     string
+	tokens       *TokenProvider
+	pipeline     *audio.Pipeline
+	sinkModuleID int
+	profileDir   string
+	log          *slog.Logger
+
+	chromeCmd     *exec.Cmd
+	chromeStderr  lockedBuffer
+	chromeDone    chan struct{}
+	chromeExitErr error
+
+	readyCh   chan struct{}
+	readyOnce sync.Once
+	fatalCh   chan error
+	fatalOnce sync.Once
+
+	closeOnce sync.Once
+
+	wsWriteMu   sync.Mutex
+	mu          sync.Mutex
+	closed      bool
+	ws          *websocket.Conn
+	nextCmdID   int64
+	pendingCmds map[int64]chan error
+
+	connected      bool
+	deviceID       string
+	stopped        bool
+	paused         bool
+	buffering      bool
+	volume         float64
+	lastError      string
+	track          *TrackInfo
+	basePosMs      int64
+	stateUpdatedAt time.Time
+}
+
+type wsInboundMsg struct {
+	Type       string   `json:"type"`
+	ID         int64    `json:"id"`
+	DeviceID   string   `json:"device_id"`
+	Kind       string   `json:"kind"`
+	Message    string   `json:"message"`
+	Level      string   `json:"level"`
+	Text       string   `json:"text"`
+	OK         bool     `json:"ok"`
+	Error      string   `json:"error"`
+	Stopped    bool     `json:"stopped"`
+	Paused     bool     `json:"paused"`
+	Loading    bool     `json:"loading"`
+	PositionMs int64    `json:"position_ms"`
+	DurationMs int      `json:"duration_ms"`
+	Volume     *float64 `json:"volume"`
+	Track      *struct {
+		Name     string   `json:"name"`
+		Artists  []string `json:"artists"`
+		Album    string   `json:"album"`
+		CoverURL string   `json:"cover_url"`
+		URI      string   `json:"uri"`
+	} `json:"track"`
+}
+
+func (s *websdkSession) serveWS(ctx context.Context, conn *websocket.Conn) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = conn.Close(websocket.StatusGoingAway, "session closed")
+		return
+	}
+	prev := s.ws
+	s.ws = conn
+	s.mu.Unlock()
+
+	if prev != nil {
+		_ = prev.Close(websocket.StatusNormalClosure, "replaced")
+	}
+
+	defer func() {
+		_ = conn.Close(websocket.StatusNormalClosure, "done")
+		s.mu.Lock()
+		if s.ws == conn {
+			s.ws = nil
+			s.connected = false
+		}
+		s.mu.Unlock()
+	}()
+
+	for {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		var msg wsInboundMsg
+		if err := json.Unmarshal(data, &msg); err != nil {
+			s.log.Debug("ignoring malformed WebSocket payload from player", slog.Any("err", err))
+			continue
+		}
+		s.handleWSMessage(ctx, conn, &msg)
+	}
+}
+
+func (s *websdkSession) handleWSMessage(ctx context.Context, conn *websocket.Conn, msg *wsInboundMsg) {
+	switch msg.Type {
+	case "token_request":
+		go s.respondTokenRequest(ctx, conn, msg.ID)
+
+	case "ready":
+		s.mu.Lock()
+		s.connected = true
+		s.deviceID = msg.DeviceID
+		s.lastError = ""
+		s.mu.Unlock()
+		s.log.Info("Spotify Web Playback SDK ready", slog.String("device_id", msg.DeviceID))
+		s.readyOnce.Do(func() { close(s.readyCh) })
+
+	case "not_ready":
+		s.mu.Lock()
+		s.connected = false
+		s.mu.Unlock()
+		s.log.Warn("Spotify Web Playback SDK not ready", slog.String("device_id", msg.DeviceID))
+
+	case "error":
+		errMsg := strings.TrimSpace(msg.Message)
+		if errMsg == "" {
+			errMsg = msg.Kind
+		}
+		s.log.Warn("Spotify Web Playback SDK error", slog.String("kind", msg.Kind), slog.String("message", errMsg))
+
+		s.mu.Lock()
+		s.lastError = fmt.Sprintf("%s: %s", msg.Kind, errMsg)
+		s.mu.Unlock()
+
+		switch msg.Kind {
+		case "authentication_error":
+			s.tokens.Invalidate()
+			s.signalFatal(fmt.Errorf("%w: %s", ErrAuthExpired, errMsg))
+		case "account_error":
+			s.signalFatal(fmt.Errorf("%w: %s", ErrPremiumRequired, errMsg))
+		case "initialization_error", "autoplay_failed":
+			s.signalFatal(fmt.Errorf("spotify web player %s: %s", msg.Kind, errMsg))
+		}
+
+	case "state_changed":
+		s.applyPlayerState(msg)
+
+	case "cmd_result":
+		s.mu.Lock()
+		ch := s.pendingCmds[msg.ID]
+		delete(s.pendingCmds, msg.ID)
+		s.mu.Unlock()
+		if ch != nil {
+			if msg.OK {
+				ch <- nil
+			} else {
+				ch <- errors.New(msg.Error)
+			}
+		}
+
+	case "console":
+		if msg.Level == "error" {
+			s.log.Warn("Chrome player console error", slog.String("text", msg.Text))
+		} else {
+			s.log.Debug("Chrome player console", slog.String("level", msg.Level), slog.String("text", msg.Text))
+		}
+	}
+}
+
+func (s *websdkSession) respondTokenRequest(ctx context.Context, conn *websocket.Conn, reqID int64) {
+	tokCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	accessToken, err := s.tokens.AccessToken(tokCtx)
+	payload := map[string]any{
+		"type": "token_response",
+		"id":   reqID,
+	}
+	if err != nil {
+		payload["error"] = err.Error()
+		if errors.Is(err, ErrAuthExpired) {
+			s.signalFatal(err)
+		}
+	} else {
+		payload["token"] = accessToken
+	}
+
+	writeCtx, writeCancel := context.WithTimeout(ctx, cmdTimeout)
+	defer writeCancel()
+	if writeErr := s.writeWSJSON(writeCtx, conn, payload); writeErr != nil {
+		s.log.Debug("failed sending token_response to player", slog.Any("err", writeErr))
+	}
+}
+
+func (s *websdkSession) applyPlayerState(msg *wsInboundMsg) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if msg.Stopped {
+		s.stopped = true
+		s.paused = false
+		s.buffering = false
+		s.track = nil
+		s.basePosMs = 0
+		s.stateUpdatedAt = time.Now()
+		return
+	}
+
+	s.stopped = false
+	s.paused = msg.Paused
+	s.buffering = msg.Loading
+	s.basePosMs = msg.PositionMs
+	s.stateUpdatedAt = time.Now()
+	if !msg.Paused && !msg.Loading {
+		s.lastError = ""
+	}
+	if msg.Volume != nil && !math.IsNaN(*msg.Volume) {
+		s.volume = clampFloat(*msg.Volume, 0, 1)
+	}
+	if msg.Track != nil {
+		s.track = &TrackInfo{
+			Name:          msg.Track.Name,
+			Artists:       append([]string(nil), msg.Track.Artists...),
+			Album:         msg.Track.Album,
+			AlbumCoverURL: msg.Track.CoverURL,
+			PositionMs:    msg.PositionMs,
+			DurationMs:    msg.DurationMs,
+		}
+	} else {
+		s.track = nil
+	}
+}
+
+func (s *websdkSession) signalFatal(err error) {
+	if err == nil {
+		return
+	}
+	s.fatalOnce.Do(func() {
+		select {
+		case s.fatalCh <- err:
+		default:
+		}
+	})
+}
+
+func (s *websdkSession) writeWSJSON(ctx context.Context, conn *websocket.Conn, payload any) error {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	s.wsWriteMu.Lock()
+	defer s.wsWriteMu.Unlock()
+	return conn.Write(ctx, websocket.MessageText, data)
+}
+
+func (s *websdkSession) sendCommand(ctx context.Context, action string, extra map[string]any) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return fmt.Errorf("spotify session is closed")
+	}
+	conn := s.ws
+	if conn == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("spotify web player is not connected")
+	}
+	s.nextCmdID++
+	id := s.nextCmdID
+	resCh := make(chan error, 1)
+	s.pendingCmds[id] = resCh
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.pendingCmds, id)
+		s.mu.Unlock()
+	}()
+
+	payload := map[string]any{
+		"type":   "cmd",
+		"id":     id,
+		"action": action,
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+
+	if err := s.writeWSJSON(ctx, conn, payload); err != nil {
+		return err
+	}
+
+	select {
+	case err := <-resCh:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *websdkSession) Status(_ context.Context) (*Status, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	out := &Status{
+		Connected:   s.connected,
+		Username:    s.username,
+		DeviceName:  s.deviceName,
+		Stopped:     s.stopped,
+		Paused:      s.paused,
+		Buffering:   s.buffering,
+		Volume:      uint32(math.Round(s.volume * 100)),
+		VolumeSteps: 100,
+		LastError:   s.lastError,
+	}
+	if s.track != nil {
+		pos := s.basePosMs
+		if !s.stopped && !s.paused && !s.buffering && !s.stateUpdatedAt.IsZero() {
+			pos += time.Since(s.stateUpdatedAt).Milliseconds()
+		}
+		if pos < 0 {
+			pos = 0
+		}
+		if s.track.DurationMs > 0 && pos > int64(s.track.DurationMs) {
+			pos = int64(s.track.DurationMs)
+		}
+		cp := *s.track
+		cp.Artists = append([]string(nil), s.track.Artists...)
+		cp.PositionMs = pos
+		out.Track = &cp
+	}
+	return out, nil
+}
+
+func (s *websdkSession) AuthPrompt() *AuthPrompt {
 	return nil
 }
 
-type activeSession struct {
-	svc       *Service
-	pipeline  *audio.Pipeline
-	runCancel context.CancelFunc
-	errCh     <-chan error
-	log       *slog.Logger
-	closeOnce sync.Once
+func (s *websdkSession) Pause(ctx context.Context) error {
+	return s.sendCommand(ctx, "pause", nil)
 }
 
-func (s *activeSession) Status(ctx context.Context) (*Status, error) {
-	return s.svc.Status(ctx)
+func (s *websdkSession) Resume(ctx context.Context) error {
+	return s.sendCommand(ctx, "resume", nil)
 }
 
-func (s *activeSession) AuthPrompt() *AuthPrompt {
-	return s.svc.AuthPrompt()
+func (s *websdkSession) SetVolume(ctx context.Context, percent int) error {
+	if percent < 0 {
+		percent = 0
+	} else if percent > 100 {
+		percent = 100
+	}
+	vol := float64(percent) / 100.0
+	if err := s.sendCommand(ctx, "set_volume", map[string]any{"volume": vol}); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.volume = vol
+	s.mu.Unlock()
+	return nil
 }
 
-func (s *activeSession) Pause(ctx context.Context) error {
-	return s.svc.Pause(ctx)
+func (s *websdkSession) DeviceName() string {
+	return s.deviceName
 }
 
-func (s *activeSession) Resume(ctx context.Context) error {
-	return s.svc.Resume(ctx)
-}
-
-func (s *activeSession) SetVolume(ctx context.Context, percent int) error {
-	return s.svc.SetVolume(ctx, percent)
-}
-
-func (s *activeSession) DeviceName() string {
-	return s.svc.DeviceName()
-}
-
-func (s *activeSession) NewFrameProvider() voice.OpusFrameProvider {
+func (s *websdkSession) NewFrameProvider() voice.OpusFrameProvider {
 	return s.pipeline.NewFrameProvider()
 }
 
-func (s *activeSession) Close(ctx context.Context) error {
+func (s *websdkSession) Close(_ context.Context) error {
 	var closeErr error
 	s.closeOnce.Do(func() {
-		pauseCtx, cancel := context.WithTimeout(ctx, sessionStopTimeout)
-		_ = s.svc.Pause(pauseCtx)
-		cancel()
+		discCtx, discCancel := context.WithTimeout(context.Background(), 1*time.Second)
+		_ = s.sendCommand(discCtx, "disconnect", nil)
+		discCancel()
 
-		s.runCancel()
-		select {
-		case err := <-s.errCh:
-			if err != nil {
-				s.log.Debug("spotify session stopped", slog.Any("err", err))
-			}
-		case <-time.After(sessionStopTimeout):
-			s.log.Warn("timed out waiting for spotify session shutdown")
+		s.mu.Lock()
+		s.closed = true
+		conn := s.ws
+		s.ws = nil
+		for id, ch := range s.pendingCmds {
+			delete(s.pendingCmds, id)
+			ch <- errors.New("spotify session closed")
+		}
+		s.mu.Unlock()
+
+		s.manager.unregisterSession(s.sessionToken)
+		if conn != nil {
+			_ = conn.Close(websocket.StatusNormalClosure, "session closed")
 		}
 
-		if err := s.pipeline.Close(); err != nil {
+		s.stopChromeProcess()
+
+		if s.pipeline != nil {
+			if err := s.pipeline.Close(); err != nil {
+				closeErr = err
+			}
+		}
+
+		unloadCtx, unloadCancel := context.WithTimeout(context.Background(), sessionStopTimeout)
+		if err := unloadModule(unloadCtx, s.sinkModuleID); err != nil && closeErr == nil {
 			closeErr = err
+		}
+		unloadCancel()
+
+		if s.profileDir != "" {
+			if err := os.RemoveAll(s.profileDir); err != nil && closeErr == nil {
+				closeErr = err
+			}
 		}
 	})
 	return closeErr
 }
 
-func parseDeviceType(val string) devicespb.DeviceType {
-	if enumVal, ok := devicespb.DeviceType_value[strings.ToUpper(strings.TrimSpace(val))]; ok {
-		return devicespb.DeviceType(enumVal)
+func (s *websdkSession) stopChromeProcess() {
+	if s.chromeCmd == nil || s.chromeCmd.Process == nil {
+		return
 	}
-	return devicespb.DeviceType_SPEAKER
+	select {
+	case <-s.chromeDone:
+		return
+	default:
+	}
+
+	pid := s.chromeCmd.Process.Pid
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	select {
+	case <-s.chromeDone:
+		return
+	case <-time.After(2 * time.Second):
+	}
+
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	select {
+	case <-s.chromeDone:
+	case <-time.After(1 * time.Second):
+	}
 }
 
 func sanitizeKey(s string) string {
@@ -423,4 +1110,54 @@ func sanitizeKey(s string) string {
 		return "guild"
 	}
 	return b.String()
+}
+
+func randomHex(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func withEnvOverrides(base []string, overrides ...string) []string {
+	keys := make(map[string]struct{}, len(overrides))
+	for _, ov := range overrides {
+		if idx := strings.IndexByte(ov, '='); idx > 0 {
+			keys[ov[:idx]] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		if idx := strings.IndexByte(entry, '='); idx > 0 {
+			if _, drop := keys[entry[:idx]]; drop {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	return append(out, overrides...)
+}
+
+func clampFloat(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func writeHTMLResponse(w http.ResponseWriter, status int, title, body string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(
+		w,
+		"<!doctype html><html><head><meta charset=\"utf-8\"><title>%s</title><style>body{font-family:system-ui,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;line-height:1.5}</style></head><body><h2>%s</h2><p>%s</p></body></html>",
+		html.EscapeString(title),
+		html.EscapeString(title),
+		html.EscapeString(body),
+	)
 }

@@ -15,6 +15,8 @@ var (
 	ErrNotLinked = errors.New("spotify account not linked")
 	// ErrAuthExpired indicates saved Spotify credentials were rejected or expired.
 	ErrAuthExpired = errors.New("spotify credentials expired or revoked")
+	// ErrPremiumRequired indicates the Spotify account does not have an active Premium subscription.
+	ErrPremiumRequired = errors.New("spotify premium subscription required")
 )
 
 // Controller abstracts playback control and status for an active Spotify Connect session.
@@ -52,6 +54,7 @@ type LinkResult struct {
 type Manager interface {
 	LinkStatus(userID string) (LinkStatus, error)
 	StartLink(ctx context.Context, userID string) (*LinkResult, error)
+	CompleteLinkFromURL(ctx context.Context, userID, rawURL string) (string, error)
 	Unlink(userID string) error
 	StartSession(ctx context.Context, userID, sessionKey string) (Session, error)
 	Close() error
@@ -84,5 +87,6 @@ type Status struct {
 	Buffering   bool
 	Volume      uint32
 	VolumeSteps uint32
+	LastError   string
 	Track       *TrackInfo
 }

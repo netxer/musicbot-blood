@@ -29,7 +29,11 @@ func run() int {
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	spManager := spotify.NewManager(cfg, log)
+	spManager, err := spotify.NewManager(cfg, log)
+	if err != nil {
+		log.Error("failed to initialize Spotify manager", slog.Any("err", err))
+		return 1
+	}
 	defer func() {
 		if err := spManager.Close(); err != nil {
 			log.Warn("spotify manager close error", slog.Any("err", err))

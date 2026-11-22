@@ -1,10 +1,22 @@
 package spotify
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
+
+// UserTokens holds per-user Spotify OAuth2 tokens and profile metadata persisted on disk.
+type UserTokens struct {
+	AccessToken   string    `json:"access_token"`
+	RefreshToken  string    `json:"refresh_token"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	SpotifyUserID string    `json:"spotify_user_id"`
+	DisplayName   string    `json:"display_name"`
+}
 
 func validateUserID(userID string) error {
 	if len(userID) == 0 || len(userID) > 32 {
@@ -22,30 +34,102 @@ func userDir(dataDir, userID string) string {
 	return filepath.Join(dataDir, "users", userID)
 }
 
-func userStatePath(dataDir, userID string) string {
-	return filepath.Join(userDir(dataDir, userID), "state.json")
+func userOAuthPath(dataDir, userID string) string {
+	return filepath.Join(userDir(dataDir, userID), "oauth.json")
 }
 
-func userCacheDir(dataDir, userID string) string {
-	return filepath.Join(userDir(dataDir, userID), "cache")
+func loadUserTokens(dataDir, userID string) (*UserTokens, error) {
+	if err := validateUserID(userID); err != nil {
+		return nil, err
+	}
+	path := userOAuthPath(dataDir, userID)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotLinked
+		}
+		return nil, fmt.Errorf("read spotify oauth tokens %q: %w", path, err)
+	}
+	if len(data) == 0 {
+		return nil, ErrNotLinked
+	}
+
+	var tok UserTokens
+	if err := json.Unmarshal(data, &tok); err != nil {
+		return nil, fmt.Errorf("parse spotify oauth tokens %q: %w", path, err)
+	}
+	if tok.RefreshToken == "" {
+		return nil, ErrNotLinked
+	}
+	return &tok, nil
+}
+
+func saveUserTokens(dataDir, userID string, tok *UserTokens) error {
+	if err := validateUserID(userID); err != nil {
+		return err
+	}
+	if tok == nil || tok.RefreshToken == "" {
+		return fmt.Errorf("cannot save empty spotify oauth tokens")
+	}
+
+	dir := userDir(dataDir, userID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create user state dir: %w", err)
+	}
+
+	data, err := json.MarshalIndent(tok, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal spotify oauth tokens: %w", err)
+	}
+
+	target := userOAuthPath(dataDir, userID)
+	tmpPath := target + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open temp oauth file: %w", err)
+	}
+
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write temp oauth file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync temp oauth file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close temp oauth file: %w", err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return fmt.Errorf("replace oauth file %q: %w", target, err)
+	}
+	cleanup = false
+	return nil
 }
 
 func readLinkStatusFromDisk(dataDir, userID string) (LinkStatus, error) {
-	if err := validateUserID(userID); err != nil {
-		return LinkStatus{}, err
-	}
-	store := NewFileStateStore(userStatePath(dataDir, userID))
-	st, err := store.Load()
+	tok, err := loadUserTokens(dataDir, userID)
 	if err != nil {
+		if errors.Is(err, ErrNotLinked) {
+			return LinkStatus{}, nil
+		}
 		return LinkStatus{}, err
 	}
-	if len(st.Credentials.Data) > 0 {
-		return LinkStatus{
-			Linked:   true,
-			Username: st.Credentials.Username,
-		}, nil
+	username := tok.DisplayName
+	if username == "" {
+		username = tok.SpotifyUserID
 	}
-	return LinkStatus{}, nil
+	return LinkStatus{
+		Linked:   true,
+		Username: username,
+	}, nil
 }
 
 func deleteUserData(dataDir, userID string) error {

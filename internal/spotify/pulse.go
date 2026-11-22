@@ -1,0 +1,142 @@
+//go:build !windows
+
+package spotify
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+func createNullSink(ctx context.Context, sinkName string) (int, error) {
+	cmd := exec.CommandContext(
+		ctx,
+		"pactl",
+		"load-module",
+		"module-null-sink",
+		"sink_name="+sinkName,
+		"rate=48000",
+		"channels=2",
+		"format=s16le",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return 0, fmt.Errorf("pactl load-module %s: %w (%s)", sinkName, err, strings.TrimSpace(string(out)))
+	}
+	id, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		return 0, fmt.Errorf("parse pactl module id %q: %w", strings.TrimSpace(string(out)), err)
+	}
+	return id, nil
+}
+
+func unloadModule(ctx context.Context, moduleID int) error {
+	if moduleID <= 0 {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "pactl", "unload-module", strconv.Itoa(moduleID))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("pactl unload-module %d: %w (%s)", moduleID, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type parecCapture struct {
+	cmd       *exec.Cmd
+	stdout    io.ReadCloser
+	stderr    lockedBuffer
+	waitDone  chan error
+	closeOnce sync.Once
+}
+
+func startMonitorCapture(sinkName string) (io.ReadCloser, error) {
+	cmd := exec.Command(
+		"parec",
+		"--raw",
+		"--format=s16le",
+		"--rate=48000",
+		"--channels=2",
+		"--latency-msec=20",
+		"--process-time-msec=10",
+		"--device="+sinkName+".monitor",
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("parec stdout pipe: %w", err)
+	}
+	p := &parecCapture{
+		cmd:      cmd,
+		stdout:   stdout,
+		waitDone: make(chan error, 1),
+	}
+	cmd.Stderr = &p.stderr
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start parec for %s: %w", sinkName, err)
+	}
+
+	go func() {
+		p.waitDone <- cmd.Wait()
+	}()
+
+	return p, nil
+}
+
+func (p *parecCapture) Read(b []byte) (int, error) {
+	n, err := p.stdout.Read(b)
+	if err != nil && n == 0 {
+		if msg := strings.TrimSpace(p.stderr.String()); msg != "" {
+			return 0, fmt.Errorf("%w (parec: %s)", err, msg)
+		}
+	}
+	return n, err
+}
+
+func (p *parecCapture) Close() error {
+	var closeErr error
+	p.closeOnce.Do(func() {
+		if p.cmd.Process != nil {
+			_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGTERM)
+		}
+		closeErr = p.stdout.Close()
+		select {
+		case <-p.waitDone:
+		case <-time.After(1 * time.Second):
+			if p.cmd.Process != nil {
+				_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
+			}
+			select {
+			case <-p.waitDone:
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+	})
+	return closeErr
+}

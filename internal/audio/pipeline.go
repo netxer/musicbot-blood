@@ -20,6 +20,7 @@ const (
 	maxClockGap        = 60 * time.Millisecond
 	frameQueueCap      = 6
 	maxOpusPacketBytes = 4000
+	silenceTailFrames  = 5
 )
 
 // FrameEncoder encodes 960 stereo frames (1920 int16 samples) of 48 kHz PCM into Opus.
@@ -27,13 +28,15 @@ type FrameEncoder interface {
 	Encode(pcm []int16, data []byte) (int, error)
 }
 
-// Pipeline reads raw 44.1 kHz stereo s16le PCM from a FIFO, paces it in real time,
-// resamples to 48 kHz, encodes Opus packets, and serves the active Discord voice provider.
+// Pipeline reads raw stereo s16le PCM (either 44.1 kHz from a FIFO or 48 kHz from PulseAudio),
+// encodes Opus packets, and serves the active Discord voice provider.
 type Pipeline struct {
-	reader   io.ReadCloser
-	fifoPath string
-	encoder  FrameEncoder
-	log      *slog.Logger
+	reader      io.ReadCloser
+	fifoPath    string
+	encoder     FrameEncoder
+	log         *slog.Logger
+	direct48k   bool
+	silenceGate bool
 
 	framesCh  chan []byte
 	nextGen   atomic.Uint64
@@ -46,7 +49,7 @@ type Pipeline struct {
 	closeOnce sync.Once
 }
 
-// NewPipeline creates a named FIFO at fifoPath, initializes libopus, and starts reading audio.
+// NewPipeline creates a named FIFO at fifoPath, initializes libopus, and starts reading 44.1 kHz audio.
 func NewPipeline(fifoPath string, log *slog.Logger) (*Pipeline, error) {
 	if log == nil {
 		log = slog.Default()
@@ -67,18 +70,41 @@ func NewPipeline(fifoPath string, log *slog.Logger) (*Pipeline, error) {
 	return p, nil
 }
 
+// NewPipeline48k initializes libopus and reads pre-paced 48 kHz stereo s16le PCM with silence gating.
+func NewPipeline48k(r io.ReadCloser, log *slog.Logger) (*Pipeline, error) {
+	if log == nil {
+		log = slog.Default()
+	}
+	enc, err := newOpusEncoder()
+	if err != nil {
+		_ = r.Close()
+		return nil, err
+	}
+	return newPipelineWithIO48k(r, enc, log), nil
+}
+
 func newPipelineWithIO(r io.ReadCloser, enc FrameEncoder, log *slog.Logger) *Pipeline {
+	return newPipelineConfigured(r, enc, log, false, false)
+}
+
+func newPipelineWithIO48k(r io.ReadCloser, enc FrameEncoder, log *slog.Logger) *Pipeline {
+	return newPipelineConfigured(r, enc, log, true, true)
+}
+
+func newPipelineConfigured(r io.ReadCloser, enc FrameEncoder, log *slog.Logger, direct48k, silenceGate bool) *Pipeline {
 	if log == nil {
 		log = slog.Default()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Pipeline{
-		reader:   r,
-		encoder:  enc,
-		log:      log,
-		framesCh: make(chan []byte, frameQueueCap),
-		ctx:      ctx,
-		cancel:   cancel,
+		reader:      r,
+		encoder:     enc,
+		log:         log,
+		direct48k:   direct48k,
+		silenceGate: silenceGate,
+		framesCh:    make(chan []byte, frameQueueCap),
+		ctx:         ctx,
+		cancel:      cancel,
 	}
 	p.wg.Add(1)
 	go p.readLoop()
@@ -145,6 +171,46 @@ func (p *Pipeline) enqueueFrame(frame []byte) {
 func (p *Pipeline) readLoop() {
 	defer p.wg.Done()
 
+	if p.direct48k {
+		p.readLoop48k()
+		return
+	}
+	p.readLoop44k()
+}
+
+func (p *Pipeline) readLoop48k() {
+	pcmBytes := make([]byte, OutputBytesPer20ms)
+	outPCM := make([]int16, OutputSamplesPer20ms)
+	opusBuf := make([]byte, maxOpusPacketBytes)
+	silentFrames := silenceTailFrames
+
+	for {
+		if _, err := io.ReadFull(p.reader, pcmBytes); err != nil {
+			if p.isExpectedReadStop(err) {
+				return
+			}
+			p.log.Error("audio pipeline read error", slog.Any("err", err))
+			return
+		}
+
+		decodePCM16(outPCM, pcmBytes)
+		if p.silenceGate {
+			if !isSilentPCM(outPCM) {
+				silentFrames = 0
+			} else if silentFrames < silenceTailFrames {
+				silentFrames++
+			} else {
+				continue
+			}
+		}
+
+		if p.activeGen.Load() != 0 {
+			p.encodeAndEnqueue(outPCM, opusBuf)
+		}
+	}
+}
+
+func (p *Pipeline) readLoop44k() {
 	resampler := NewResampler()
 	pcmBytes := make([]byte, InputBytesPer20ms)
 	inPCM := make([]int16, InputSamplesPer20ms)
@@ -163,7 +229,7 @@ func (p *Pipeline) readLoop() {
 
 	for {
 		if _, err := io.ReadFull(p.reader, pcmBytes); err != nil {
-			if p.ctx.Err() != nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+			if p.isExpectedReadStop(err) {
 				return
 			}
 			p.log.Error("audio pipeline read error", slog.Any("err", err))
@@ -177,17 +243,11 @@ func (p *Pipeline) readLoop() {
 		}
 
 		if p.activeGen.Load() != 0 {
-			for i := range InputSamplesPer20ms {
-				inPCM[i] = int16(binary.LittleEndian.Uint16(pcmBytes[i*2:]))
-			}
+			decodePCM16(inPCM, pcmBytes)
 			if err := resampler.Process(inPCM, outPCM); err != nil {
 				p.log.Error("audio resample error", slog.Any("err", err))
-			} else if n, err := p.encoder.Encode(outPCM, opusBuf); err != nil {
-				p.log.Error("opus encode error", slog.Any("err", err))
-			} else if n > 0 {
-				pkt := make([]byte, n)
-				copy(pkt, opusBuf[:n])
-				p.enqueueFrame(pkt)
+			} else {
+				p.encodeAndEnqueue(outPCM, opusBuf)
 			}
 		}
 
@@ -201,6 +261,42 @@ func (p *Pipeline) readLoop() {
 			}
 		}
 	}
+}
+
+func (p *Pipeline) isExpectedReadStop(err error) bool {
+	return p.ctx.Err() != nil ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, os.ErrClosed) ||
+		errors.Is(err, io.ErrClosedPipe)
+}
+
+func (p *Pipeline) encodeAndEnqueue(outPCM []int16, opusBuf []byte) {
+	n, err := p.encoder.Encode(outPCM, opusBuf)
+	if err != nil {
+		p.log.Error("opus encode error", slog.Any("err", err))
+		return
+	}
+	if n > 0 {
+		pkt := make([]byte, n)
+		copy(pkt, opusBuf[:n])
+		p.enqueueFrame(pkt)
+	}
+}
+
+func decodePCM16(dst []int16, src []byte) {
+	for i := range dst {
+		dst[i] = int16(binary.LittleEndian.Uint16(src[i*2:]))
+	}
+}
+
+func isSilentPCM(samples []int16) bool {
+	for _, s := range samples {
+		if s != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 type frameProvider struct {

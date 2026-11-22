@@ -26,7 +26,7 @@ import (
 const (
 	voiceConnectTimeout  = 15 * time.Second
 	spotifyCallTimeout   = 5 * time.Second
-	spotifyStartTimeout  = 20 * time.Second
+	spotifyStartTimeout  = 35 * time.Second
 	spotifyLinkTimeout   = 20 * time.Second
 	spotifyGreenColor    = 0x1DB954
 	invitePermissions    = discord.PermissionViewChannel | discord.PermissionConnect | discord.PermissionSpeak
@@ -122,6 +122,13 @@ func (b *Bot) registerCommands() error {
 		discord.SlashCommandCreate{
 			Name:        "link",
 			Description: "Get a private link to connect your personal Spotify account",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionString{
+					Name:        "callback_url",
+					Description: "Optional: paste the redirected callback URL if linking from another device",
+					Required:    false,
+				},
+			},
 		},
 		discord.SlashCommandCreate{
 			Name:        "unlink",
@@ -241,6 +248,20 @@ func (b *Bot) handleLink(
 	ctx, cancel := context.WithTimeout(context.Background(), spotifyLinkTimeout)
 	defer cancel()
 
+	if callbackURL := strings.TrimSpace(e.SlashCommandInteractionData().String("callback_url")); callbackURL != "" {
+		username, err := b.spotify.CompleteLinkFromURL(ctx, userID.String(), callbackURL)
+		if err != nil {
+			if errors.Is(err, spotify.ErrPremiumRequired) {
+				b.updateDeferredText(e, "Spotify linking failed: an active **Spotify Premium** subscription is required.\nRun `/link` again with a Premium account.")
+				return
+			}
+			b.updateDeferredText(e, fmt.Sprintf("Could not complete Spotify linking: %v", err))
+			return
+		}
+		b.updateDeferredText(e, fmt.Sprintf("Spotify account linked (**%s**)! Join a voice channel and run `/join` to start listening.", username))
+		return
+	}
+
 	res, err := b.spotify.StartLink(ctx, userID.String())
 	if err != nil {
 		if errors.Is(err, spotify.ErrAlreadyLinked) {
@@ -260,9 +281,8 @@ func (b *Bot) handleLink(
 	embed := discord.Embed{
 		Title: "Link Your Spotify Account",
 		Description: fmt.Sprintf(
-			"Open **%s** and enter code **`%s`**.\nExpires <t:%d:R>.\n\nOnly you can see this message.",
+			"[Click here to authorize Spotify](%s)\nExpires <t:%d:R>.\n\nIf you open the link on another device and your browser redirects to `127.0.0.1`, copy the full URL from your browser's address bar and run `/link callback_url:<url>`.\n\nOnly you can see this message.",
 			res.Prompt.URL,
-			res.Prompt.Code,
 			res.Prompt.ExpiresAt.Unix(),
 		),
 		Color: spotifyGreenColor,
@@ -281,12 +301,15 @@ func (b *Bot) watchLinkCompletion(interactionToken string, res *spotify.LinkResu
 	username, err := res.Result()
 
 	var msg string
-	if err == nil {
+	switch {
+	case err == nil:
 		msg = fmt.Sprintf("Spotify account linked (**%s**)! Join a voice channel and run `/join` to start listening.", username)
-	} else if errors.Is(err, context.Canceled) {
+	case errors.Is(err, context.Canceled):
 		return
-	} else {
-		msg = fmt.Sprintf("Spotify pairing did not complete: %v\nRun `/link` again to get a new code.", err)
+	case errors.Is(err, spotify.ErrPremiumRequired):
+		msg = "Spotify linking failed: an active **Spotify Premium** subscription is required.\nRun `/link` again with a Premium account."
+	default:
+		msg = fmt.Sprintf("Spotify pairing did not complete: %v\nRun `/link` again to get a new link.", err)
 	}
 
 	emptyEmbeds := []discord.Embed{}
@@ -451,6 +474,8 @@ func (b *Bot) handleJoin(
 		switch {
 		case errors.Is(err, spotify.ErrAuthExpired):
 			b.updateDeferredText(e, "Your Spotify login expired or was revoked. Run `/unlink` and then `/link` to reconnect.")
+		case errors.Is(err, spotify.ErrPremiumRequired):
+			b.updateDeferredText(e, "Your Spotify account does not have an active **Spotify Premium** subscription, which is required for playback.")
 		case errors.Is(err, spotify.ErrNotLinked):
 			b.updateDeferredText(e, "Run `/link` first to connect your Spotify account.")
 		default:
@@ -648,6 +673,9 @@ func (b *Bot) handleStatus(
 		})
 	}
 	fields = append(fields, discord.EmbedField{Name: "Your Spotify", Value: linkText, Inline: &inlineTrue})
+	if st.LastError != "" {
+		fields = append(fields, discord.EmbedField{Name: "Playback Notice", Value: st.LastError})
+	}
 
 	embed := discord.Embed{
 		Title:  "Spotify Connect Status",

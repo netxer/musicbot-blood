@@ -1,16 +1,11 @@
-FROM golang:1.26.11-alpine3.23 AS builder
+FROM --platform=linux/amd64 golang:1.26-bookworm AS builder
 
-RUN apk add --no-cache \
+RUN apt-get update && apt-get install -y --no-install-recommends \
 	gcc \
-	musl-dev \
-	pkgconf \
-	alsa-lib-dev \
-	libogg-dev \
-	libvorbis-dev \
-	flac-dev \
-	mpg123-dev \
-	opus-dev \
-	opusfile-dev
+	pkg-config \
+	libopus-dev \
+	libopusfile-dev \
+	&& rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 
@@ -20,26 +15,45 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/musicbot ./cmd/musicbot
 
-FROM alpine:3.23
+FROM --platform=linux/amd64 debian:bookworm-slim
 
-RUN apk add --no-cache \
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
 	ca-certificates \
-	libgcc \
-	gcompat \
-	alsa-lib \
-	libogg \
-	libvorbis \
-	flac-libs \
-	mpg123-libs \
-	opus \
-	opusfile \
-	&& adduser -D -u 10001 bot \
-	&& mkdir -p /data \
+	curl \
+	gnupg \
+	xvfb \
+	pulseaudio \
+	pulseaudio-utils \
+	libopus0 \
+	libopusfile0 \
+	fonts-liberation \
+	libnss3 \
+	libgbm1 \
+	libasound2 \
+	dbus \
+	&& curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/google-chrome.deb \
+	&& apt-get install -y --no-install-recommends /tmp/google-chrome.deb \
+	&& rm -f /tmp/google-chrome.deb \
+	&& test -f /opt/google/chrome/WidevineCdm/_platform_specific/linux_x64/libwidevinecdm.so \
+	&& rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m -u 10001 -s /bin/bash bot \
+	&& mkdir -p /data /tmp/.X11-unix \
+	&& chmod 1777 /tmp/.X11-unix \
 	&& chown -R bot:bot /data
 
 COPY --from=builder /out/musicbot /usr/local/bin/musicbot
+COPY scripts/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh && chmod 755 /usr/local/bin/entrypoint.sh
+
+ENV XDG_RUNTIME_DIR=/tmp/runtime-bot \
+	PULSE_SERVER=unix:/tmp/runtime-bot/pulse/native \
+	CHROME_DISPLAY=:99
 
 USER bot
 VOLUME ["/data"]
+EXPOSE 8080
 
-ENTRYPOINT ["/usr/local/bin/musicbot"]
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

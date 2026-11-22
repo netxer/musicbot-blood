@@ -24,6 +24,8 @@ const (
 	OutputSamplesPer20ms = OutputFramesPer20ms * Channels
 	// InputBytesPer20ms is s16le byte count per 20ms at 44.1 kHz stereo.
 	InputBytesPer20ms = InputSamplesPer20ms * 2
+	// OutputBytesPer20ms is s16le byte count per 20ms at 48 kHz stereo.
+	OutputBytesPer20ms = OutputSamplesPer20ms * 2
 
 	historyFrames = 3
 )
