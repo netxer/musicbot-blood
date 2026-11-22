@@ -9,7 +9,20 @@ export DISPLAY="${CHROME_DISPLAY:-:99}"
 export PULSE_SERVER="unix:${XDG_RUNTIME_DIR}/pulse/native"
 unset DBUS_SESSION_BUS_ADDRESS
 
-WIDEVINE_SO="/opt/google/chrome/WidevineCdm/_platform_specific/linux_x64/libwidevinecdm.so"
+case "$(uname -m)" in
+  x86_64|amd64)
+    WIDEVINE_ARCH="linux_x64"
+    ;;
+  aarch64|arm64)
+    WIDEVINE_ARCH="linux_arm64"
+    ;;
+  *)
+    echo "ERROR: Unsupported architecture: $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+
+WIDEVINE_SO="/opt/google/chrome/WidevineCdm/_platform_specific/${WIDEVINE_ARCH}/libwidevinecdm.so"
 if [ ! -f "$WIDEVINE_SO" ]; then
   echo "ERROR: Widevine CDM missing at $WIDEVINE_SO" >&2
   exit 1

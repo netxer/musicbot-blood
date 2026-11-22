@@ -1,7 +1,6 @@
 services:
   musicbot:
     build: .
-    platform: linux/amd64
     container_name: spotify-discord-musicbot
     restart: unless-stopped
     shm_size: "1g"

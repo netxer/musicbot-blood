@@ -51,7 +51,7 @@ cp .env.example .env
 
 Set `DISCORD_TOKEN`, `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, and `SPOTIFY_REDIRECT_URI`, plus optional `GUILD_IDS` / `ALLOWED_USER_IDS` / `ALLOWED_ROLE_IDS`.
 
-### 4. Build and Run with Docker (`linux/amd64`)
+### 4. Build and Run with Docker (`linux/amd64` & `linux/arm64`)
 
 Build locally with Docker Compose:
 
@@ -61,7 +61,7 @@ docker compose up -d --build
 
 #### Prebuilt Images & CI/CD (GHCR)
 
-GitHub Actions (`.github/workflows/ci-cd.yml`) runs `go vet ./...` and `go test -race -count=1 ./...` on pushes and pull requests to `main`, and automatically builds and publishes `linux/amd64` container images to GitHub Container Registry:
+GitHub Actions (`.github/workflows/ci-cd.yml`) runs `go vet ./...` and `go test -race -count=1 ./...` on pushes and pull requests to `main`, and automatically builds and publishes multi-arch (`linux/amd64`, `linux/arm64`) container images to GitHub Container Registry:
 
 ```bash
 docker pull ghcr.io/netxer/musicbot:latest
