@@ -960,20 +960,26 @@ func (b *Bot) handleQuality(
 	guildID, userID snowflake.ID,
 	roleIDs []snowflake.ID,
 ) {
-	sess, ok := b.requireActiveGuildSession(e, guildID, userID, roleIDs, "quality")
+	if !b.access.IsMemberAuthorized(userID, roleIDs) {
+		b.replyEphemeral(e, "You are not authorized to control this bot.")
+		return
+	}
+
+	sess, ok := b.sessions.GetByGuild(guildID)
 	if !ok {
+		b.replyEphemeral(e, "I'm not connected to a voice channel in this server. Run `/join` first.")
 		return
 	}
 
 	qc, ok := sess.spSession.(audioQualityController)
 	if !ok || qc == nil {
-		b.updateDeferredText(e, "Live audio quality switching is unavailable on this session.")
+		b.replyEphemeral(e, "Live audio quality switching is unavailable on this session.")
 		return
 	}
 
 	rawLevel := strings.TrimSpace(e.SlashCommandInteractionData().String("level"))
 	if rawLevel == "" {
-		b.updateDeferredText(
+		b.replyPublic(
 			e,
 			fmt.Sprintf(
 				"Current Discord audio quality: **%s**.\nSessions always start at **Max (510 kbps)** Opus ceiling (Spotify Web Playback SDK streams at 256 kbps AAC into 48 kHz Opus). Use `/quality level:<preset>` to adjust live.",
@@ -985,16 +991,16 @@ func (b *Bot) handleQuality(
 
 	preset, valid := audio.ParseQualityPreset(rawLevel)
 	if !valid {
-		b.updateDeferredText(e, fmt.Sprintf("Unknown quality preset %q.", rawLevel))
+		b.replyEphemeral(e, fmt.Sprintf("Unknown quality preset %q.", rawLevel))
 		return
 	}
 	if err := qc.SetAudioBitrate(preset.Bitrate); err != nil {
-		b.updateDeferredText(e, fmt.Sprintf("Could not update audio quality: %v", err))
+		b.replyEphemeral(e, fmt.Sprintf("Could not update audio quality: %v", err))
 		return
 	}
-	b.updateDeferredText(
+	b.replyPublic(
 		e,
-		fmt.Sprintf("Audio quality set to **%s** (applied live; resets to Max 510 kbps on bot restart).", preset.Label),
+		fmt.Sprintf("Audio quality switched live to **%s** (active now; resets to Max 510 kbps on restart).", preset.Label),
 	)
 }
 
@@ -1740,6 +1746,14 @@ func (b *Bot) replyEphemeral(e *events.ApplicationCommandInteractionCreate, msg 
 		Flags:   discord.MessageFlagEphemeral,
 	}); err != nil {
 		b.log.Warn("failed to send ephemeral reply", slog.Any("err", err))
+	}
+}
+
+func (b *Bot) replyPublic(e *events.ApplicationCommandInteractionCreate, msg string) {
+	if err := e.CreateMessage(discord.MessageCreate{
+		Content: msg,
+	}); err != nil {
+		b.log.Warn("failed to send reply", slog.Any("err", err))
 	}
 }
 
