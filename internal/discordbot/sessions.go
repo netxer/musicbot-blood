@@ -17,6 +17,7 @@ type guildSession struct {
 	provider    voice.OpusFrameProvider
 	spSession   spotify.Session
 	benchmark   *songBenchmarkTracker
+	queue       *queueCoordinator
 }
 
 type sessionRegistry struct {

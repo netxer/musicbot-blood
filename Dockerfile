@@ -24,6 +24,8 @@ FROM --platform=linux/amd64 debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 	--mount=type=cache,target=/var/lib/apt,sharing=locked \
 	apt-get update && apt-get install -y --no-install-recommends \
@@ -33,6 +35,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 	xvfb \
 	pulseaudio \
 	pulseaudio-utils \
+	ffmpeg \
 	libopus0 \
 	libopusfile0 \
 	fonts-liberation \
@@ -40,6 +43,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 	libgbm1 \
 	libasound2 \
 	dbus \
+	&& curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o /usr/local/bin/yt-dlp \
+	&& chmod 755 /usr/local/bin/yt-dlp \
 	&& curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/google-chrome.deb \
 	&& apt-get install -y --no-install-recommends /tmp/google-chrome.deb \
 	&& rm -f /tmp/google-chrome.deb \

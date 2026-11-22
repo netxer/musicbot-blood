@@ -1,0 +1,1070 @@
+package discordbot
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"musicbot/internal/media"
+	"musicbot/internal/spotify"
+	"musicbot/internal/state"
+)
+
+// QueueStore persists per-guild unified FIFO playback queue items in SQLite.
+type QueueStore interface {
+	Enqueue(ctx context.Context, item state.QueueItem) (state.QueueItem, error)
+	ListQueue(ctx context.Context, guildID string) ([]state.QueueItem, error)
+	QueueCount(ctx context.Context, guildID string) (int, error)
+	PopNextQueueItem(ctx context.Context, guildID string) (*state.QueueItem, error)
+	RemoveQueueItemAt(ctx context.Context, guildID string, position int) (*state.QueueItem, error)
+	ClearQueue(ctx context.Context, guildID string) (int64, error)
+}
+
+type mediaResolver interface {
+	Resolve(ctx context.Context, target string, hintSource media.Source) (*media.ResolvedTrack, error)
+}
+
+type externalPlayer interface {
+	Start(
+		parentCtx context.Context,
+		sinkName string,
+		trackURL string,
+		initialVolume int,
+		onFinish func(naturalEOF bool, err error),
+	) (*media.PlaybackHandle, error)
+}
+
+type spotifyQueueSession interface {
+	PulseSinkName() string
+	ResolveSpotifyItem(ctx context.Context, rawInput string) (*spotify.QueueResult, error)
+	PlayTrackURI(ctx context.Context, uri string) error
+	ResetAudioBuffer()
+	ResetAudioBufferForStop()
+}
+
+type playbackMode int
+
+const (
+	modeSpotifyContext playbackMode = iota
+	modeQueueSpotify
+	modeQueueExternal
+)
+
+type spotifyResumeSnapshot struct {
+	contextURI  string
+	trackURI    string
+	positionMs  int64
+	wasPlaying  bool
+	advanceNext bool
+}
+
+// ExternalNowPlaying describes the currently playing YouTube or SoundCloud track.
+type ExternalNowPlaying struct {
+	Item       state.QueueItem
+	PositionMs int64
+	Volume     int
+}
+
+// QueueAddResult describes the outcome of a /que command.
+type QueueAddResult struct {
+	Item          state.QueueItem
+	StartedNow    bool
+	QueuePosition int // 1-based position if queued; 0 if started immediately
+}
+
+// QueueView holds the live queue snapshot for /queue.
+type QueueView struct {
+	ExternalPlaying *ExternalNowPlaying
+	QueueSpotify    *state.QueueItem
+	Upcoming        []state.QueueItem
+	WillResumeSpot  bool
+}
+
+type queueCoordinator struct {
+	guildID  string
+	store    QueueStore
+	spSess   spotify.Session
+	resolver mediaResolver
+	player   externalPlayer
+	log      *slog.Logger
+
+	ctx           context.Context
+	cancel        context.CancelFunc
+	tailDrainWait time.Duration
+
+	transitionMu sync.Mutex // serializes playback transitions (start/stop/skip/handoff)
+
+	mu              sync.Mutex // protects state fields below
+	closed          bool
+	mode            playbackMode
+	volume          int
+	currentItem     *state.QueueItem
+	externalHandle  *media.PlaybackHandle
+	externalGen     uint64
+	savedSpotify    *spotifyResumeSnapshot
+	history         []state.QueueItem
+	consecErrors    int
+
+	// Last observed Spotify context playback state (modeSpotifyContext).
+	lastSpotTrackURI string
+	lastSpotContext  string
+	lastSpotPosMs    int64
+	lastSpotDurMs    int64
+	lastSpotPaused   bool
+
+	// Observed playback tracking while playing a single queued Spotify track (modeQueueSpotify).
+	queueSpotObservedPlaying bool
+	queueSpotMaxPosMs        int64
+	queueSpotDurMs           int64
+	queueSpotStartedAt       time.Time
+}
+
+func newQueueCoordinator(
+	guildID string,
+	initialVolume int,
+	store QueueStore,
+	spSess spotify.Session,
+	resolver mediaResolver,
+	player externalPlayer,
+	log *slog.Logger,
+) *queueCoordinator {
+	if log == nil {
+		log = slog.Default()
+	}
+	if initialVolume < 0 || initialVolume > 100 {
+		initialVolume = 80
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &queueCoordinator{
+		guildID:  guildID,
+		store:    store,
+		spSess:   spSess,
+		resolver: resolver,
+		player:   player,
+		log:           log.With("component", "queue-coordinator", "guild_id", guildID),
+		ctx:           ctx,
+		cancel:        cancel,
+		tailDrainWait: 1050 * time.Millisecond,
+		mode:          modeSpotifyContext,
+		volume:        initialVolume,
+	}
+}
+
+// Close stops any active external player and prevents further transitions.
+func (q *queueCoordinator) Close() {
+	q.cancel()
+	q.transitionMu.Lock()
+	defer q.transitionMu.Unlock()
+
+	q.mu.Lock()
+	q.closed = true
+	handle := q.externalHandle
+	q.externalHandle = nil
+	q.currentItem = nil
+	q.mode = modeSpotifyContext
+	q.mu.Unlock()
+
+	if handle != nil {
+		handle.Stop()
+	}
+}
+
+// IsPlayingExternal returns true if a YouTube or SoundCloud track is actively playing.
+func (q *queueCoordinator) IsPlayingExternal() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.mode == modeQueueExternal && q.currentItem != nil
+}
+
+// IsManagingQueue returns true if currently playing a DB-queued track (external or queued Spotify).
+func (q *queueCoordinator) IsManagingQueue() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.mode == modeQueueExternal || q.mode == modeQueueSpotify
+}
+
+// SetVolume updates the volume level (0-100%) for active and future external playback.
+func (q *queueCoordinator) SetVolume(percent int) {
+	if percent < 0 {
+		percent = 0
+	} else if percent > 100 {
+		percent = 100
+	}
+	q.mu.Lock()
+	q.volume = percent
+	handle := q.externalHandle
+	q.mu.Unlock()
+	if handle != nil {
+		handle.SetVolume(percent)
+	}
+}
+
+// ExternalStatus returns the currently playing YouTube/SoundCloud track if active, else nil.
+func (q *queueCoordinator) ExternalStatus() *ExternalNowPlaying {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.mode != modeQueueExternal || q.currentItem == nil {
+		return nil
+	}
+	cp := *q.currentItem
+	var posMs int64
+	if q.externalHandle != nil {
+		posMs = q.externalHandle.PositionMs()
+	}
+	return &ExternalNowPlaying{
+		Item:       cp,
+		PositionMs: posMs,
+		Volume:     q.volume,
+	}
+}
+
+// View returns a snapshot of the active track and upcoming SQLite queue for /queue.
+func (q *queueCoordinator) View(ctx context.Context) (QueueView, error) {
+	var upcoming []state.QueueItem
+	if q.store != nil {
+		var err error
+		upcoming, err = q.store.ListQueue(ctx, q.guildID)
+		if err != nil {
+			return QueueView{}, err
+		}
+	}
+
+	q.mu.Lock()
+	view := QueueView{
+		Upcoming:       upcoming,
+		WillResumeSpot: q.savedSpotify != nil && q.savedSpotify.wasPlaying,
+	}
+	if q.mode == modeQueueExternal && q.currentItem != nil {
+		cp := *q.currentItem
+		var posMs int64
+		if q.externalHandle != nil {
+			posMs = q.externalHandle.PositionMs()
+		}
+		view.ExternalPlaying = &ExternalNowPlaying{
+			Item:       cp,
+			PositionMs: posMs,
+			Volume:     q.volume,
+		}
+	} else if q.mode == modeQueueSpotify && q.currentItem != nil {
+		cp := *q.currentItem
+		view.QueueSpotify = &cp
+	}
+	q.mu.Unlock()
+
+	return view, nil
+}
+
+// RemoveAt removes the 1-based position-th item from the SQLite queue.
+func (q *queueCoordinator) RemoveAt(ctx context.Context, position int) (*state.QueueItem, error) {
+	if q.store == nil {
+		return nil, fmt.Errorf("queue storage is unavailable")
+	}
+	return q.store.RemoveQueueItemAt(ctx, q.guildID, position)
+}
+
+// Clear removes all upcoming items from the SQLite queue.
+func (q *queueCoordinator) Clear(ctx context.Context) (int64, error) {
+	if q.store == nil {
+		return 0, fmt.Errorf("queue storage is unavailable")
+	}
+	return q.store.ClearQueue(ctx, q.guildID)
+}
+
+// EnqueueInput resolves a Spotify/YouTube/SoundCloud URL or search query, stores it in SQLite,
+// and starts playback immediately if nothing is currently playing.
+func (q *queueCoordinator) EnqueueInput(ctx context.Context, rawInput, requestedBy string) (*QueueAddResult, error) {
+	if q.store == nil {
+		return nil, fmt.Errorf("queue storage is unavailable")
+	}
+
+	src, normalized, _, err := media.ClassifyInput(rawInput)
+	if err != nil {
+		return nil, err
+	}
+
+	var item state.QueueItem
+	switch src {
+	case media.SourceSpotify:
+		sq, ok := q.spSess.(spotifyQueueSession)
+		if !ok || sq == nil {
+			// Fallback to direct Spotify Queue if session does not support unified resolution (e.g., mocks).
+			res, qErr := q.spSess.Queue(ctx, rawInput)
+			if qErr != nil {
+				return nil, qErr
+			}
+			return &QueueAddResult{
+				Item: state.QueueItem{
+					GuildID:     q.guildID,
+					Source:      string(media.SourceSpotify),
+					URL:         res.URI,
+					Title:       res.Title,
+					Artist:      strings.Join(res.Artists, ", "),
+					DurationMs:  res.DurationMs,
+					RequestedBy: requestedBy,
+				},
+				StartedNow: res.StartedDirect,
+			}, nil
+		}
+		res, rErr := sq.ResolveSpotifyItem(ctx, normalized)
+		if rErr != nil {
+			return nil, rErr
+		}
+		item = state.QueueItem{
+			GuildID:      q.guildID,
+			Source:       string(media.SourceSpotify),
+			URL:          res.URI,
+			Title:        res.Title,
+			Artist:       strings.Join(res.Artists, ", "),
+			DurationMs:   res.DurationMs,
+			ThumbnailURL: res.ThumbnailURL,
+			RequestedBy:  requestedBy,
+		}
+		if item.Title == "" {
+			item.Title = res.URI
+		}
+
+	case media.SourceYouTube, media.SourceSoundCloud:
+		if q.resolver == nil {
+			return nil, fmt.Errorf("YouTube/SoundCloud resolver is unavailable")
+		}
+		resolved, rErr := q.resolver.Resolve(ctx, normalized, src)
+		if rErr != nil {
+			return nil, rErr
+		}
+		item = state.QueueItem{
+			GuildID:      q.guildID,
+			Source:       string(resolved.Source),
+			URL:          resolved.URL,
+			Title:        resolved.Title,
+			Artist:       resolved.Artist,
+			DurationMs:   resolved.DurationMs,
+			ThumbnailURL: resolved.ThumbnailURL,
+			RequestedBy:  requestedBy,
+		}
+
+	default:
+		return nil, fmt.Errorf("unsupported source %q", src)
+	}
+
+	q.transitionMu.Lock()
+	defer q.transitionMu.Unlock()
+
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return nil, fmt.Errorf("session is closed")
+	}
+	curMode := q.mode
+	q.mu.Unlock()
+
+	saved, err := q.store.Enqueue(ctx, item)
+	if err != nil {
+		return nil, err
+	}
+
+	// If idle (nothing playing on Spotify and not already playing a queue item), start immediately.
+	if curMode == modeSpotifyContext {
+		spotifyActive := q.isSpotifyActivelyPlaying(ctx)
+		if !spotifyActive {
+			if startErr := q.startNextFromQueueLocked(ctx); startErr != nil {
+				return nil, startErr
+			}
+			return &QueueAddResult{
+				Item:          saved,
+				StartedNow:    true,
+				QueuePosition: 0,
+			}, nil
+		}
+	}
+
+	pos, _ := q.store.QueueCount(ctx, q.guildID)
+	return &QueueAddResult{
+		Item:          saved,
+		StartedNow:    false,
+		QueuePosition: pos,
+	}, nil
+}
+
+func (q *queueCoordinator) isSpotifyActivelyPlaying(ctx context.Context) bool {
+	if q.spSess == nil {
+		return false
+	}
+	stCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	st, err := q.spSess.Status(stCtx)
+	cancel()
+	if err == nil && st != nil {
+		if !st.Stopped && !st.Paused && st.Track != nil && st.Track.URI != "" {
+			q.mu.Lock()
+			q.lastSpotTrackURI = st.Track.URI
+			q.lastSpotContext = st.ContextURI
+			q.lastSpotPosMs = st.Track.PositionMs
+			q.lastSpotDurMs = int64(st.Track.DurationMs)
+			q.lastSpotPaused = false
+			q.mu.Unlock()
+			return true
+		}
+		return false
+	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.lastSpotTrackURI != "" && !q.lastSpotPaused
+}
+
+// OnSpotifyPositionTick tracks live Spotify playback progress for end-of-track detection.
+func (q *queueCoordinator) OnSpotifyPositionTick(tick spotify.PositionTick) {
+	if tick.TrackURI == "" {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return
+	}
+	switch q.mode {
+	case modeSpotifyContext:
+		if tick.TrackURI == q.lastSpotTrackURI {
+			q.lastSpotPosMs = tick.PositionMs
+			if tick.DurationMs > 0 {
+				q.lastSpotDurMs = int64(tick.DurationMs)
+			}
+			q.lastSpotPaused = tick.Paused
+		}
+	case modeQueueSpotify:
+		if q.currentItem != nil && tick.TrackURI == q.currentItem.URL {
+			if !tick.Paused && !tick.Loading {
+				q.queueSpotObservedPlaying = true
+			}
+			if tick.PositionMs > q.queueSpotMaxPosMs {
+				q.queueSpotMaxPosMs = tick.PositionMs
+			}
+			if tick.DurationMs > 0 {
+				q.queueSpotDurMs = int64(tick.DurationMs)
+			}
+		}
+	}
+}
+
+// OnSpotifyState observes Spotify state changes to hand off to the DB queue when a Spotify
+// track finishes, and to advance when a DB-queued Spotify track finishes.
+func (q *queueCoordinator) OnSpotifyState(st *spotify.Status) {
+	if st == nil {
+		return
+	}
+	q.transitionMu.Lock()
+	defer q.transitionMu.Unlock()
+
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	mode := q.mode
+	prevTrackURI := q.lastSpotTrackURI
+	prevPaused := q.lastSpotPaused
+	prevPosMs := q.lastSpotPosMs
+	prevDurMs := q.lastSpotDurMs
+	curItem := q.currentItem
+	obsPlaying := q.queueSpotObservedPlaying
+	maxPos := q.queueSpotMaxPosMs
+	qDur := q.queueSpotDurMs
+	startedAt := q.queueSpotStartedAt
+	q.mu.Unlock()
+
+	switch mode {
+	case modeSpotifyContext:
+		// Track volume changes from Spotify app too.
+		if st.Connected && st.VolumeSteps > 0 {
+			pct := int((st.Volume * 100) / st.VolumeSteps)
+			q.mu.Lock()
+			q.volume = pct
+			q.mu.Unlock()
+		}
+
+		curURI := ""
+		var curPos, curDur int64
+		if st.Track != nil {
+			curURI = st.Track.URI
+			curPos = st.Track.PositionMs
+			curDur = int64(st.Track.DurationMs)
+		}
+
+		hasQueued := false
+		if q.store != nil {
+			dbCtx, dbCancel := context.WithTimeout(q.ctx, 2*time.Second)
+			cnt, err := q.store.QueueCount(dbCtx, q.guildID)
+			dbCancel()
+			hasQueued = err == nil && cnt > 0
+		}
+
+		if hasQueued && prevTrackURI != "" {
+			// Case 1: Spotify automatically advanced from the finishing track to the next track in its context.
+			if !st.Stopped && curURI != "" && curURI != prevTrackURI {
+				snap := &spotifyResumeSnapshot{
+					contextURI: st.ContextURI,
+					trackURI:   curURI,
+					positionMs: 0,
+					wasPlaying: true,
+				}
+				q.mu.Lock()
+				q.savedSpotify = snap
+				q.lastSpotTrackURI = curURI
+				q.lastSpotContext = st.ContextURI
+				q.lastSpotPosMs = 0
+				q.lastSpotDurMs = curDur
+				q.lastSpotPaused = true
+				q.mu.Unlock()
+
+				q.pauseSpotifyBestEffort()
+				if err := q.startNextFromQueueLocked(q.ctx); err != nil {
+					q.log.Warn("failed handing off from Spotify to queued track", slog.Any("err", err))
+				}
+				return
+			}
+
+			// Case 2: Spotify reached end of a single track / end of playlist and stopped or paused at 0.
+			endedAtTail := st.Stopped ||
+				(st.Paused && !prevPaused && curURI == prevTrackURI && prevDurMs > 0 && prevPosMs >= prevDurMs-6000 && curPos <= 2000)
+			if endedAtTail {
+				q.mu.Lock()
+				q.savedSpotify = nil
+				q.lastSpotTrackURI = ""
+				q.lastSpotPaused = true
+				q.mu.Unlock()
+
+				if err := q.startNextFromQueueLocked(q.ctx); err != nil {
+					q.log.Warn("failed starting queued track after Spotify ended", slog.Any("err", err))
+				}
+				return
+			}
+		}
+
+		// Normal Spotify state tracking.
+		q.mu.Lock()
+		if st.Stopped || curURI == "" {
+			q.lastSpotTrackURI = ""
+			q.lastSpotContext = ""
+			q.lastSpotPosMs = 0
+			q.lastSpotDurMs = 0
+			q.lastSpotPaused = true
+		} else {
+			q.lastSpotTrackURI = curURI
+			q.lastSpotContext = st.ContextURI
+			q.lastSpotPosMs = curPos
+			q.lastSpotDurMs = curDur
+			q.lastSpotPaused = st.Paused
+		}
+		q.mu.Unlock()
+
+	case modeQueueSpotify:
+		if curItem == nil {
+			return
+		}
+		curURI := ""
+		var curPos, curDur int64
+		if st.Track != nil {
+			curURI = st.Track.URI
+			curPos = st.Track.PositionMs
+			curDur = int64(st.Track.DurationMs)
+		}
+
+		if curURI == curItem.URL {
+			if !st.Paused && !st.Buffering {
+				obsPlaying = true
+			}
+			if curPos > maxPos {
+				maxPos = curPos
+			}
+			if curDur > 0 {
+				qDur = curDur
+			}
+			q.mu.Lock()
+			q.queueSpotObservedPlaying = obsPlaying
+			q.queueSpotMaxPosMs = maxPos
+			q.queueSpotDurMs = qDur
+			q.mu.Unlock()
+
+			// Single Spotify track finished and paused back at 0ms.
+			nearEnd := qDur > 0 && (maxPos >= qDur-6000 || time.Since(startedAt) >= time.Duration(max(qDur-4000, 1000))*time.Millisecond)
+			if obsPlaying && st.Paused && curPos <= 2000 && nearEnd {
+				q.advanceAfterQueueItemLocked(q.ctx, true)
+			}
+			return
+		}
+
+		// Spotify stopped after finishing the queued track.
+		if obsPlaying && (st.Stopped || curURI == "") {
+			q.advanceAfterQueueItemLocked(q.ctx, true)
+			return
+		}
+
+		// Spotify autoplay/radio jumped to a different track after the queued track ended.
+		if obsPlaying && curURI != "" && curURI != curItem.URL {
+			q.pauseSpotifyBestEffort()
+			q.advanceAfterQueueItemLocked(q.ctx, true)
+		}
+
+	case modeQueueExternal:
+		// Ignore Spotify's paused state notifications while YouTube/SoundCloud owns audio output.
+	}
+}
+
+// Skip handles /next across YouTube, SoundCloud, queued Spotify tracks, and Spotify context.
+func (q *queueCoordinator) Skip(ctx context.Context) (string, error) {
+	q.transitionMu.Lock()
+	defer q.transitionMu.Unlock()
+
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return "", fmt.Errorf("session is closed")
+	}
+	mode := q.mode
+	curItem := q.currentItem
+	handle := q.externalHandle
+	q.mu.Unlock()
+
+	switch mode {
+	case modeQueueExternal:
+		q.mu.Lock()
+		q.externalHandle = nil
+		q.externalGen++
+		q.mu.Unlock()
+		if handle != nil {
+			handle.Stop()
+		}
+		q.resetPipelineBuffer()
+		msg, err := q.advanceAfterQueueItemLocked(ctx, true)
+		if err != nil {
+			return "", err
+		}
+		if msg != "" {
+			return "Skipped **" + formatItemTitle(curItem) + "**. " + msg, nil
+		}
+		return "Skipped **" + formatItemTitle(curItem) + "**.", nil
+
+	case modeQueueSpotify:
+		q.pauseSpotifyBestEffort()
+		q.resetPipelineBuffer()
+		msg, err := q.advanceAfterQueueItemLocked(ctx, true)
+		if err != nil {
+			return "", err
+		}
+		if msg != "" {
+			return "Skipped **" + formatItemTitle(curItem) + "**. " + msg, nil
+		}
+		return "Skipped **" + formatItemTitle(curItem) + "**.", nil
+
+	case modeSpotifyContext:
+		// If DB queue has upcoming items, skip the current Spotify song and start the DB queue now.
+		hasQueued := false
+		if q.store != nil {
+			cnt, err := q.store.QueueCount(ctx, q.guildID)
+			hasQueued = err == nil && cnt > 0
+		}
+		if hasQueued {
+			q.captureCurrentSpotifyForSkipLocked(ctx)
+			q.pauseSpotifyBestEffort()
+			q.resetPipelineBuffer()
+			if err := q.startNextFromQueueLocked(ctx); err != nil {
+				return "", err
+			}
+			q.mu.Lock()
+			started := q.currentItem
+			q.mu.Unlock()
+			if started != nil {
+				return fmt.Sprintf("Skipped to **%s** (%s).", formatItemTitle(started), media.Source(started.Source).Label()), nil
+			}
+			return "Skipped to the next queued song.", nil
+		}
+
+		// Empty DB queue: delegate straight to Spotify Connect.
+		if err := q.spSess.Next(ctx); err != nil {
+			return "", err
+		}
+		return "Skipped to the next track.", nil
+	}
+
+	return "Skipped to the next track.", nil
+}
+
+// Previous handles /previous across YouTube/SoundCloud and Spotify.
+func (q *queueCoordinator) Previous(ctx context.Context) (string, error) {
+	q.transitionMu.Lock()
+	defer q.transitionMu.Unlock()
+
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return "", fmt.Errorf("session is closed")
+	}
+	mode := q.mode
+	curItem := q.currentItem
+	handle := q.externalHandle
+	var prevItem *state.QueueItem
+	if len(q.history) > 0 {
+		cp := q.history[len(q.history)-1]
+		prevItem = &cp
+	}
+	q.mu.Unlock()
+
+	if mode == modeQueueExternal && curItem != nil {
+		var posMs int64
+		if handle != nil {
+			posMs = handle.PositionMs()
+		}
+		// Restart current external track if >3s in or no previous queue history; otherwise play previous item.
+		target := *curItem
+		restarted := true
+		if posMs <= 3000 && prevItem != nil {
+			target = *prevItem
+			restarted = false
+			q.mu.Lock()
+			if len(q.history) > 0 {
+				q.history = q.history[:len(q.history)-1]
+			}
+			q.mu.Unlock()
+		}
+
+		q.mu.Lock()
+		q.externalHandle = nil
+		q.externalGen++
+		q.mu.Unlock()
+		if handle != nil {
+			handle.Stop()
+		}
+		q.resetPipelineBuffer()
+		if err := q.playQueueItemLocked(ctx, target); err != nil {
+			return "", err
+		}
+		if restarted {
+			return fmt.Sprintf("Restarted **%s**.", formatItemTitle(&target)), nil
+		}
+		return fmt.Sprintf("Returned to **%s** (%s).", formatItemTitle(&target), media.Source(target.Source).Label()), nil
+	}
+
+	if err := q.spSess.Previous(ctx); err != nil {
+		return "", err
+	}
+	return "Returned to the previous track.", nil
+}
+
+func (q *queueCoordinator) captureCurrentSpotifyForSkipLocked(ctx context.Context) {
+	stCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	st, err := q.spSess.Status(stCtx)
+	cancel()
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if err == nil && st != nil && !st.Stopped && st.Track != nil && st.Track.URI != "" {
+		if st.ContextURI != "" {
+			q.savedSpotify = &spotifyResumeSnapshot{
+				contextURI:  st.ContextURI,
+				trackURI:    st.Track.URI,
+				positionMs:  0,
+				wasPlaying:  true,
+				advanceNext: true,
+			}
+		} else {
+			q.savedSpotify = nil
+		}
+		return
+	}
+	if q.lastSpotContext != "" && q.lastSpotTrackURI != "" {
+		q.savedSpotify = &spotifyResumeSnapshot{
+			contextURI:  q.lastSpotContext,
+			trackURI:    q.lastSpotTrackURI,
+			positionMs:  0,
+			wasPlaying:  true,
+			advanceNext: true,
+		}
+	}
+}
+
+func (q *queueCoordinator) startNextFromQueueLocked(ctx context.Context) error {
+	if q.store == nil {
+		return nil
+	}
+	for attempts := 0; attempts < 5; attempts++ {
+		item, err := q.store.PopNextQueueItem(ctx, q.guildID)
+		if err != nil {
+			return err
+		}
+		if item == nil {
+			_, resErr := q.resumeSavedSpotifyLocked(ctx)
+			return resErr
+		}
+		if err := q.playQueueItemLocked(ctx, *item); err != nil {
+			q.log.Warn("failed starting queued item; skipping to next",
+				slog.String("source", item.Source),
+				slog.String("title", item.Title),
+				slog.Any("err", err),
+			)
+			continue
+		}
+		q.mu.Lock()
+		q.consecErrors = 0
+		q.mu.Unlock()
+		return nil
+	}
+	return fmt.Errorf("failed starting queued tracks after multiple attempts")
+}
+
+func (q *queueCoordinator) advanceAfterQueueItemLocked(ctx context.Context, recordHistory bool) (string, error) {
+	q.mu.Lock()
+	if recordHistory && q.currentItem != nil {
+		q.history = append(q.history, *q.currentItem)
+		if len(q.history) > 20 {
+			q.history = q.history[len(q.history)-20:]
+		}
+	}
+	q.currentItem = nil
+	q.mu.Unlock()
+
+	if q.store != nil {
+		item, err := q.store.PopNextQueueItem(ctx, q.guildID)
+		if err != nil {
+			return "", err
+		}
+		if item != nil {
+			if playErr := q.playQueueItemLocked(ctx, *item); playErr != nil {
+				q.log.Warn("failed starting next queued item", slog.String("title", item.Title), slog.Any("err", playErr))
+				q.mu.Lock()
+				q.consecErrors++
+				tooMany := q.consecErrors >= 3
+				q.mu.Unlock()
+				if !tooMany {
+					return q.advanceAfterQueueItemLocked(ctx, false)
+				}
+				return "", playErr
+			}
+			q.mu.Lock()
+			q.consecErrors = 0
+			q.mu.Unlock()
+			return fmt.Sprintf("Now playing **%s** (%s).", formatItemTitle(item), media.Source(item.Source).Label()), nil
+		}
+	}
+
+	resumed, err := q.resumeSavedSpotifyLocked(ctx)
+	if err != nil {
+		return "", err
+	}
+	if resumed {
+		return "Queue finished — resuming Spotify.", nil
+	}
+	return "", nil
+}
+
+func (q *queueCoordinator) playQueueItemLocked(ctx context.Context, item state.QueueItem) error {
+	switch media.Source(item.Source) {
+	case media.SourceSpotify:
+		sq, ok := q.spSess.(spotifyQueueSession)
+		if !ok || sq == nil {
+			return fmt.Errorf("Spotify session does not support unified queue playback")
+		}
+		q.mu.Lock()
+		q.mode = modeQueueSpotify
+		cp := item
+		q.currentItem = &cp
+		q.queueSpotObservedPlaying = false
+		q.queueSpotMaxPosMs = 0
+		q.queueSpotDurMs = item.DurationMs
+		q.queueSpotStartedAt = time.Now()
+		q.mu.Unlock()
+
+		sq.ResetAudioBuffer()
+		playCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := sq.PlayTrackURI(playCtx, item.URL)
+		cancel()
+		if err != nil {
+			q.mu.Lock()
+			q.mode = modeSpotifyContext
+			q.currentItem = nil
+			q.mu.Unlock()
+			return err
+		}
+		q.log.Info("started queued Spotify track", slog.String("title", item.Title), slog.String("uri", item.URL))
+		return nil
+
+	case media.SourceYouTube, media.SourceSoundCloud:
+		if q.player == nil {
+			return fmt.Errorf("external audio player is unavailable")
+		}
+		sq, ok := q.spSess.(spotifyQueueSession)
+		if !ok || sq == nil || sq.PulseSinkName() == "" {
+			return fmt.Errorf("audio sink unavailable for YouTube/SoundCloud playback")
+		}
+		sinkName := sq.PulseSinkName()
+
+		q.mu.Lock()
+		q.mode = modeQueueExternal
+		cp := item
+		q.currentItem = &cp
+		q.externalGen++
+		gen := q.externalGen
+		vol := q.volume
+		q.mu.Unlock()
+
+		sq.ResetAudioBuffer()
+		handle, err := q.player.Start(q.ctx, sinkName, item.URL, vol, func(naturalEOF bool, playErr error) {
+			go q.onExternalTrackFinished(gen, item, naturalEOF, playErr)
+		})
+		if err != nil {
+			q.mu.Lock()
+			if q.externalGen == gen {
+				q.mode = modeSpotifyContext
+				q.currentItem = nil
+			}
+			q.mu.Unlock()
+			return err
+		}
+
+		q.mu.Lock()
+		if q.closed || q.externalGen != gen {
+			q.mu.Unlock()
+			handle.Stop()
+			return nil
+		}
+		q.externalHandle = handle
+		q.mu.Unlock()
+
+		q.log.Info("started queued external track",
+			slog.String("source", item.Source),
+			slog.String("title", item.Title),
+			slog.String("url", item.URL),
+		)
+		return nil
+
+	default:
+		return fmt.Errorf("unsupported queued track source %q", item.Source)
+	}
+}
+
+func (q *queueCoordinator) onExternalTrackFinished(gen uint64, item state.QueueItem, naturalEOF bool, playErr error) {
+	if naturalEOF && playErr == nil && q.tailDrainWait > 0 {
+		// Allow the 1-second audio pipeline prebuffer tail of the finishing YT/SC song to play out completely.
+		timer := time.NewTimer(q.tailDrainWait)
+		select {
+		case <-q.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+
+	q.transitionMu.Lock()
+	defer q.transitionMu.Unlock()
+
+	q.mu.Lock()
+	if q.closed || q.externalGen != gen || q.mode != modeQueueExternal {
+		q.mu.Unlock()
+		return
+	}
+	q.externalHandle = nil
+	if !naturalEOF && playErr != nil {
+		q.consecErrors++
+	} else {
+		q.consecErrors = 0
+	}
+	tooMany := q.consecErrors >= 3
+	q.mu.Unlock()
+
+	if playErr != nil {
+		q.log.Warn("external track playback ended with error",
+			slog.String("source", item.Source),
+			slog.String("title", item.Title),
+			slog.Any("err", playErr),
+		)
+		if tooMany {
+			q.mu.Lock()
+			q.mode = modeSpotifyContext
+			q.currentItem = nil
+			q.mu.Unlock()
+			_, _ = q.resumeSavedSpotifyLocked(q.ctx)
+			return
+		}
+	} else {
+		q.log.Info("external track completed",
+			slog.String("source", item.Source),
+			slog.String("title", item.Title),
+		)
+	}
+
+	if _, err := q.advanceAfterQueueItemLocked(q.ctx, naturalEOF); err != nil {
+		q.log.Warn("failed advancing queue after external track ended", slog.Any("err", err))
+	}
+}
+
+func (q *queueCoordinator) resumeSavedSpotifyLocked(ctx context.Context) (bool, error) {
+	q.mu.Lock()
+	snap := q.savedSpotify
+	q.savedSpotify = nil
+	q.mode = modeSpotifyContext
+	q.currentItem = nil
+	q.mu.Unlock()
+
+	if snap == nil || !snap.wasPlaying || (snap.contextURI == "" && snap.trackURI == "") {
+		q.resetPipelineBufferForStop()
+		return false, nil
+	}
+
+	q.resetPipelineBuffer()
+	resumeCtx, cancel := context.WithTimeout(ctx, spotifyResumeTimeout)
+	err := q.spSess.ResumePlayback(resumeCtx, snap.contextURI, snap.trackURI, snap.positionMs)
+	cancel()
+	if err != nil {
+		q.log.Warn("failed resuming Spotify after DB queue finished", slog.Any("err", err))
+		return false, err
+	}
+	if snap.advanceNext {
+		nextCtx, nextCancel := context.WithTimeout(ctx, spotifyCallTimeout)
+		_ = q.spSess.Next(nextCtx)
+		nextCancel()
+	}
+	q.log.Info("resumed Spotify playback after queue finished",
+		slog.String("context_uri", snap.contextURI),
+		slog.String("track_uri", snap.trackURI),
+		slog.Int64("position_ms", snap.positionMs),
+		slog.Bool("advance_next", snap.advanceNext),
+	)
+	return true, nil
+}
+
+func (q *queueCoordinator) pauseSpotifyBestEffort() {
+	if q.spSess == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(q.ctx, 3*time.Second)
+	_ = q.spSess.Pause(ctx)
+	cancel()
+}
+
+func (q *queueCoordinator) resetPipelineBuffer() {
+	if sq, ok := q.spSess.(spotifyQueueSession); ok && sq != nil {
+		sq.ResetAudioBuffer()
+	}
+}
+
+func (q *queueCoordinator) resetPipelineBufferForStop() {
+	if sq, ok := q.spSess.(spotifyQueueSession); ok && sq != nil {
+		sq.ResetAudioBufferForStop()
+	}
+}
+
+func formatItemTitle(item *state.QueueItem) string {
+	if item == nil {
+		return "Unknown Track"
+	}
+	title := strings.TrimSpace(item.Title)
+	if title == "" {
+		title = item.URL
+	}
+	if artist := strings.TrimSpace(item.Artist); artist != "" {
+		return fmt.Sprintf("%s — %s", title, artist)
+	}
+	return title
+}

@@ -331,49 +331,61 @@ func mapSpotifyAPIError(statusCode int, body []byte) error {
 
 // FetchDisplayTitle resolves track/episode title and artist names best-effort for Discord feedback.
 func (c *playerAPIClient) FetchDisplayTitle(ctx context.Context, accessToken, kind, id string) (string, []string) {
-	if title, artists := c.fetchWebAPITitle(ctx, accessToken, kind, id); title != "" {
-		return title, artists
-	}
-	if title := c.fetchOEmbedTitle(ctx, kind, id); title != "" {
-		return title, nil
-	}
-	return "", nil
+	title, artists, _, _ := c.FetchTrackMeta(ctx, accessToken, kind, id)
+	return title, artists
 }
 
-func (c *playerAPIClient) fetchWebAPITitle(ctx context.Context, accessToken, kind, id string) (string, []string) {
+// FetchTrackMeta resolves track/episode title, artists, duration (ms), and thumbnail URL best-effort.
+func (c *playerAPIClient) FetchTrackMeta(ctx context.Context, accessToken, kind, id string) (title string, artists []string, durationMs int64, thumbURL string) {
+	if t, a, d, th := c.fetchWebAPIMeta(ctx, accessToken, kind, id); t != "" {
+		return t, a, d, th
+	}
+	if t, th := c.fetchOEmbedMeta(ctx, kind, id); t != "" {
+		return t, nil, 0, th
+	}
+	return "", nil, 0, ""
+}
+
+func (c *playerAPIClient) fetchWebAPIMeta(ctx context.Context, accessToken, kind, id string) (string, []string, int64, string) {
 	if accessToken == "" || (kind != "track" && kind != "episode") {
-		return "", nil
+		return "", nil, 0, ""
 	}
 	endpoint := fmt.Sprintf("%s/v1/%ss/%s", c.apiBaseURL, kind, url.PathEscape(id))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return "", nil
+		return "", nil, 0, ""
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", nil
+		return "", nil, 0, ""
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", nil
+		return "", nil, 0, ""
 	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if err != nil {
-		return "", nil
+		return "", nil, 0, ""
 	}
 
 	if kind == "track" {
 		var tr struct {
-			Name    string `json:"name"`
+			Name       string `json:"name"`
+			DurationMs int64  `json:"duration_ms"`
+			Album      struct {
+				Images []struct {
+					URL string `json:"url"`
+				} `json:"images"`
+			} `json:"album"`
 			Artists []struct {
 				Name string `json:"name"`
 			} `json:"artists"`
 		}
 		if err := json.Unmarshal(data, &tr); err != nil {
-			return "", nil
+			return "", nil, 0, ""
 		}
 		artists := make([]string, 0, len(tr.Artists))
 		for _, a := range tr.Artists {
@@ -381,46 +393,59 @@ func (c *playerAPIClient) fetchWebAPITitle(ctx context.Context, accessToken, kin
 				artists = append(artists, a.Name)
 			}
 		}
-		return strings.TrimSpace(tr.Name), artists
+		thumb := ""
+		if len(tr.Album.Images) > 0 {
+			thumb = strings.TrimSpace(tr.Album.Images[0].URL)
+		}
+		return strings.TrimSpace(tr.Name), artists, tr.DurationMs, thumb
 	}
 
 	var ep struct {
-		Name string `json:"name"`
+		Name       string `json:"name"`
+		DurationMs int64  `json:"duration_ms"`
+		Images     []struct {
+			URL string `json:"url"`
+		} `json:"images"`
 		Show struct {
 			Name string `json:"name"`
 		} `json:"show"`
 	}
 	if err := json.Unmarshal(data, &ep); err != nil {
-		return "", nil
+		return "", nil, 0, ""
 	}
 	var show []string
 	if strings.TrimSpace(ep.Show.Name) != "" {
 		show = []string{strings.TrimSpace(ep.Show.Name)}
 	}
-	return strings.TrimSpace(ep.Name), show
+	thumb := ""
+	if len(ep.Images) > 0 {
+		thumb = strings.TrimSpace(ep.Images[0].URL)
+	}
+	return strings.TrimSpace(ep.Name), show, ep.DurationMs, thumb
 }
 
-func (c *playerAPIClient) fetchOEmbedTitle(ctx context.Context, kind, id string) string {
+func (c *playerAPIClient) fetchOEmbedMeta(ctx context.Context, kind, id string) (string, string) {
 	target := fmt.Sprintf("https://open.spotify.com/%s/%s", kind, id)
 	endpoint := c.oembedURL + "?url=" + url.QueryEscape(target)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return ""
+		return "", ""
 	}
 
 	var out struct {
-		Title string `json:"title"`
+		Title        string `json:"title"`
+		ThumbnailURL string `json:"thumbnail_url"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
-		return ""
+		return "", ""
 	}
-	return strings.TrimSpace(out.Title)
+	return strings.TrimSpace(out.Title), strings.TrimSpace(out.ThumbnailURL)
 }

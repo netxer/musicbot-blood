@@ -39,6 +39,8 @@ type QueueResult struct {
 	URI           string
 	Title         string
 	Artists       []string
+	DurationMs    int64
+	ThumbnailURL  string
 	StartedDirect bool
 }
 

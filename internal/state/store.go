@@ -58,7 +58,37 @@ CREATE TABLE IF NOT EXISTS song_benchmarks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_song_benchmarks_guild_ended
-ON song_benchmarks (guild_id, ended_at DESC);`
+ON song_benchmarks (guild_id, ended_at DESC);
+
+CREATE TABLE IF NOT EXISTS play_queue (
+	id            INTEGER PRIMARY KEY AUTOINCREMENT,
+	guild_id      TEXT NOT NULL,
+	source        TEXT NOT NULL,
+	url           TEXT NOT NULL,
+	title         TEXT NOT NULL DEFAULT '',
+	artist        TEXT NOT NULL DEFAULT '',
+	duration_ms   INTEGER NOT NULL DEFAULT 0,
+	thumbnail_url TEXT NOT NULL DEFAULT '',
+	requested_by  TEXT NOT NULL DEFAULT '',
+	created_at    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_play_queue_guild_id
+ON play_queue (guild_id, id ASC);`
+
+// QueueItem represents one track waiting in a server's unified playback queue (Spotify, YouTube, or SoundCloud).
+type QueueItem struct {
+	ID           int64
+	GuildID      string
+	Source       string // "spotify", "youtube", "soundcloud"
+	URL          string // canonical URL or Spotify URI
+	Title        string
+	Artist       string
+	DurationMs   int64
+	ThumbnailURL string
+	RequestedBy  string // Discord user ID
+	CreatedAt    time.Time
+}
 
 // SongBenchmark captures per-track playback duration, audio pipeline jitter, and CPU telemetry.
 type SongBenchmark struct {
@@ -432,6 +462,157 @@ LIMIT ?;`
 	return out, nil
 }
 
+// Enqueue appends a track to guildID's FIFO playback queue and returns the persisted item with ID populated.
+func (s *Store) Enqueue(ctx context.Context, item QueueItem) (QueueItem, error) {
+	createdAt := item.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	const q = `
+INSERT INTO play_queue (
+	guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`
+
+	res, err := s.db.ExecContext(
+		ctx,
+		q,
+		item.GuildID,
+		item.Source,
+		item.URL,
+		item.Title,
+		item.Artist,
+		item.DurationMs,
+		item.ThumbnailURL,
+		item.RequestedBy,
+		createdAt.UnixMilli(),
+	)
+	if err != nil {
+		return QueueItem{}, fmt.Errorf("enqueue item %s: %w", item.GuildID, err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return QueueItem{}, fmt.Errorf("enqueue last insert id %s: %w", item.GuildID, err)
+	}
+	item.ID = id
+	item.CreatedAt = createdAt
+	return item, nil
+}
+
+// ListQueue returns all queued tracks for guildID in FIFO order (oldest first).
+func (s *Store) ListQueue(ctx context.Context, guildID string) ([]QueueItem, error) {
+	const q = `
+SELECT id, guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at
+FROM play_queue
+WHERE guild_id = ?
+ORDER BY id ASC;`
+
+	rows, err := s.db.QueryContext(ctx, q, guildID)
+	if err != nil {
+		return nil, fmt.Errorf("list queue %s: %w", guildID, err)
+	}
+	defer rows.Close()
+
+	var out []QueueItem
+	for rows.Next() {
+		item, err := scanQueueItem(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan queue item: %w", err)
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate queue %s: %w", guildID, err)
+	}
+	return out, nil
+}
+
+// QueueCount returns the number of items waiting in guildID's playback queue.
+func (s *Store) QueueCount(ctx context.Context, guildID string) (int, error) {
+	const q = `SELECT COUNT(*) FROM play_queue WHERE guild_id = ?;`
+	var count int
+	if err := s.db.QueryRowContext(ctx, q, guildID).Scan(&count); err != nil {
+		return 0, fmt.Errorf("queue count %s: %w", guildID, err)
+	}
+	return count, nil
+}
+
+// PopNextQueueItem atomically removes and returns the oldest queued item for guildID, or (nil, nil) if empty.
+func (s *Store) PopNextQueueItem(ctx context.Context, guildID string) (*QueueItem, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin pop queue tx %s: %w", guildID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const selectQ = `
+SELECT id, guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at
+FROM play_queue
+WHERE guild_id = ?
+ORDER BY id ASC
+LIMIT 1;`
+
+	item, err := scanQueueItem(tx.QueryRowContext(ctx, selectQ, guildID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("select next queue item %s: %w", guildID, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM play_queue WHERE id = ?;`, item.ID); err != nil {
+		return nil, fmt.Errorf("delete popped queue item %d: %w", item.ID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit pop queue tx %s: %w", guildID, err)
+	}
+	return &item, nil
+}
+
+// RemoveQueueItemAt removes and returns the 1-based position-th item from guildID's queue, or (nil, nil) if out of range.
+func (s *Store) RemoveQueueItemAt(ctx context.Context, guildID string, position int) (*QueueItem, error) {
+	if position < 1 {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin remove queue tx %s: %w", guildID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const selectQ = `
+SELECT id, guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at
+FROM play_queue
+WHERE guild_id = ?
+ORDER BY id ASC
+LIMIT 1 OFFSET ?;`
+
+	item, err := scanQueueItem(tx.QueryRowContext(ctx, selectQ, guildID, position-1))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("select queue item at %d for %s: %w", position, guildID, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM play_queue WHERE id = ?;`, item.ID); err != nil {
+		return nil, fmt.Errorf("delete queue item %d: %w", item.ID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit remove queue tx %s: %w", guildID, err)
+	}
+	return &item, nil
+}
+
+// ClearQueue removes all queued tracks for guildID and returns the number of removed items.
+func (s *Store) ClearQueue(ctx context.Context, guildID string) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM play_queue WHERE guild_id = ?;`, guildID)
+	if err != nil {
+		return 0, fmt.Errorf("clear queue %s: %w", guildID, err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // Close checkpoints the WAL and closes the underlying SQLite database.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
@@ -468,4 +649,26 @@ func scanSavedSession(scanner rowScanner) (SavedSession, error) {
 	sess.WasPlaying = wasPlayingInt != 0
 	sess.UpdatedAt = time.Unix(updatedUnix, 0).UTC()
 	return sess, nil
+}
+
+func scanQueueItem(scanner rowScanner) (QueueItem, error) {
+	var item QueueItem
+	var createdMilli int64
+	err := scanner.Scan(
+		&item.ID,
+		&item.GuildID,
+		&item.Source,
+		&item.URL,
+		&item.Title,
+		&item.Artist,
+		&item.DurationMs,
+		&item.ThumbnailURL,
+		&item.RequestedBy,
+		&createdMilli,
+	)
+	if err != nil {
+		return QueueItem{}, err
+	}
+	item.CreatedAt = time.UnixMilli(createdMilli).UTC()
+	return item, nil
 }

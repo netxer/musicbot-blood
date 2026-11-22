@@ -488,6 +488,7 @@ func (m *ManagerImpl) StartSession(ctx context.Context, userID, sessionKey strin
 		username:     tokens.Username(),
 		tokens:       tokens,
 		pipeline:     pipeline,
+		sinkName:     sinkName,
 		sinkModuleID: sinkModuleID,
 		profileDir:   profileDir,
 		log:          userLog,
@@ -666,6 +667,7 @@ type websdkSession struct {
 	username     string
 	tokens       *TokenProvider
 	pipeline     *audio.Pipeline
+	sinkName     string
 	sinkModuleID int
 	profileDir   string
 	log          *slog.Logger
@@ -1162,6 +1164,46 @@ func (s *websdkSession) ResetAudioBufferForStop() {
 	if s.pipeline != nil {
 		s.pipeline.ResetBufferForStop()
 	}
+}
+
+func (s *websdkSession) PulseSinkName() string {
+	return s.sinkName
+}
+
+// ResolveSpotifyItem parses a Spotify track/episode URL or URI and fetches display metadata
+// without enqueuing it on Spotify's native queue.
+func (s *websdkSession) ResolveSpotifyItem(ctx context.Context, rawInput string) (*QueueResult, error) {
+	resolved, err := resolveShortSpotifyURL(ctx, s.manager.playerAPI.httpClient, rawInput)
+	if err != nil {
+		return nil, err
+	}
+	uri, kind, id, err := ParseTrackOrEpisodeURI(resolved)
+	if err != nil {
+		return nil, err
+	}
+	token, _ := s.tokens.AccessToken(ctx)
+	titleCtx, titleCancel := context.WithTimeout(ctx, 3*time.Second)
+	title, artists, durationMs, thumbURL := s.manager.playerAPI.FetchTrackMeta(titleCtx, token, kind, id)
+	titleCancel()
+
+	return &QueueResult{
+		URI:          uri,
+		Title:        title,
+		Artists:      artists,
+		DurationMs:   durationMs,
+		ThumbnailURL: thumbURL,
+	}, nil
+}
+
+// PlayTrackURI starts playback of a single Spotify track or episode URI on this session's device.
+func (s *websdkSession) PlayTrackURI(ctx context.Context, uri string) error {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return fmt.Errorf("spotify session is closed")
+	}
+	return s.startPlayWithRetries(ctx, "", uri, 0)
 }
 
 func (s *websdkSession) SetAudioBitrate(bitrate int) error {

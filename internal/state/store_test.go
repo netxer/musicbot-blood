@@ -332,3 +332,79 @@ func TestStore_UpdatePosition(t *testing.T) {
 		t.Fatalf("expected negative position to clamp to 0, got %d", got.PositionMs)
 	}
 }
+
+func TestStore_PlayQueueFIFOAndManagement(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "queue.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open error: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// Empty queue returns (nil, nil) and count 0.
+	empty, err := st.PopNextQueueItem(ctx, "g1")
+	if err != nil || empty != nil {
+		t.Fatalf("PopNextQueueItem empty = (%v, %v), want (nil, nil)", empty, err)
+	}
+	cnt, err := st.QueueCount(ctx, "g1")
+	if err != nil || cnt != 0 {
+		t.Fatalf("QueueCount empty = (%d, %v), want (0, nil)", cnt, err)
+	}
+
+	items := []QueueItem{
+		{GuildID: "g1", Source: "youtube", URL: "https://www.youtube.com/watch?v=1", Title: "YT 1", Artist: "Ch1", DurationMs: 120000, RequestedBy: "u1"},
+		{GuildID: "g1", Source: "spotify", URL: "spotify:track:abc", Title: "SP 2", Artist: "Art2", DurationMs: 180000, RequestedBy: "u2"},
+		{GuildID: "g1", Source: "soundcloud", URL: "https://soundcloud.com/a/b", Title: "SC 3", Artist: "Art3", DurationMs: 200000, RequestedBy: "u3"},
+		{GuildID: "g2", Source: "youtube", URL: "https://www.youtube.com/watch?v=9", Title: "Other Guild", Artist: "Ch9", DurationMs: 90000, RequestedBy: "u9"},
+	}
+	for _, it := range items {
+		saved, err := st.Enqueue(ctx, it)
+		if err != nil || saved.ID <= 0 {
+			t.Fatalf("Enqueue(%s) = (%+v, %v)", it.Title, saved, err)
+		}
+	}
+
+	// Reopen DB to confirm persistence.
+	_ = st.Close()
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open error: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	list, err := st2.ListQueue(ctx, "g1")
+	if err != nil || len(list) != 3 {
+		t.Fatalf("ListQueue(g1) len=%d err=%v", len(list), err)
+	}
+	if list[0].Title != "YT 1" || list[1].Title != "SP 2" || list[2].Title != "SC 3" {
+		t.Fatalf("unexpected FIFO order: %+v", list)
+	}
+
+	// Remove position 2 ("SP 2").
+	removed, err := st2.RemoveQueueItemAt(ctx, "g1", 2)
+	if err != nil || removed == nil || removed.Title != "SP 2" {
+		t.Fatalf("RemoveQueueItemAt(2) = (%+v, %v)", removed, err)
+	}
+	// Out-of-range position returns (nil, nil).
+	oob, err := st2.RemoveQueueItemAt(ctx, "g1", 99)
+	if err != nil || oob != nil {
+		t.Fatalf("RemoveQueueItemAt(99) = (%+v, %v)", oob, err)
+	}
+
+	// Pop next returns "YT 1".
+	popped, err := st2.PopNextQueueItem(ctx, "g1")
+	if err != nil || popped == nil || popped.Title != "YT 1" {
+		t.Fatalf("PopNextQueueItem = (%+v, %v)", popped, err)
+	}
+
+	// Clear remaining ("SC 3") without touching g2.
+	cleared, err := st2.ClearQueue(ctx, "g1")
+	if err != nil || cleared != 1 {
+		t.Fatalf("ClearQueue(g1) = (%d, %v), want (1, nil)", cleared, err)
+	}
+	g2Count, err := st2.QueueCount(ctx, "g2")
+	if err != nil || g2Count != 1 {
+		t.Fatalf("QueueCount(g2) = (%d, %v), want (1, nil)", g2Count, err)
+	}
+}
