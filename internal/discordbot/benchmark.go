@@ -31,6 +31,7 @@ const (
 	sendBurstMinFrames    int64   = 5
 	sendStallMaxGapMs     int64   = 80
 	cpuSpikeThresholdPct  float64 = 80.0
+	audioGapThresholdMs   int64   = 1000
 )
 
 type audioStatsSource interface {
@@ -71,11 +72,12 @@ type activeTrackBench struct {
 	pauseCount int
 	seekCount  int
 
-	baseFramesEncoded uint64
-	baseFramesDropped uint64
-	baseUnderruns     uint64
-	baseFramesSent    uint64
-	baseUnderrunSkips uint64
+	baseFramesEncoded    uint64
+	baseFramesDropped    uint64
+	baseUnderruns        uint64
+	baseSilenceGateTrips uint64
+	baseFramesSent       uint64
+	baseUnderrunSkips    uint64
 
 	cpuSamplesSum   float64
 	cpuSamplesCount int
@@ -220,19 +222,20 @@ func (t *songBenchmarkTracker) OnState(st *spotify.Status) {
 	}
 
 	if st.Stopped || st.Track == nil || st.Track.URI == "" {
-		row, shouldPersist := t.finishCurrentLocked(now, "", "stopped")
+		row, gateTrips, shouldPersist := t.finishCurrentLocked(now, "", "stopped")
 		t.mu.Unlock()
 		if shouldPersist {
-			t.emitBenchmark(row, false)
+			t.emitBenchmark(row, gateTrips, false)
 		}
 		return
 	}
 
 	var completedRow state.SongBenchmark
+	var gateTrips uint64
 	var shouldPersist bool
 
 	if t.current != nil && t.current.trackURI != st.Track.URI {
-		completedRow, shouldPersist = t.finishCurrentLocked(now, "", "skipped")
+		completedRow, gateTrips, shouldPersist = t.finishCurrentLocked(now, "", "skipped")
 	}
 
 	isPlaying := !st.Stopped && !st.Paused && !st.Buffering
@@ -253,7 +256,7 @@ func (t *songBenchmarkTracker) OnState(st *spotify.Status) {
 	t.mu.Unlock()
 
 	if shouldPersist {
-		t.emitBenchmark(completedRow, false)
+		t.emitBenchmark(completedRow, gateTrips, false)
 	}
 }
 
@@ -285,12 +288,12 @@ func (t *songBenchmarkTracker) Close(reason string) {
 		if reason == "" {
 			reason = "disconnected"
 		}
-		row, shouldPersist := t.finishCurrentLocked(now, reason, reason)
+		row, gateTrips, shouldPersist := t.finishCurrentLocked(now, reason, reason)
 		t.mu.Unlock()
 
 		t.wg.Wait()
 		if shouldPersist {
-			t.emitBenchmark(row, true)
+			t.emitBenchmark(row, gateTrips, true)
 		}
 	})
 }
@@ -324,20 +327,21 @@ func (t *songBenchmarkTracker) startTrackLocked(st *spotify.Status, now time.Tim
 		lastWallAt = now
 	}
 	t.current = &activeTrackBench{
-		trackURI:           st.Track.URI,
-		trackName:          st.Track.Name,
-		artists:            strings.Join(st.Track.Artists, ", "),
-		expectedDurationMs: int64(st.Track.DurationMs),
-		startedAt:          now,
-		playing:            isPlaying,
-		wasPaused:          st.Paused,
-		lastWallAt:         lastWallAt,
-		lastSpotifyPosMs:   st.Track.PositionMs,
-		baseFramesEncoded:  as.FramesEncoded,
-		baseFramesDropped:  as.FramesDropped,
-		baseUnderruns:      as.Underruns,
-		baseFramesSent:     ss.FramesSent,
-		baseUnderrunSkips:  ss.UnderrunSkips,
+		trackURI:             st.Track.URI,
+		trackName:            st.Track.Name,
+		artists:              strings.Join(st.Track.Artists, ", "),
+		expectedDurationMs:   int64(st.Track.DurationMs),
+		startedAt:            now,
+		playing:              isPlaying,
+		wasPaused:            st.Paused,
+		lastWallAt:           lastWallAt,
+		lastSpotifyPosMs:     st.Track.PositionMs,
+		baseFramesEncoded:    as.FramesEncoded,
+		baseFramesDropped:    as.FramesDropped,
+		baseUnderruns:        as.Underruns,
+		baseSilenceGateTrips: as.SilenceGateTrips,
+		baseFramesSent:       ss.FramesSent,
+		baseUnderrunSkips:    ss.UnderrunSkips,
 	}
 }
 
@@ -387,11 +391,11 @@ func (t *songBenchmarkTracker) finishCurrentLocked(
 	now time.Time,
 	forcedReason string,
 	fallbackReason string,
-) (state.SongBenchmark, bool) {
+) (state.SongBenchmark, uint64, bool) {
 	cur := t.current
 	t.current = nil
 	if cur == nil {
-		return state.SongBenchmark{}, false
+		return state.SongBenchmark{}, 0, false
 	}
 
 	endReason := forcedReason
@@ -430,7 +434,7 @@ func (t *songBenchmarkTracker) finishCurrentLocked(
 	}
 
 	if cur.accumWallMs < minPersistWallMs {
-		return state.SongBenchmark{}, false
+		return state.SongBenchmark{}, 0, false
 	}
 
 	var as audio.Stats
@@ -445,6 +449,7 @@ func (t *songBenchmarkTracker) finishCurrentLocked(
 	framesEncoded := int64(safeDeltaUint64(as.FramesEncoded, cur.baseFramesEncoded))
 	framesDropped := int64(safeDeltaUint64(as.FramesDropped, cur.baseFramesDropped))
 	underruns := int64(safeDeltaUint64(as.Underruns, cur.baseUnderruns))
+	gateTrips := safeDeltaUint64(as.SilenceGateTrips, cur.baseSilenceGateTrips)
 	framesSent := int64(safeDeltaUint64(ss.FramesSent, cur.baseFramesSent))
 	underrunSkips := int64(safeDeltaUint64(ss.UnderrunSkips, cur.baseUnderrunSkips))
 
@@ -495,7 +500,7 @@ func (t *songBenchmarkTracker) finishCurrentLocked(
 		EndedAt:            now,
 	}
 	row.Anomaly = classifyBenchmarkAnomaly(row)
-	return row, true
+	return row, gateTrips, true
 }
 
 func safeDeltaUint64(cur, base uint64) uint64 {
@@ -529,6 +534,10 @@ func classifyBenchmarkAnomaly(b state.SongBenchmark) string {
 	if b.MaxSendGapMs >= sendStallMaxGapMs {
 		flags = append(flags, "send_stall")
 	}
+	if b.ActualWallMs >= driftMinSampleMs && b.PauseCount == 0 && b.FramesEncoded > 0 &&
+		(b.ActualWallMs-b.FramesEncoded*20) >= audioGapThresholdMs {
+		flags = append(flags, "audio_gap")
+	}
 	if b.PeakCPUPct >= cpuSpikeThresholdPct {
 		flags = append(flags, "cpu_spike")
 	}
@@ -538,7 +547,7 @@ func classifyBenchmarkAnomaly(b state.SongBenchmark) string {
 	return strings.Join(flags, ",")
 }
 
-func (t *songBenchmarkTracker) emitBenchmark(row state.SongBenchmark, syncWrite bool) {
+func (t *songBenchmarkTracker) emitBenchmark(row state.SongBenchmark, silenceGateTrips uint64, syncWrite bool) {
 	attrs := []any{
 		slog.String("guild_id", row.GuildID),
 		slog.String("track_uri", row.TrackURI),
@@ -554,6 +563,7 @@ func (t *songBenchmarkTracker) emitBenchmark(row state.SongBenchmark, syncWrite 
 		slog.Int64("frames_dropped", row.FramesDropped),
 		slog.Int64("underruns", row.Underruns),
 		slog.Int64("underrun_skips", row.UnderrunSkips),
+		slog.Uint64("silence_gate_trips", silenceGateTrips),
 		slog.Int64("max_read_gap_ms", row.MaxReadGapMs),
 		slog.Int64("min_send_gap_ms", row.MinSendGapMs),
 		slog.Int64("max_send_gap_ms", row.MaxSendGapMs),

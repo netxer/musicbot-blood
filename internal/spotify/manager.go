@@ -1127,6 +1127,20 @@ func (s *websdkSession) ResetAudioIntervalStats() {
 	}
 }
 
+func (s *websdkSession) SetAudioBitrate(bitrate int) error {
+	if s.pipeline == nil {
+		return fmt.Errorf("audio pipeline is not initialized")
+	}
+	return s.pipeline.SetBitrate(bitrate)
+}
+
+func (s *websdkSession) AudioBitrate() int {
+	if s.pipeline == nil {
+		return audio.DefaultOpusBitrate
+	}
+	return s.pipeline.Bitrate()
+}
+
 func (s *websdkSession) AuthPrompt() *AuthPrompt {
 	return nil
 }

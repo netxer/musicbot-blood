@@ -37,7 +37,7 @@ import (
 )
 
 const (
-	opusBitrate    = 256000
+	opusBitrate    = DefaultOpusBitrate
 	opusComplexity = 10
 )
 
@@ -45,6 +45,7 @@ type cgoOpusEncoder struct {
 	mu       sync.Mutex
 	ptr      *C.OpusEncoder
 	channels int
+	bitrate  int
 }
 
 func opusErrorString(code C.int) string {
@@ -66,6 +67,7 @@ func newOpusEncoder() (opusEncoder, error) {
 	enc := &cgoOpusEncoder{
 		ptr:      ptr,
 		channels: Channels,
+		bitrate:  opusBitrate,
 	}
 	runtime.SetFinalizer(enc, func(e *cgoOpusEncoder) {
 		_ = e.Close()
@@ -93,6 +95,29 @@ func newOpusEncoder() (opusEncoder, error) {
 	}
 
 	return enc, nil
+}
+
+func (e *cgoOpusEncoder) SetBitrate(bitrate int) error {
+	if bitrate < MinOpusBitrate || bitrate > MaxOpusBitrate {
+		return fmt.Errorf("opus bitrate %d out of range [%d, %d]", bitrate, MinOpusBitrate, MaxOpusBitrate)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.ptr == nil {
+		return errors.New("opus encoder closed")
+	}
+	if res := C.opus_enc_set_bitrate(e.ptr, C.opus_int32(bitrate)); res != C.OPUS_OK {
+		return fmt.Errorf("set opus bitrate %d: %s (%d)", bitrate, opusErrorString(res), int(res))
+	}
+	e.bitrate = bitrate
+	return nil
+}
+
+func (e *cgoOpusEncoder) Bitrate() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.bitrate
 }
 
 func (e *cgoOpusEncoder) Encode(pcm []int16, data []byte) (int, error) {

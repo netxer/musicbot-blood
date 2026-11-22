@@ -20,6 +20,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/thomas-vilte/dave-go/session"
 
+	"musicbot/internal/audio"
 	"musicbot/internal/config"
 	"musicbot/internal/spotify"
 	"musicbot/internal/state"
@@ -50,6 +51,11 @@ type SessionStore interface {
 
 type positionStore interface {
 	UpdatePosition(ctx context.Context, guildID string, positionMs int64) error
+}
+
+type audioQualityController interface {
+	SetAudioBitrate(bitrate int) error
+	AudioBitrate() int
 }
 
 // InviteURL returns the Discord OAuth2 URL to add the bot with voice permissions to a server.
@@ -245,6 +251,25 @@ func (b *Bot) registerCommands() error {
 			Description: "Show this server's playback status and your Spotify link status",
 		},
 		discord.SlashCommandCreate{
+			Name:        "quality",
+			Description: "View or change the bot's Discord audio quality (starts at 510 kbps max)",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionString{
+					Name:        "level",
+					Description: "Opus encoder bitrate preset (applies live mid-song)",
+					Required:    false,
+					Choices: []discord.ApplicationCommandOptionChoiceString{
+						{Name: "Max — 510 kbps (Opus ceiling, default)", Value: "max"},
+						{Name: "Ultra — 384 kbps (Discord Boost Lv3)", Value: "ultra"},
+						{Name: "Very High — 256 kbps", Value: "very_high"},
+						{Name: "High — 128 kbps", Value: "high"},
+						{Name: "Standard — 96 kbps", Value: "standard"},
+						{Name: "Low — 64 kbps (anti-jitter)", Value: "low"},
+					},
+				},
+			},
+		},
+		discord.SlashCommandCreate{
 			Name:        "benchmarks",
 			Description: "Show recent per-song playback duration, jitter, and CPU benchmarks",
 			Options: []discord.ApplicationCommandOption{
@@ -322,6 +347,8 @@ func (b *Bot) onApplicationCommand(e *events.ApplicationCommandInteractionCreate
 		go b.handleVolume(e, guildID, userID, roleIDs)
 	case "status":
 		go b.handleStatus(e, guildID, userID)
+	case "quality":
+		go b.handleQuality(e, guildID, userID, roleIDs)
 	case "benchmarks":
 		go b.handleBenchmarks(e, guildID, userID, roleIDs)
 	case "invite":
@@ -887,6 +914,13 @@ func (b *Bot) handleStatus(
 		})
 	}
 	fields = append(fields, discord.EmbedField{Name: "Your Spotify", Value: linkText, Inline: &inlineTrue})
+	if qc, ok := sess.spSession.(audioQualityController); ok {
+		fields = append(fields, discord.EmbedField{
+			Name:   "Quality",
+			Value:  audio.QualityLabel(qc.AudioBitrate()),
+			Inline: &inlineTrue,
+		})
+	}
 	if st.LastError != "" {
 		fields = append(fields, discord.EmbedField{Name: "Playback Notice", Value: st.LastError})
 	}
@@ -919,6 +953,49 @@ func (b *Bot) handleStatus(
 	}); err != nil {
 		b.log.Warn("failed to update /status response", slog.Any("err", err))
 	}
+}
+
+func (b *Bot) handleQuality(
+	e *events.ApplicationCommandInteractionCreate,
+	guildID, userID snowflake.ID,
+	roleIDs []snowflake.ID,
+) {
+	sess, ok := b.requireActiveGuildSession(e, guildID, userID, roleIDs, "quality")
+	if !ok {
+		return
+	}
+
+	qc, ok := sess.spSession.(audioQualityController)
+	if !ok || qc == nil {
+		b.updateDeferredText(e, "Live audio quality switching is unavailable on this session.")
+		return
+	}
+
+	rawLevel := strings.TrimSpace(e.SlashCommandInteractionData().String("level"))
+	if rawLevel == "" {
+		b.updateDeferredText(
+			e,
+			fmt.Sprintf(
+				"Current Discord audio quality: **%s**.\nSessions always start at **Max (510 kbps)** Opus ceiling (Spotify Web Playback SDK streams at 256 kbps AAC into 48 kHz Opus). Use `/quality level:<preset>` to adjust live.",
+				audio.QualityLabel(qc.AudioBitrate()),
+			),
+		)
+		return
+	}
+
+	preset, valid := audio.ParseQualityPreset(rawLevel)
+	if !valid {
+		b.updateDeferredText(e, fmt.Sprintf("Unknown quality preset %q.", rawLevel))
+		return
+	}
+	if err := qc.SetAudioBitrate(preset.Bitrate); err != nil {
+		b.updateDeferredText(e, fmt.Sprintf("Could not update audio quality: %v", err))
+		return
+	}
+	b.updateDeferredText(
+		e,
+		fmt.Sprintf("Audio quality set to **%s** (applied live; resets to Max 510 kbps on bot restart).", preset.Label),
+	)
 }
 
 func (b *Bot) handleBenchmarks(

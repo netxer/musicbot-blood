@@ -302,7 +302,7 @@ func TestSongBenchmarkTracker_AnomalyDetectionDriftUnderrunAndCPUSpike(t *testin
 	tracker.OnPositionTick(spotify.PositionTick{TrackURI: "spotify:track:slow", PositionMs: 58000, DurationMs: 60000})
 
 	now = now.Add(2 * time.Second)
-	audioStats.set(audio.Stats{FramesEncoded: 3100, FramesDropped: 4, Underruns: 2, MinQueueLen: 0, MaxQueueLen: 40, HasQueueStats: true, MaxReadGapMs: 320})
+	audioStats.set(audio.Stats{FramesEncoded: 3195, FramesDropped: 4, Underruns: 2, MinQueueLen: 0, MaxQueueLen: 40, HasQueueStats: true, MaxReadGapMs: 320})
 	sndStats.set(senderStats{FramesSent: 3090, UnderrunSkips: 2, MinSendGapMs: 8, MaxSendGapMs: 110})
 
 	tracker.OnState(newTrackStatus("spotify:track:2", "Next", []string{"A"}, 60000, 0, false, false, false))
@@ -359,5 +359,35 @@ func TestSongBenchmarkTracker_MidSongSkipWithPositionTicks(t *testing.T) {
 	b := rows[0]
 	if b.EndReason != "skipped" || b.PlayedSpotifyMs != 42000 || b.ActualWallMs != 42000 || b.DriftMs != 0 {
 		t.Fatalf("mid-song skip mismatch: %+v", b)
+	}
+}
+
+func TestClassifyBenchmarkAnomaly_AudioGap(t *testing.T) {
+	hypno := state.SongBenchmark{
+		ActualWallMs:    187910,
+		PlayedSpotifyMs: 187843,
+		FramesEncoded:   9307,
+		FramesSent:      9322,
+		MinSendGapMs:    18,
+		MaxSendGapMs:    21,
+		MaxReadGapMs:    25,
+		PeakCPUPct:      29.4,
+		PauseCount:      0,
+	}
+	if got := classifyBenchmarkAnomaly(hypno); got != "audio_gap" {
+		t.Fatalf("classifyBenchmarkAnomaly(Hypnodancer) = %q, want %q", got, "audio_gap")
+	}
+
+	normal := hypno
+	normal.FramesEncoded = 9385
+	if got := classifyBenchmarkAnomaly(normal); got != "" {
+		t.Fatalf("classifyBenchmarkAnomaly(normal) = %q, want empty", got)
+	}
+
+	// Pauses may also leave unencoded gaps; PauseCount > 0 must not false-flag audio_gap.
+	paused := hypno
+	paused.PauseCount = 1
+	if got := classifyBenchmarkAnomaly(paused); got != "" {
+		t.Fatalf("classifyBenchmarkAnomaly(paused) = %q, want empty", got)
 	}
 }

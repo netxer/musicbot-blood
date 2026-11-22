@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -22,25 +23,26 @@ const (
 	rebufferFrames        = 10
 	prebufferMaxWait      = 400 * time.Millisecond
 	maxClockGap           = 60 * time.Millisecond
-	frameQueueCap         = 100
+	frameQueueCap         = 120
 	softTrimTarget        = 20
 	maxOpusPacketBytes    = 4000
-	silenceTailFrames     = 5
+	silenceTailFrames     = 100
 	floatSilenceThreshold = float32(1e-6) // -120 dBFS: gates digital zero and soxr-hq ringout
 	warnLogInterval       = 2 * time.Second
 )
 
 // Stats snapshots cumulative and per-interval jitter buffer metrics for playback benchmarking.
 type Stats struct {
-	FramesEncoded uint64
-	FramesDropped uint64
-	Underruns     uint64
-	Rebuffers     uint64
-	QueueLen      int
-	MinQueueLen   int
-	MaxQueueLen   int
-	HasQueueStats bool
-	MaxReadGapMs  int64
+	FramesEncoded    uint64
+	FramesDropped    uint64
+	Underruns        uint64
+	Rebuffers        uint64
+	SilenceGateTrips uint64
+	QueueLen         int
+	MinQueueLen      int
+	MaxQueueLen      int
+	HasQueueStats    bool
+	MaxReadGapMs     int64
 }
 
 type pcmMode uint8
@@ -64,6 +66,11 @@ type Float32FrameEncoder interface {
 type opusEncoder interface {
 	FrameEncoder
 	Float32FrameEncoder
+}
+
+type bitrateConfigurable interface {
+	SetBitrate(bitrate int) error
+	Bitrate() int
 }
 
 type frameQueue struct {
@@ -300,7 +307,9 @@ type Pipeline struct {
 	droppedFrames     atomic.Uint64
 	underruns         atomic.Uint64
 	rebuffers         atomic.Uint64
+	silenceGateTrips  atomic.Uint64
 	maxReadGapMs      atomic.Int64
+	bitrate           atomic.Int32
 	lastDropLogNs     atomic.Int64
 	lastUnderrunLogNs atomic.Int64
 
@@ -394,9 +403,44 @@ func newPipelineConfigured(
 		ctx:          ctx,
 		cancel:       cancel,
 	}
+	initialBitrate := DefaultOpusBitrate
+	if bc, ok := floatEnc.(bitrateConfigurable); ok && bc.Bitrate() > 0 {
+		initialBitrate = bc.Bitrate()
+	} else if bc, ok := enc.(bitrateConfigurable); ok && bc.Bitrate() > 0 {
+		initialBitrate = bc.Bitrate()
+	}
+	p.bitrate.Store(int32(initialBitrate))
 	p.wg.Add(1)
 	go p.readLoop()
 	return p
+}
+
+// SetBitrate updates the active Opus encoder bitrate in bps (64000..510000).
+func (p *Pipeline) SetBitrate(bitrate int) error {
+	if bitrate < MinOpusBitrate || bitrate > MaxOpusBitrate {
+		return fmt.Errorf("bitrate %d out of range [%d, %d]", bitrate, MinOpusBitrate, MaxOpusBitrate)
+	}
+	if bc, ok := p.floatEncoder.(bitrateConfigurable); ok {
+		if err := bc.SetBitrate(bitrate); err != nil {
+			return err
+		}
+	} else if bc, ok := p.encoder.(bitrateConfigurable); ok {
+		if err := bc.SetBitrate(bitrate); err != nil {
+			return err
+		}
+	}
+	p.bitrate.Store(int32(bitrate))
+	p.log.Info("updated Opus encoder bitrate", slog.Int("bitrate_bps", bitrate))
+	return nil
+}
+
+// Bitrate returns the current configured Opus encoder bitrate in bps.
+func (p *Pipeline) Bitrate() int {
+	v := int(p.bitrate.Load())
+	if v <= 0 {
+		return DefaultOpusBitrate
+	}
+	return v
 }
 
 // DroppedFrames returns the total number of Opus frames dropped due to queue overflow.
@@ -418,15 +462,16 @@ func (p *Pipeline) Rebuffers() uint64 {
 func (p *Pipeline) Stats() Stats {
 	curLen, minLen, maxLen, hasStats := p.queue.queueMetricsAndReset()
 	return Stats{
-		FramesEncoded: p.framesEncoded.Load(),
-		FramesDropped: p.droppedFrames.Load(),
-		Underruns:     p.underruns.Load(),
-		Rebuffers:     p.rebuffers.Load(),
-		QueueLen:      curLen,
-		MinQueueLen:   minLen,
-		MaxQueueLen:   maxLen,
-		HasQueueStats: hasStats,
-		MaxReadGapMs:  p.maxReadGapMs.Load(),
+		FramesEncoded:    p.framesEncoded.Load(),
+		FramesDropped:    p.droppedFrames.Load(),
+		Underruns:        p.underruns.Load(),
+		Rebuffers:        p.rebuffers.Load(),
+		SilenceGateTrips: p.silenceGateTrips.Load(),
+		QueueLen:         curLen,
+		MinQueueLen:      minLen,
+		MaxQueueLen:      maxLen,
+		HasQueueStats:    hasStats,
+		MaxReadGapMs:     p.maxReadGapMs.Load(),
 	}
 }
 
@@ -587,6 +632,7 @@ func (p *Pipeline) readLoop48kFloat32() {
 			} else {
 				if !wasIdle {
 					p.queue.markIdle()
+					p.silenceGateTrips.Add(1)
 					wasIdle = true
 				}
 				lastActiveRead = time.Time{}
@@ -630,6 +676,7 @@ func (p *Pipeline) readLoop48k() {
 			} else {
 				if !wasIdle {
 					p.queue.markIdle()
+					p.silenceGateTrips.Add(1)
 					wasIdle = true
 				}
 				lastActiveRead = time.Time{}

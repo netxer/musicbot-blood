@@ -253,6 +253,7 @@ func TestPipeline48k_DirectEncodeAndSilenceGate(t *testing.T) {
 type mockFloat32Encoder struct {
 	encodeCount atomic.Int64
 	lastLen     atomic.Int64
+	bitrate     atomic.Int32
 	closed      atomic.Bool
 }
 
@@ -262,6 +263,19 @@ func (m *mockFloat32Encoder) EncodeFloat32(pcm []float32, data []byte) (int, err
 	binary.LittleEndian.PutUint32(data[0:4], math.Float32bits(pcm[0]))
 	binary.LittleEndian.PutUint16(data[4:6], uint16(len(pcm)))
 	return 6, nil
+}
+
+func (m *mockFloat32Encoder) SetBitrate(bitrate int) error {
+	m.bitrate.Store(int32(bitrate))
+	return nil
+}
+
+func (m *mockFloat32Encoder) Bitrate() int {
+	v := int(m.bitrate.Load())
+	if v <= 0 {
+		return DefaultOpusBitrate
+	}
+	return v
 }
 
 func (m *mockFloat32Encoder) Close() error {
@@ -600,20 +614,20 @@ func TestPipeline48kFloat32_SilenceGateAndCleanIdleSignal(t *testing.T) {
 		}
 	}
 
-	// Wait until all 5 tail frames are encoded and idle transition is processed.
-	deadline := time.Now().Add(300 * time.Millisecond)
+	// Wait until all tail frames are encoded and idle transition is processed.
+	deadline := time.Now().Add(1 * time.Second)
 	for time.Now().Before(deadline) {
 		if enc.encodeCount.Load()-baseEncodes >= silenceTailFrames {
 			break
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
-	time.Sleep(20 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 	if got := enc.encodeCount.Load() - baseEncodes; got != silenceTailFrames {
 		t.Fatalf("trailing silence encoded %d frames, want %d", got, silenceTailFrames)
 	}
 
-	// Drain the 5 tail frames, then verify ProvideOpusFrameState cleanly signals idle (active=false).
+	// Drain the tail frames, then verify ProvideOpusFrameState cleanly signals idle (active=false).
 	for i := range silenceTailFrames {
 		f, active, err := sp.ProvideOpusFrameState()
 		if err != nil || len(f) != 6 || !active {
@@ -623,6 +637,9 @@ func TestPipeline48kFloat32_SilenceGateAndCleanIdleSignal(t *testing.T) {
 	f, active, err := sp.ProvideOpusFrameState()
 	if err != nil || f != nil || active {
 		t.Fatalf("after draining silence tail: got len=%d active=%v err=%v, want 0/false/nil", len(f), active, err)
+	}
+	if trips := p.Stats().SilenceGateTrips; trips != 1 {
+		t.Fatalf("SilenceGateTrips = %d, want 1", trips)
 	}
 }
 
@@ -756,5 +773,106 @@ func TestPipeline48kFloat32_QueueOverflowSoftTrimAndCounter(t *testing.T) {
 		if got != want {
 			t.Fatalf("remaining frame %d sample = %v, want %v", i, got, want)
 		}
+	}
+}
+
+func TestPipeline48kFloat32_ShortSilentBreakDoesNotGateIdle(t *testing.T) {
+	pr, pw := io.Pipe()
+	enc := &mockFloat32Encoder{}
+	p := newPipelineWithIO48kFloat32(pr, enc, slog.New(slog.DiscardHandler))
+	defer func() { _ = p.Close() }()
+	defer func() { _ = pw.Close() }()
+
+	provider := p.NewFrameProvider()
+	defer provider.Close()
+	sp := provider.(statefulProvider)
+
+	// Prime prebufferFrames audible frames.
+	for range prebufferFrames {
+		if _, err := pw.Write(buildTestFloat32Block48k(0.5)); err != nil {
+			t.Fatalf("write audible: %v", err)
+		}
+	}
+
+	// Simulate a 500ms (25-frame) mid-song silent break (far shorter than 2.0s silenceTailFrames=100).
+	const silentBreak = 25
+	for range silentBreak {
+		if _, err := pw.Write(buildTestFloat32Block48k(0)); err != nil {
+			t.Fatalf("write short silence: %v", err)
+		}
+	}
+
+	// Resume audible audio afterward.
+	const resumeFrames = 5
+	for i := range resumeFrames {
+		if _, err := pw.Write(buildTestFloat32Block48k(float32(i+1) * 0.2)); err != nil {
+			t.Fatalf("write resumed audio: %v", err)
+		}
+	}
+
+	totalExpected := prebufferFrames + silentBreak + resumeFrames
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if enc.encodeCount.Load() >= int64(totalExpected) {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := enc.encodeCount.Load(); got != int64(totalExpected) {
+		t.Fatalf("encoded %d frames, want %d (short silent break must not gate)", got, totalExpected)
+	}
+	if trips := p.Stats().SilenceGateTrips; trips != 0 {
+		t.Fatalf("SilenceGateTrips = %d, want 0", trips)
+	}
+
+	// Drain all frames without losing stream continuity or active state.
+	for i := range totalExpected {
+		f, active, err := sp.ProvideOpusFrameState()
+		if err != nil || !active || len(f) != 6 {
+			t.Fatalf("frame %d: got len=%d active=%v err=%v", i, len(f), active, err)
+		}
+	}
+}
+
+func TestPipeline_SetBitrateAndQualityPresets(t *testing.T) {
+	if DefaultOpusBitrate != 510000 {
+		t.Fatalf("DefaultOpusBitrate = %d, want 510000", DefaultOpusBitrate)
+	}
+	if p, ok := ParseQualityPreset("MAX"); !ok || p.Bitrate != 510000 {
+		t.Fatalf("ParseQualityPreset(MAX) = (%+v, %v)", p, ok)
+	}
+	if p, ok := ParseQualityPreset("ultra"); !ok || p.Bitrate != 384000 {
+		t.Fatalf("ParseQualityPreset(ultra) = (%+v, %v)", p, ok)
+	}
+	if _, ok := ParseQualityPreset("lossless_invalid"); ok {
+		t.Fatal("expected unknown quality preset to return false")
+	}
+	if got := QualityLabel(510000); got != "Max (510 kbps)" {
+		t.Fatalf("QualityLabel(510000) = %q", got)
+	}
+	if got := QualityLabel(192000); got != "192 kbps" {
+		t.Fatalf("QualityLabel(192000) = %q", got)
+	}
+
+	pr, pw := io.Pipe()
+	enc := &mockFloat32Encoder{}
+	p := newPipelineWithIO48kFloat32(pr, enc, slog.New(slog.DiscardHandler))
+	defer func() { _ = p.Close() }()
+	defer func() { _ = pw.Close() }()
+
+	if p.Bitrate() != 510000 {
+		t.Fatalf("initial Pipeline.Bitrate() = %d, want 510000", p.Bitrate())
+	}
+	if err := p.SetBitrate(384000); err != nil {
+		t.Fatalf("SetBitrate(384000) error: %v", err)
+	}
+	if p.Bitrate() != 384000 || enc.Bitrate() != 384000 {
+		t.Fatalf("after switch: pipeline=%d encoder=%d, want 384000", p.Bitrate(), enc.Bitrate())
+	}
+	if err := p.SetBitrate(32000); err == nil {
+		t.Fatal("expected error for below-min bitrate 32000")
+	}
+	if err := p.SetBitrate(600000); err == nil {
+		t.Fatal("expected error for above-max bitrate 600000")
 	}
 }
