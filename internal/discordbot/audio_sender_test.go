@@ -271,6 +271,81 @@ func TestMonotonicAudioSender_MonotonicPacingCadence(t *testing.T) {
 	}
 }
 
+type stallingStatefulProvider struct {
+	calls     atomic.Int64
+	stallCall int64
+	stallFor  time.Duration
+	total     int64
+	closed    atomic.Bool
+}
+
+func (p *stallingStatefulProvider) ProvideOpusFrame() ([]byte, error) {
+	f, _, err := p.ProvideOpusFrameState()
+	return f, err
+}
+
+func (p *stallingStatefulProvider) ProvideOpusFrameState() ([]byte, bool, error) {
+	n := p.calls.Add(1)
+	if n == p.stallCall {
+		time.Sleep(p.stallFor)
+	}
+	if n > p.total {
+		return nil, false, io.EOF
+	}
+	return []byte{0xDD, byte(n)}, true, nil
+}
+
+func (p *stallingStatefulProvider) Close() {
+	p.closed.Store(true)
+}
+
+func TestMonotonicAudioSender_NoBurstAfterStall(t *testing.T) {
+	out := newFakeVoiceOutput(true)
+	prov := &stallingStatefulProvider{
+		stallCall: 3,
+		stallFor:  70 * time.Millisecond,
+		total:     8,
+	}
+
+	sender := newMonotonicAudioSenderWithOutput(slog.New(slog.DiscardHandler), prov, out, opusFrameInterval)
+	sender.Open()
+
+	select {
+	case <-sender.done:
+	case <-time.After(2 * time.Second):
+		sender.Close()
+		t.Fatal("sender did not finish stalling test in time")
+	}
+
+	pkts, _ := out.snapshot()
+	if len(pkts) < 8 {
+		t.Fatalf("got %d packets, want at least 8 audio frames", len(pkts))
+	}
+	for i := 3; i < 8; i++ {
+		gap := pkts[i].at.Sub(pkts[i-1].at)
+		if gap < 14*time.Millisecond {
+			t.Fatalf("post-stall packet gap[%d->%d] = %v, want >= 14ms (burst detected!)", i-1, i, gap)
+		}
+	}
+
+	st := sender.Stats()
+	if st.FramesSent != 8 {
+		t.Fatalf("FramesSent = %d, want 8", st.FramesSent)
+	}
+	if st.MinSendGapMs < 14 {
+		t.Fatalf("MinSendGapMs = %d, want >= 14ms", st.MinSendGapMs)
+	}
+	if st.MaxSendGapMs < 60 {
+		t.Fatalf("MaxSendGapMs = %d, want >= 60ms reflecting the stall", st.MaxSendGapMs)
+	}
+
+	sender.ResetIntervalStats()
+	rst := sender.Stats()
+	if rst.MinSendGapMs != 0 || rst.MaxSendGapMs != 0 {
+		t.Fatalf("expected ResetIntervalStats to clear gaps, got %+v", rst)
+	}
+}
+
 func TestMonotonicAudioSender_EOFAndNetworkErrorCloseCleanly(t *testing.T) {
 	t.Run("EOF exits after 5 silence frames and SpeakingFlagNone", func(t *testing.T) {
 		out := newFakeVoiceOutput(true)

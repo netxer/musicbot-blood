@@ -23,7 +23,75 @@ CREATE TABLE IF NOT EXISTS active_sessions (
 	position_ms   INTEGER NOT NULL DEFAULT 0,
 	was_playing   INTEGER NOT NULL DEFAULT 0,
 	updated_at    INTEGER NOT NULL
-);`
+);
+
+CREATE TABLE IF NOT EXISTS song_benchmarks (
+	id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+	guild_id             TEXT NOT NULL,
+	track_uri            TEXT NOT NULL DEFAULT '',
+	track_name           TEXT NOT NULL DEFAULT '',
+	artists              TEXT NOT NULL DEFAULT '',
+	expected_duration_ms INTEGER NOT NULL DEFAULT 0,
+	played_spotify_ms    INTEGER NOT NULL DEFAULT 0,
+	actual_wall_ms       INTEGER NOT NULL DEFAULT 0,
+	drift_ms             INTEGER NOT NULL DEFAULT 0,
+	speed_ratio          REAL NOT NULL DEFAULT 1.0,
+	frames_encoded       INTEGER NOT NULL DEFAULT 0,
+	frames_sent          INTEGER NOT NULL DEFAULT 0,
+	frames_dropped       INTEGER NOT NULL DEFAULT 0,
+	underruns            INTEGER NOT NULL DEFAULT 0,
+	underrun_skips       INTEGER NOT NULL DEFAULT 0,
+	max_read_gap_ms      INTEGER NOT NULL DEFAULT 0,
+	min_send_gap_ms      INTEGER NOT NULL DEFAULT 0,
+	max_send_gap_ms      INTEGER NOT NULL DEFAULT 0,
+	min_queue_depth      INTEGER NOT NULL DEFAULT 0,
+	max_queue_depth      INTEGER NOT NULL DEFAULT 0,
+	avg_cpu_pct          REAL NOT NULL DEFAULT 0,
+	peak_cpu_pct         REAL NOT NULL DEFAULT 0,
+	cpu_throttled_ms     INTEGER NOT NULL DEFAULT 0,
+	pause_count          INTEGER NOT NULL DEFAULT 0,
+	seek_count           INTEGER NOT NULL DEFAULT 0,
+	end_reason           TEXT NOT NULL DEFAULT '',
+	anomaly              TEXT NOT NULL DEFAULT '',
+	started_at           INTEGER NOT NULL,
+	ended_at             INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_song_benchmarks_guild_ended
+ON song_benchmarks (guild_id, ended_at DESC);`
+
+// SongBenchmark captures per-track playback duration, audio pipeline jitter, and CPU telemetry.
+type SongBenchmark struct {
+	ID                 int64
+	GuildID            string
+	TrackURI           string
+	TrackName          string
+	Artists            string
+	ExpectedDurationMs int64
+	PlayedSpotifyMs    int64
+	ActualWallMs       int64
+	DriftMs            int64
+	SpeedRatio         float64
+	FramesEncoded      int64
+	FramesSent         int64
+	FramesDropped      int64
+	Underruns          int64
+	UnderrunSkips      int64
+	MaxReadGapMs       int64
+	MinSendGapMs       int64
+	MaxSendGapMs       int64
+	MinQueueDepth      int
+	MaxQueueDepth      int
+	AvgCPUPct          float64
+	PeakCPUPct         float64
+	CPUThrottledMs     int64
+	PauseCount         int
+	SeekCount          int
+	EndReason          string
+	Anomaly            string
+	StartedAt          time.Time
+	EndedAt            time.Time
+}
 
 // SavedSession represents one server's persisted voice channel and Spotify playback state.
 type SavedSession struct {
@@ -212,6 +280,144 @@ func (s *Store) DeleteSession(ctx context.Context, guildID string) error {
 		return fmt.Errorf("delete session %s: %w", guildID, err)
 	}
 	return nil
+}
+
+// InsertSongBenchmark persists one completed or interrupted song playback benchmark row.
+func (s *Store) InsertSongBenchmark(ctx context.Context, b SongBenchmark) error {
+	endedAt := b.EndedAt
+	if endedAt.IsZero() {
+		endedAt = time.Now()
+	}
+	startedAt := b.StartedAt
+	if startedAt.IsZero() {
+		startedAt = endedAt
+	}
+
+	const q = `
+INSERT INTO song_benchmarks (
+	guild_id, track_uri, track_name, artists,
+	expected_duration_ms, played_spotify_ms, actual_wall_ms, drift_ms, speed_ratio,
+	frames_encoded, frames_sent, frames_dropped, underruns, underrun_skips,
+	max_read_gap_ms, min_send_gap_ms, max_send_gap_ms, min_queue_depth, max_queue_depth,
+	avg_cpu_pct, peak_cpu_pct, cpu_throttled_ms,
+	pause_count, seek_count, end_reason, anomaly,
+	started_at, ended_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
+
+	_, err := s.db.ExecContext(
+		ctx,
+		q,
+		b.GuildID,
+		b.TrackURI,
+		b.TrackName,
+		b.Artists,
+		b.ExpectedDurationMs,
+		b.PlayedSpotifyMs,
+		b.ActualWallMs,
+		b.DriftMs,
+		b.SpeedRatio,
+		b.FramesEncoded,
+		b.FramesSent,
+		b.FramesDropped,
+		b.Underruns,
+		b.UnderrunSkips,
+		b.MaxReadGapMs,
+		b.MinSendGapMs,
+		b.MaxSendGapMs,
+		b.MinQueueDepth,
+		b.MaxQueueDepth,
+		b.AvgCPUPct,
+		b.PeakCPUPct,
+		b.CPUThrottledMs,
+		b.PauseCount,
+		b.SeekCount,
+		b.EndReason,
+		b.Anomaly,
+		startedAt.UnixMilli(),
+		endedAt.UnixMilli(),
+	)
+	if err != nil {
+		return fmt.Errorf("insert song benchmark %s (%s): %w", b.GuildID, b.TrackURI, err)
+	}
+	return nil
+}
+
+// ListSongBenchmarks returns the most recent song benchmarks for guildID ordered newest-first.
+func (s *Store) ListSongBenchmarks(ctx context.Context, guildID string, limit int) ([]SongBenchmark, error) {
+	if limit <= 0 {
+		limit = 5
+	} else if limit > 50 {
+		limit = 50
+	}
+
+	const q = `
+SELECT
+	id, guild_id, track_uri, track_name, artists,
+	expected_duration_ms, played_spotify_ms, actual_wall_ms, drift_ms, speed_ratio,
+	frames_encoded, frames_sent, frames_dropped, underruns, underrun_skips,
+	max_read_gap_ms, min_send_gap_ms, max_send_gap_ms, min_queue_depth, max_queue_depth,
+	avg_cpu_pct, peak_cpu_pct, cpu_throttled_ms,
+	pause_count, seek_count, end_reason, anomaly,
+	started_at, ended_at
+FROM song_benchmarks
+WHERE guild_id = ?
+ORDER BY ended_at DESC, id DESC
+LIMIT ?;`
+
+	rows, err := s.db.QueryContext(ctx, q, guildID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list song benchmarks %s: %w", guildID, err)
+	}
+	defer rows.Close()
+
+	var out []SongBenchmark
+	for rows.Next() {
+		var (
+			b            SongBenchmark
+			startedMilli int64
+			endedMilli   int64
+		)
+		if err := rows.Scan(
+			&b.ID,
+			&b.GuildID,
+			&b.TrackURI,
+			&b.TrackName,
+			&b.Artists,
+			&b.ExpectedDurationMs,
+			&b.PlayedSpotifyMs,
+			&b.ActualWallMs,
+			&b.DriftMs,
+			&b.SpeedRatio,
+			&b.FramesEncoded,
+			&b.FramesSent,
+			&b.FramesDropped,
+			&b.Underruns,
+			&b.UnderrunSkips,
+			&b.MaxReadGapMs,
+			&b.MinSendGapMs,
+			&b.MaxSendGapMs,
+			&b.MinQueueDepth,
+			&b.MaxQueueDepth,
+			&b.AvgCPUPct,
+			&b.PeakCPUPct,
+			&b.CPUThrottledMs,
+			&b.PauseCount,
+			&b.SeekCount,
+			&b.EndReason,
+			&b.Anomaly,
+			&startedMilli,
+			&endedMilli,
+		); err != nil {
+			return nil, fmt.Errorf("scan song benchmark: %w", err)
+		}
+		b.StartedAt = time.UnixMilli(startedMilli).UTC()
+		b.EndedAt = time.UnixMilli(endedMilli).UTC()
+		out = append(out, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate song benchmarks: %w", err)
+	}
+	return out, nil
 }
 
 // Close checkpoints the WAL and closes the underlying SQLite database.

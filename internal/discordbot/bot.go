@@ -79,6 +79,9 @@ type Bot struct {
 	leaveTimerGen   map[snowflake.ID]uint64
 	listenerCounter func(guildID, channelID, selfID snowflake.ID) int
 
+	sendersMu sync.Mutex
+	senders   map[voice.OpusFrameProvider]*monotonicAudioSender
+
 	opMu sync.Mutex // serializes voice/Spotify session lifecycle transitions
 }
 
@@ -101,6 +104,7 @@ func New(cfg *config.Config, spManager spotify.Manager, store SessionStore, log 
 		emptyLeaveDelay: emptyLeaveGracePeriod,
 		leaveTimers:     make(map[snowflake.ID]*time.Timer),
 		leaveTimerGen:   make(map[snowflake.ID]uint64),
+		senders:         make(map[voice.OpusFrameProvider]*monotonicAudioSender),
 	}
 
 	client, err := disgo.New(cfg.DiscordToken,
@@ -114,7 +118,7 @@ func New(cfg *config.Config, spManager spotify.Manager, store SessionStore, log 
 		bot.WithVoiceManagerConfigOpts(
 			voice.WithDaveSessionCreateFunc(session.CreateFunc()),
 			voice.WithConnConfigOpts(
-				voice.WithConnAudioSenderCreateFunc(newMonotonicAudioSender),
+				voice.WithConnAudioSenderCreateFunc(b.createAudioSender),
 			),
 		),
 		bot.WithEventListenerFunc(b.onGuildReady),
@@ -167,6 +171,8 @@ func (b *Bot) Close(ctx context.Context) {
 func (b *Bot) registerCommands() error {
 	minVol := 0
 	maxVol := 100
+	minBenchCount := 1
+	maxBenchCount := 10
 	commands := []discord.ApplicationCommandCreate{
 		discord.SlashCommandCreate{
 			Name:        "link",
@@ -235,6 +241,19 @@ func (b *Bot) registerCommands() error {
 			Description: "Show this server's playback status and your Spotify link status",
 		},
 		discord.SlashCommandCreate{
+			Name:        "benchmarks",
+			Description: "Show recent per-song playback duration, jitter, and CPU benchmarks",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionInt{
+					Name:        "count",
+					Description: "Number of recent tracks to show (1-10, default 5)",
+					Required:    false,
+					MinValue:    &minBenchCount,
+					MaxValue:    &maxBenchCount,
+				},
+			},
+		},
+		discord.SlashCommandCreate{
 			Name:        "invite",
 			Description: "Get the link to add this bot to a Discord server",
 		},
@@ -299,6 +318,8 @@ func (b *Bot) onApplicationCommand(e *events.ApplicationCommandInteractionCreate
 		go b.handleVolume(e, guildID, userID, roleIDs)
 	case "status":
 		go b.handleStatus(e, guildID, userID)
+	case "benchmarks":
+		go b.handleBenchmarks(e, guildID, userID, roleIDs)
 	case "invite":
 		go b.handleInvite(e, userID, roleIDs)
 	}
@@ -583,6 +604,7 @@ func (b *Bot) handleJoin(
 	provider := spSess.NewFrameProvider()
 	conn.SetOpusFrameProvider(provider)
 
+	tracker := b.newGuildBenchmarkTracker(guildID, spSess, provider)
 	b.cancelEmptyLeave(guildID)
 	b.sessions.Set(guildSession{
 		guildID:     guildID,
@@ -591,9 +613,10 @@ func (b *Bot) handleJoin(
 		conn:        conn,
 		provider:    provider,
 		spSession:   spSess,
+		benchmark:   tracker,
 	})
 	b.saveNewSession(guildID, targetChannelID, userID, b.cfg.SpotifyInitialVolume)
-	b.attachStatePersistence(guildID, spSess)
+	b.attachSessionHooks(guildID, spSess, tracker)
 
 	b.updateDeferredText(
 		e,
@@ -894,6 +917,105 @@ func (b *Bot) handleStatus(
 	}
 }
 
+func (b *Bot) handleBenchmarks(
+	e *events.ApplicationCommandInteractionCreate,
+	guildID, userID snowflake.ID,
+	roleIDs []snowflake.ID,
+) {
+	if !b.access.IsMemberAuthorized(userID, roleIDs) {
+		b.replyEphemeral(e, "You are not authorized to control this bot.")
+		return
+	}
+
+	benchStore, ok := b.store.(BenchmarkStore)
+	if !ok || benchStore == nil {
+		b.replyEphemeral(e, "Song benchmark storage is unavailable.")
+		return
+	}
+
+	if err := e.DeferCreateMessage(false); err != nil {
+		b.log.Warn("failed to defer /benchmarks interaction", slog.Any("err", err))
+		return
+	}
+
+	count := e.SlashCommandInteractionData().Int("count")
+	if count <= 0 {
+		count = 5
+	} else if count > 10 {
+		count = 10
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), stateDBTimeout)
+	rows, err := benchStore.ListSongBenchmarks(ctx, guildID.String(), count)
+	cancel()
+	if err != nil {
+		b.updateDeferredText(e, fmt.Sprintf("Failed loading benchmarks: %v", err))
+		return
+	}
+	if len(rows) == 0 {
+		b.updateDeferredText(e, "No completed or skipped track benchmarks recorded for this server yet.")
+		return
+	}
+
+	var desc strings.Builder
+	for i, r := range rows {
+		title := r.TrackName
+		if title == "" {
+			title = r.TrackURI
+		}
+		if r.Artists != "" {
+			title = fmt.Sprintf("**%s** — %s", title, r.Artists)
+		} else {
+			title = fmt.Sprintf("**%s**", title)
+		}
+
+		badge := "OK"
+		if r.Anomaly != "" {
+			badge = "WARN: " + r.Anomaly
+		}
+
+		entry := fmt.Sprintf(
+			"%d. %s [%s]\n`Wall %s / Spotify %s (Exp %s)` • Drift `%+dms` (`%.3fx`) • End `%s`\n`Frames %d/%d` • Underruns `%d` • Drops `%d` • Gap `R:%dms S:%d-%dms` • Q `%d-%d` • CPU `%.1f%%/%.1f%%` (<t:%d:R>)\n\n",
+			i+1,
+			title,
+			badge,
+			formatDurationMs(r.ActualWallMs),
+			formatDurationMs(r.PlayedSpotifyMs),
+			formatDurationMs(r.ExpectedDurationMs),
+			r.DriftMs,
+			r.SpeedRatio,
+			r.EndReason,
+			r.FramesSent,
+			r.FramesEncoded,
+			r.Underruns,
+			r.FramesDropped,
+			r.MaxReadGapMs,
+			r.MinSendGapMs,
+			r.MaxSendGapMs,
+			r.MinQueueDepth,
+			r.MaxQueueDepth,
+			r.AvgCPUPct,
+			r.PeakCPUPct,
+			r.EndedAt.Unix(),
+		)
+		if desc.Len()+len(entry) > 3950 {
+			break
+		}
+		desc.WriteString(entry)
+	}
+
+	embed := discord.Embed{
+		Title:       "Recent Playback Benchmarks",
+		Description: strings.TrimSpace(desc.String()),
+		Color:       spotifyGreenColor,
+	}
+	if _, err := b.client.Rest.UpdateInteractionResponse(b.client.ApplicationID, e.Token(), discord.MessageUpdate{
+		Embeds: &[]discord.Embed{embed},
+	}); err != nil {
+		b.log.Warn("failed to update /benchmarks response", slog.Any("err", err))
+	}
+}
+
 func (b *Bot) handleInvite(
 	e *events.ApplicationCommandInteractionCreate,
 	userID snowflake.ID,
@@ -1176,6 +1298,7 @@ func (b *Bot) tryRestoreGuild(guildID snowflake.ID) {
 	provider := spSess.NewFrameProvider()
 	conn.SetOpusFrameProvider(provider)
 
+	tracker := b.newGuildBenchmarkTracker(guildID, spSess, provider)
 	b.cancelEmptyLeave(guildID)
 	b.sessions.Set(guildSession{
 		guildID:     guildID,
@@ -1184,8 +1307,9 @@ func (b *Bot) tryRestoreGuild(guildID snowflake.ID) {
 		conn:        conn,
 		provider:    provider,
 		spSession:   spSess,
+		benchmark:   tracker,
 	})
-	b.attachStatePersistence(guildID, spSess)
+	b.attachSessionHooks(guildID, spSess, tracker)
 	b.opMu.Unlock()
 
 	b.log.Info(
@@ -1230,23 +1354,86 @@ func (b *Bot) selfBotID() snowflake.ID {
 	return b.client.ApplicationID
 }
 
+func (b *Bot) createAudioSender(logger *slog.Logger, provider voice.OpusFrameProvider, conn voice.Conn) voice.AudioSender {
+	sender := newMonotonicAudioSenderWithOutput(logger, provider, disgoVoiceOutput{conn: conn}, opusFrameInterval)
+	if provider != nil {
+		b.sendersMu.Lock()
+		if b.senders == nil {
+			b.senders = make(map[voice.OpusFrameProvider]*monotonicAudioSender)
+		}
+		b.senders[provider] = sender
+		b.sendersMu.Unlock()
+	}
+	return sender
+}
+
+func (b *Bot) senderForProvider(provider voice.OpusFrameProvider) senderStatsSource {
+	if provider == nil {
+		return nil
+	}
+	b.sendersMu.Lock()
+	s := b.senders[provider]
+	b.sendersMu.Unlock()
+	if s == nil {
+		return nil
+	}
+	return s
+}
+
+func (b *Bot) newGuildBenchmarkTracker(guildID snowflake.ID, spSess spotify.Session, provider voice.OpusFrameProvider) *songBenchmarkTracker {
+	var benchStore BenchmarkStore
+	if b.store != nil {
+		if bs, ok := b.store.(BenchmarkStore); ok {
+			benchStore = bs
+		}
+	}
+	var audioSrc audioStatsSource
+	if spSess != nil {
+		if src, ok := spSess.(audioStatsSource); ok {
+			audioSrc = src
+		}
+	}
+	return newSongBenchmarkTracker(
+		guildID.String(),
+		b.log,
+		benchStore,
+		audioSrc,
+		func() senderStatsSource {
+			return b.senderForProvider(provider)
+		},
+	)
+}
+
 func (b *Bot) attachStatePersistence(guildID snowflake.ID, spSess spotify.Session) {
-	if b.store == nil || spSess == nil {
+	b.attachSessionHooks(guildID, spSess, nil)
+}
+
+func (b *Bot) attachSessionHooks(guildID snowflake.ID, spSess spotify.Session, tracker *songBenchmarkTracker) {
+	if spSess == nil {
 		return
 	}
+	if tracker != nil {
+		if pts, ok := spSess.(positionTickSource); ok {
+			pts.OnPositionTick(tracker.OnPositionTick)
+		}
+	}
 	spSess.OnStateChange(func(st *spotify.Status) {
-		if b.store == nil || b.shuttingDown.Load() || st == nil {
+		if b.shuttingDown.Load() || st == nil {
 			return
 		}
-		if _, active := b.sessions.GetByGuild(guildID); !active {
-			return
+		if b.store != nil {
+			if _, active := b.sessions.GetByGuild(guildID); active {
+				vol, ctxURI, trkURI, posMs, wasPlaying := extractPlaybackFields(st, b.cfg.SpotifyInitialVolume)
+				ctx, cancel := context.WithTimeout(context.Background(), stateDBTimeout)
+				err := b.store.UpdatePlayback(ctx, guildID.String(), vol, ctxURI, trkURI, posMs, wasPlaying)
+				cancel()
+				if err != nil {
+					b.log.Warn("failed updating persisted playback state", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+				}
+			}
 		}
-		vol, ctxURI, trkURI, posMs, wasPlaying := extractPlaybackFields(st, b.cfg.SpotifyInitialVolume)
-		ctx, cancel := context.WithTimeout(context.Background(), stateDBTimeout)
-		err := b.store.UpdatePlayback(ctx, guildID.String(), vol, ctxURI, trkURI, posMs, wasPlaying)
-		cancel()
-		if err != nil {
-			b.log.Warn("failed updating persisted playback state", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+		if tracker != nil {
+			tracker.OnState(st)
 		}
 	})
 }
@@ -1405,7 +1592,13 @@ func (b *Bot) teardownWithLock(sess guildSession, reason string) {
 }
 
 func (b *Bot) teardownSession(ctx context.Context, sess guildSession, reason string) {
+	if sess.benchmark != nil {
+		sess.benchmark.Close(reason)
+	}
 	if sess.provider != nil {
+		b.sendersMu.Lock()
+		delete(b.senders, sess.provider)
+		b.sendersMu.Unlock()
 		sess.provider.Close()
 	}
 	if sess.conn != nil {

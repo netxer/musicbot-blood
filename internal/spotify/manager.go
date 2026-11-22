@@ -699,6 +699,7 @@ type websdkSession struct {
 	basePosMs      int64
 	stateUpdatedAt time.Time
 	onStateChange  func(*Status)
+	onPositionTick func(PositionTick)
 }
 
 type wsInboundMsg struct {
@@ -714,6 +715,7 @@ type wsInboundMsg struct {
 	Stopped    bool     `json:"stopped"`
 	Paused     bool     `json:"paused"`
 	Loading    bool     `json:"loading"`
+	URI        string   `json:"uri"`
 	PositionMs int64    `json:"position_ms"`
 	DurationMs int      `json:"duration_ms"`
 	ContextURI string   `json:"context_uri"`
@@ -810,6 +812,9 @@ func (s *websdkSession) handleWSMessage(ctx context.Context, conn *websocket.Con
 	case "state_changed":
 		s.applyPlayerState(msg)
 
+	case "position_tick":
+		s.applyPositionTick(msg)
+
 	case "cmd_result":
 		s.mu.Lock()
 		ch := s.pendingCmds[msg.ID]
@@ -903,6 +908,33 @@ func (s *websdkSession) applyPlayerState(msg *wsInboundMsg) {
 
 	if cb != nil {
 		go cb(snap)
+	}
+}
+
+func (s *websdkSession) applyPositionTick(msg *wsInboundMsg) {
+	if msg.URI == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.stopped || s.track == nil || s.track.URI != msg.URI {
+		s.mu.Unlock()
+		return
+	}
+	if !msg.Paused && !msg.Loading {
+		s.basePosMs = msg.PositionMs
+		s.stateUpdatedAt = time.Now()
+	}
+	cb := s.onPositionTick
+	s.mu.Unlock()
+
+	if cb != nil {
+		go cb(PositionTick{
+			TrackURI:   msg.URI,
+			PositionMs: msg.PositionMs,
+			DurationMs: msg.DurationMs,
+			Paused:     msg.Paused,
+			Loading:    msg.Loading,
+		})
 	}
 }
 
@@ -1014,6 +1046,25 @@ func (s *websdkSession) OnStateChange(fn func(*Status)) {
 	s.mu.Lock()
 	s.onStateChange = fn
 	s.mu.Unlock()
+}
+
+func (s *websdkSession) OnPositionTick(fn func(PositionTick)) {
+	s.mu.Lock()
+	s.onPositionTick = fn
+	s.mu.Unlock()
+}
+
+func (s *websdkSession) AudioStats() audio.Stats {
+	if s.pipeline == nil {
+		return audio.Stats{}
+	}
+	return s.pipeline.Stats()
+}
+
+func (s *websdkSession) ResetAudioIntervalStats() {
+	if s.pipeline != nil {
+		s.pipeline.ResetIntervalStats()
+	}
 }
 
 func (s *websdkSession) AuthPrompt() *AuthPrompt {

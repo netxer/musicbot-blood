@@ -162,3 +162,119 @@ func TestStore_ConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestStore_SongBenchmarksInsertAndList(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "benchmarks.db"))
+	if err != nil {
+		t.Fatalf("Open error: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	base := time.Unix(1760000100, 0).UTC()
+
+	samples := []SongBenchmark{
+		{
+			GuildID:            "g1",
+			TrackURI:           "spotify:track:t1",
+			TrackName:          "Track One",
+			Artists:            "Artist A",
+			ExpectedDurationMs: 180000,
+			PlayedSpotifyMs:    180000,
+			ActualWallMs:       180120,
+			DriftMs:            120,
+			SpeedRatio:         0.9993,
+			FramesEncoded:      9006,
+			FramesSent:         9005,
+			FramesDropped:      0,
+			Underruns:          0,
+			UnderrunSkips:      0,
+			MaxReadGapMs:       24,
+			MinSendGapMs:       18,
+			MaxSendGapMs:       22,
+			MinQueueDepth:      12,
+			MaxQueueDepth:      16,
+			AvgCPUPct:          7.2,
+			PeakCPUPct:         11.4,
+			CPUThrottledMs:     0,
+			PauseCount:         1,
+			SeekCount:          0,
+			EndReason:          "completed",
+			Anomaly:            "",
+			StartedAt:          base,
+			EndedAt:            base.Add(3 * time.Minute),
+		},
+		{
+			GuildID:            "g2",
+			TrackURI:           "spotify:track:other",
+			TrackName:          "Other Guild Track",
+			Artists:            "Artist Z",
+			ExpectedDurationMs: 120000,
+			PlayedSpotifyMs:    60000,
+			ActualWallMs:       60000,
+			SpeedRatio:         1.0,
+			EndReason:          "skipped",
+			StartedAt:          base,
+			EndedAt:            base.Add(4 * time.Minute),
+		},
+		{
+			GuildID:            "g1",
+			TrackURI:           "spotify:track:t2",
+			TrackName:          "Track Two",
+			Artists:            "Artist B",
+			ExpectedDurationMs: 210000,
+			PlayedSpotifyMs:    150000,
+			ActualWallMs:       154000,
+			DriftMs:            4000,
+			SpeedRatio:         0.9740,
+			FramesEncoded:      7700,
+			FramesSent:         7698,
+			FramesDropped:      2,
+			Underruns:          3,
+			UnderrunSkips:      3,
+			MaxReadGapMs:       310,
+			MinSendGapMs:       17,
+			MaxSendGapMs:       95,
+			MinQueueDepth:      0,
+			MaxQueueDepth:      22,
+			AvgCPUPct:          14.5,
+			PeakCPUPct:         82.3,
+			CPUThrottledMs:     12,
+			PauseCount:         0,
+			SeekCount:          1,
+			EndReason:          "completed",
+			Anomaly:            "speed_drift,underruns,dropped,read_gap,send_stall,cpu_spike,cpu_throttled",
+			StartedAt:          base.Add(3 * time.Minute),
+			EndedAt:            base.Add(6 * time.Minute),
+		},
+	}
+
+	for _, s := range samples {
+		if err := st.InsertSongBenchmark(ctx, s); err != nil {
+			t.Fatalf("InsertSongBenchmark(%s) error: %v", s.TrackURI, err)
+		}
+	}
+
+	// Returns only g1 rows ordered newest-first.
+	gotG1, err := st.ListSongBenchmarks(ctx, "g1", 10)
+	if err != nil {
+		t.Fatalf("ListSongBenchmarks g1 error: %v", err)
+	}
+	if len(gotG1) != 2 {
+		t.Fatalf("len(gotG1) = %d, want 2", len(gotG1))
+	}
+	if gotG1[0].TrackURI != "spotify:track:t2" || gotG1[1].TrackURI != "spotify:track:t1" {
+		t.Fatalf("unexpected ordering: %+v", gotG1)
+	}
+	if gotG1[0].DriftMs != 4000 || gotG1[0].PeakCPUPct != 82.3 || gotG1[0].CPUThrottledMs != 12 ||
+		gotG1[0].SeekCount != 1 || gotG1[0].EndReason != "completed" ||
+		gotG1[0].Anomaly != samples[2].Anomaly || !gotG1[0].EndedAt.Equal(samples[2].EndedAt) {
+		t.Fatalf("round-trip mismatch on Track Two: %+v", gotG1[0])
+	}
+
+	// Limit clamping to 1 returns only the newest benchmark for g1.
+	limited, err := st.ListSongBenchmarks(ctx, "g1", 1)
+	if err != nil || len(limited) != 1 || limited[0].TrackURI != "spotify:track:t2" {
+		t.Fatalf("limit=1 got=%+v err=%v", limited, err)
+	}
+}

@@ -85,6 +85,14 @@ func newMonotonicAudioSenderWithOutput(
 	}
 }
 
+type senderStats struct {
+	FramesSent    uint64
+	SentSilence   uint64
+	UnderrunSkips uint64
+	MinSendGapMs  int64
+	MaxSendGapMs  int64
+}
+
 type monotonicAudioSender struct {
 	logger       *slog.Logger
 	opusProvider voice.OpusFrameProvider
@@ -101,6 +109,12 @@ type monotonicAudioSender struct {
 	sentSpeakingStop     bool
 	sentSpeakingStart    bool
 	consecutiveUnderruns int
+
+	statsMu        sync.Mutex
+	lastAudioWrite time.Time
+	minSendGapMs   int64
+	maxSendGapMs   int64
+	hasSendGap     bool
 
 	sentFrames    atomic.Uint64
 	sentSilence   atomic.Uint64
@@ -127,7 +141,8 @@ func (s *monotonicAudioSender) run() {
 	defer s.logger.Debug("closing audio sender")
 
 	nextTick := time.Now()
-	maxCatchup := 3 * s.framePeriod
+	minWait := (s.framePeriod * 85) / 100
+	maxPhaseSlip := 2 * s.framePeriod
 
 	timer := time.NewTimer(s.framePeriod)
 	timer.Stop()
@@ -145,16 +160,22 @@ func (s *monotonicAudioSender) run() {
 
 		nextTick = nextTick.Add(s.framePeriod)
 		now := time.Now()
-		if wait := nextTick.Sub(now); wait > 0 {
+		wait := nextTick.Sub(now)
+		if now.Sub(nextTick) > maxPhaseSlip {
+			// Resync grid cleanly after a prolonged stall without bursting packets back-to-back.
+			nextTick = now.Add(s.framePeriod)
+			wait = s.framePeriod
+		} else if wait < minWait {
+			// Enforce minimum inter-packet spacing so NetEq never sees a catch-up burst.
+			wait = minWait
+		}
+		if wait > 0 {
 			timer.Reset(wait)
 			select {
 			case <-s.ctx.Done():
 				return
 			case <-timer.C:
 			}
-		} else if now.Sub(nextTick) > maxCatchup {
-			// Resync after a prolonged stall rather than bursting packets back-to-back.
-			nextTick = now
 		}
 	}
 }
@@ -199,6 +220,7 @@ func (s *monotonicAudioSender) send() {
 		} else {
 			s.consecutiveUnderruns = 0
 		}
+		s.clearLastAudioWrite()
 
 		if s.silentFrames > 0 {
 			if _, writeErr := s.out.writeOpus(voice.SilenceAudioFrame); writeErr != nil {
@@ -252,6 +274,57 @@ func (s *monotonicAudioSender) send() {
 		return
 	}
 	s.sentFrames.Add(1)
+	s.recordAudioSendGap(time.Now())
+}
+
+func (s *monotonicAudioSender) recordAudioSendGap(now time.Time) {
+	s.statsMu.Lock()
+	if !s.lastAudioWrite.IsZero() {
+		gapMs := now.Sub(s.lastAudioWrite).Milliseconds()
+		if !s.hasSendGap || gapMs < s.minSendGapMs {
+			s.minSendGapMs = gapMs
+		}
+		if !s.hasSendGap || gapMs > s.maxSendGapMs {
+			s.maxSendGapMs = gapMs
+		}
+		s.hasSendGap = true
+	}
+	s.lastAudioWrite = now
+	s.statsMu.Unlock()
+}
+
+func (s *monotonicAudioSender) clearLastAudioWrite() {
+	s.statsMu.Lock()
+	s.lastAudioWrite = time.Time{}
+	s.statsMu.Unlock()
+}
+
+func (s *monotonicAudioSender) Stats() senderStats {
+	s.statsMu.Lock()
+	minGap := s.minSendGapMs
+	maxGap := s.maxSendGapMs
+	hasGap := s.hasSendGap
+	s.statsMu.Unlock()
+	if !hasGap {
+		minGap = 0
+		maxGap = 0
+	}
+	return senderStats{
+		FramesSent:    s.sentFrames.Load(),
+		SentSilence:   s.sentSilence.Load(),
+		UnderrunSkips: s.underrunSkips.Load(),
+		MinSendGapMs:  minGap,
+		MaxSendGapMs:  maxGap,
+	}
+}
+
+func (s *monotonicAudioSender) ResetIntervalStats() {
+	s.statsMu.Lock()
+	s.lastAudioWrite = time.Time{}
+	s.minSendGapMs = 0
+	s.maxSendGapMs = 0
+	s.hasSendGap = false
+	s.statsMu.Unlock()
 }
 
 func (s *monotonicAudioSender) handleErr(err error) {

@@ -16,6 +16,7 @@ type guildSession struct {
 	conn        voice.Conn
 	provider    voice.OpusFrameProvider
 	spSession   spotify.Session
+	benchmark   *songBenchmarkTracker
 }
 
 type sessionRegistry struct {

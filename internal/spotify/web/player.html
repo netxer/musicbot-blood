@@ -16,6 +16,9 @@
       let sdkLoadFailed = false;
       let playerInit = false;
       let player = null;
+      let lastPaused = true;
+      let lastStopped = true;
+      let posTimer = null;
       let nextTokenReqId = 1;
       const pendingTokenReqs = new Map();
 
@@ -65,6 +68,31 @@
 
       ws.addEventListener('open', () => {
         wsOpen = true;
+        if (!posTimer) {
+          posTimer = setInterval(async () => {
+            if (!player || lastPaused || lastStopped || ws.readyState !== WebSocket.OPEN) {
+              return;
+            }
+            try {
+              const state = await player.getCurrentState();
+              if (!state || state.paused || state.loading) {
+                return;
+              }
+              const cur = state.track_window && state.track_window.current_track;
+              if (!cur || !cur.uri) {
+                return;
+              }
+              send({
+                type: 'position_tick',
+                uri: cur.uri,
+                position_ms: Number(state.position) || 0,
+                duration_ms: Number(state.duration) || 0,
+                paused: Boolean(state.paused),
+                loading: Boolean(state.loading)
+              });
+            } catch (_) {}
+          }, 5000);
+        }
         if (sdkLoadFailed) {
           send({
             type: 'error',
@@ -77,6 +105,10 @@
       });
 
       ws.addEventListener('close', () => {
+        if (posTimer) {
+          clearInterval(posTimer);
+          posTimer = null;
+        }
         for (const cb of pendingTokenReqs.values()) {
           try { cb(''); } catch (_) {}
         }
@@ -188,9 +220,13 @@
 
         player.addListener('player_state_changed', async (state) => {
           if (!state) {
+            lastStopped = true;
+            lastPaused = false;
             send({ type: 'state_changed', stopped: true });
             return;
           }
+          lastStopped = false;
+          lastPaused = Boolean(state.paused);
           let vol = null;
           try {
             vol = await player.getVolume();

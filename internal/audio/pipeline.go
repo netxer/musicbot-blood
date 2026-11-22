@@ -18,17 +18,30 @@ import (
 const (
 	frameDuration         = 20 * time.Millisecond
 	providerWaitWindow    = 15 * time.Millisecond
-	activeWaitWindow      = 15 * time.Millisecond
-	prebufferFrames       = 3
-	prebufferMaxWait      = 100 * time.Millisecond
+	prebufferFrames       = 15
+	rebufferFrames        = 10
+	prebufferMaxWait      = 400 * time.Millisecond
 	maxClockGap           = 60 * time.Millisecond
-	frameQueueCap         = 24
-	softTrimTarget        = 6
+	frameQueueCap         = 100
+	softTrimTarget        = 20
 	maxOpusPacketBytes    = 4000
 	silenceTailFrames     = 5
 	floatSilenceThreshold = float32(1e-6) // -120 dBFS: gates digital zero and soxr-hq ringout
 	warnLogInterval       = 2 * time.Second
 )
+
+// Stats snapshots cumulative and per-interval jitter buffer metrics for playback benchmarking.
+type Stats struct {
+	FramesEncoded uint64
+	FramesDropped uint64
+	Underruns     uint64
+	Rebuffers     uint64
+	QueueLen      int
+	MinQueueLen   int
+	MaxQueueLen   int
+	HasQueueStats bool
+	MaxReadGapMs  int64
+}
 
 type pcmMode uint8
 
@@ -54,22 +67,34 @@ type opusEncoder interface {
 }
 
 type frameQueue struct {
-	mu              sync.Mutex
-	buf             [frameQueueCap][]byte
-	head            int
-	count           int
-	prebufferTarget int
-	prebuffering    bool
-	prebufferSince  time.Time
-	streamActive    bool
-	notify          chan struct{}
+	mu                  sync.Mutex
+	buf                 [frameQueueCap][]byte
+	head                int
+	count               int
+	prebufferTarget     int
+	rebufferTarget      int
+	currentPrebufTarget int
+	prebuffering        bool
+	rebuffering         bool
+	prebufferSince      time.Time
+	streamActive        bool
+	minQueueLen         int
+	maxQueueLen         int
+	hasQueueStats       bool
+	notify              chan struct{}
 }
 
 func newFrameQueue(prebufferTarget int) frameQueue {
+	rebufferTarget := 0
+	if prebufferTarget > 0 {
+		rebufferTarget = rebufferFrames
+	}
 	return frameQueue{
-		prebufferTarget: prebufferTarget,
-		prebuffering:    prebufferTarget > 0,
-		notify:          make(chan struct{}, 1),
+		prebufferTarget:     prebufferTarget,
+		rebufferTarget:      rebufferTarget,
+		currentPrebufTarget: prebufferTarget,
+		prebuffering:        prebufferTarget > 0,
+		notify:              make(chan struct{}, 1),
 	}
 }
 
@@ -78,6 +103,39 @@ func (q *frameQueue) signal() {
 	case q.notify <- struct{}{}:
 	default:
 	}
+}
+
+func (q *frameQueue) recordQueueLenLocked(length int) {
+	if !q.hasQueueStats {
+		q.minQueueLen = length
+		q.maxQueueLen = length
+		q.hasQueueStats = true
+		return
+	}
+	if length < q.minQueueLen {
+		q.minQueueLen = length
+	}
+	if length > q.maxQueueLen {
+		q.maxQueueLen = length
+	}
+}
+
+func (q *frameQueue) queueMetricsAndReset() (curLen, minLen, maxLen int, hasStats bool) {
+	q.mu.Lock()
+	curLen = q.count
+	minLen = q.minQueueLen
+	maxLen = q.maxQueueLen
+	hasStats = q.hasQueueStats
+	q.mu.Unlock()
+	return curLen, minLen, maxLen, hasStats
+}
+
+func (q *frameQueue) resetQueueStats() {
+	q.mu.Lock()
+	q.minQueueLen = 0
+	q.maxQueueLen = 0
+	q.hasQueueStats = false
+	q.mu.Unlock()
 }
 
 func (q *frameQueue) reset() {
@@ -89,7 +147,12 @@ func (q *frameQueue) reset() {
 	q.count = 0
 	q.streamActive = false
 	q.prebuffering = q.prebufferTarget > 0
+	q.currentPrebufTarget = q.prebufferTarget
+	q.rebuffering = false
 	q.prebufferSince = time.Time{}
+	q.minQueueLen = 0
+	q.maxQueueLen = 0
+	q.hasQueueStats = false
 	q.mu.Unlock()
 }
 
@@ -120,10 +183,15 @@ func (q *frameQueue) push(frame []byte) (dropped int, queueLen int) {
 		if q.prebufferSince.IsZero() {
 			q.prebufferSince = time.Now()
 		}
-		if q.count >= q.prebufferTarget {
+		if q.count >= q.currentPrebufTarget {
 			q.prebuffering = false
+			q.rebuffering = false
+			q.currentPrebufTarget = q.prebufferTarget
 			q.prebufferSince = time.Time{}
 		}
+	}
+	if !q.prebuffering {
+		q.recordQueueLenLocked(q.count)
 	}
 
 	ready := !q.prebuffering && q.count > 0
@@ -140,6 +208,8 @@ func (q *frameQueue) markIdle() {
 	q.mu.Lock()
 	changed := q.streamActive
 	q.streamActive = false
+	q.rebuffering = false
+	q.currentPrebufTarget = q.prebufferTarget
 	shouldSignal := changed
 
 	if q.count == 0 {
@@ -158,24 +228,39 @@ func (q *frameQueue) markIdle() {
 	}
 }
 
-func (q *frameQueue) pop(now time.Time) (frame []byte, active bool, prebuffering bool, prebufRem time.Duration) {
+func (q *frameQueue) pop(now time.Time) (frame []byte, active bool, prebuffering bool, rebuffering bool, underrunNow bool, prebufRem time.Duration) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	if q.count == 0 {
 		if !q.streamActive {
 			q.prebuffering = q.prebufferTarget > 0
+			q.currentPrebufTarget = q.prebufferTarget
+			q.rebuffering = false
 			q.prebufferSince = time.Time{}
+			return nil, false, q.prebuffering, false, false, 0
 		}
-		return nil, q.streamActive, q.prebuffering, 0
+		if !q.prebuffering {
+			q.recordQueueLenLocked(0)
+			if q.rebufferTarget > 0 {
+				q.prebuffering = true
+				q.rebuffering = true
+				q.currentPrebufTarget = q.rebufferTarget
+				q.prebufferSince = now
+			}
+			return nil, true, q.prebuffering, q.rebuffering, true, 0
+		}
+		return nil, true, true, q.rebuffering, false, 0
 	}
 
 	if q.prebuffering {
 		elapsed := now.Sub(q.prebufferSince)
 		if elapsed < prebufferMaxWait {
-			return nil, q.streamActive, true, prebufferMaxWait - elapsed
+			return nil, q.streamActive, true, q.rebuffering, false, prebufferMaxWait - elapsed
 		}
 		q.prebuffering = false
+		q.rebuffering = false
+		q.currentPrebufTarget = q.prebufferTarget
 		q.prebufferSince = time.Time{}
 	}
 
@@ -183,12 +268,17 @@ func (q *frameQueue) pop(now time.Time) (frame []byte, active bool, prebuffering
 	q.buf[q.head] = nil
 	q.head = (q.head + 1) % frameQueueCap
 	q.count--
+	if q.streamActive {
+		q.recordQueueLenLocked(q.count)
+	}
 
 	if q.count == 0 && !q.streamActive {
 		q.prebuffering = q.prebufferTarget > 0
+		q.currentPrebufTarget = q.prebufferTarget
+		q.rebuffering = false
 		q.prebufferSince = time.Time{}
 	}
-	return frame, true, false, 0
+	return frame, true, false, false, false, 0
 }
 
 // Pipeline reads raw stereo PCM (44.1 kHz s16le from a FIFO, or 48 kHz s16le/float32le from PulseAudio),
@@ -206,8 +296,11 @@ type Pipeline struct {
 	nextGen   atomic.Uint64
 	activeGen atomic.Uint64
 
+	framesEncoded     atomic.Uint64
 	droppedFrames     atomic.Uint64
 	underruns         atomic.Uint64
+	rebuffers         atomic.Uint64
+	maxReadGapMs      atomic.Int64
 	lastDropLogNs     atomic.Int64
 	lastUnderrunLogNs atomic.Int64
 
@@ -316,6 +409,33 @@ func (p *Pipeline) Underruns() uint64 {
 	return p.underruns.Load()
 }
 
+// Rebuffers returns the total number of times active playback entered rebuffering after an underrun.
+func (p *Pipeline) Rebuffers() uint64 {
+	return p.rebuffers.Load()
+}
+
+// Stats returns cumulative and per-interval jitter buffer metrics for playback benchmarking.
+func (p *Pipeline) Stats() Stats {
+	curLen, minLen, maxLen, hasStats := p.queue.queueMetricsAndReset()
+	return Stats{
+		FramesEncoded: p.framesEncoded.Load(),
+		FramesDropped: p.droppedFrames.Load(),
+		Underruns:     p.underruns.Load(),
+		Rebuffers:     p.rebuffers.Load(),
+		QueueLen:      curLen,
+		MinQueueLen:   minLen,
+		MaxQueueLen:   maxLen,
+		HasQueueStats: hasStats,
+		MaxReadGapMs:  p.maxReadGapMs.Load(),
+	}
+}
+
+// ResetIntervalStats resets per-track interval metrics (max read gap and queue min/max depth).
+func (p *Pipeline) ResetIntervalStats() {
+	p.maxReadGapMs.Store(0)
+	p.queue.resetQueueStats()
+}
+
 // NewFrameProvider returns a fresh OpusFrameProvider attached to this pipeline.
 // Any previously issued provider becomes detached from receiving future frames.
 func (p *Pipeline) NewFrameProvider() voice.OpusFrameProvider {
@@ -362,6 +482,7 @@ func (p *Pipeline) Close() error {
 }
 
 func (p *Pipeline) enqueueFrame(frame []byte) {
+	p.framesEncoded.Add(1)
 	dropped, queueLen := p.queue.push(frame)
 	if dropped > 0 {
 		total := p.droppedFrames.Add(uint64(dropped))
@@ -377,13 +498,40 @@ func (p *Pipeline) enqueueFrame(frame []byte) {
 	}
 }
 
-func (p *Pipeline) recordUnderrun() {
+func (p *Pipeline) recordUnderrun(enteredRebuffer bool) {
 	total := p.underruns.Add(1)
+	var rebufTotal uint64
+	if enteredRebuffer {
+		rebufTotal = p.rebuffers.Add(1)
+	} else {
+		rebufTotal = p.rebuffers.Load()
+	}
 	if shouldLogThrottled(&p.lastUnderrunLogNs, warnLogInterval) {
 		p.log.Warn(
 			"audio pipeline playback underrun",
 			slog.Uint64("underruns_total", total),
+			slog.Uint64("rebuffers_total", rebufTotal),
 		)
+	}
+}
+
+func (p *Pipeline) recordActiveReadGap(lastActive *time.Time, now time.Time) {
+	if !lastActive.IsZero() {
+		gapMs := now.Sub(*lastActive).Milliseconds()
+		updateAtomicMaxInt64(&p.maxReadGapMs, gapMs)
+	}
+	*lastActive = now
+}
+
+func updateAtomicMaxInt64(target *atomic.Int64, val int64) {
+	for {
+		cur := target.Load()
+		if val <= cur {
+			return
+		}
+		if target.CompareAndSwap(cur, val) {
+			return
+		}
 	}
 }
 
@@ -416,6 +564,7 @@ func (p *Pipeline) readLoop48kFloat32() {
 	opusBuf := make([]byte, maxOpusPacketBytes)
 	silentFrames := silenceTailFrames
 	wasIdle := true
+	var lastActiveRead time.Time
 
 	for {
 		if _, err := io.ReadFull(p.reader, pcmBytes); err != nil {
@@ -425,6 +574,7 @@ func (p *Pipeline) readLoop48kFloat32() {
 			p.log.Error("audio pipeline read error", slog.Any("err", err))
 			return
 		}
+		now := time.Now()
 
 		decodePCMFloat32(outPCM, pcmBytes)
 		if p.silenceGate {
@@ -439,10 +589,12 @@ func (p *Pipeline) readLoop48kFloat32() {
 					p.queue.markIdle()
 					wasIdle = true
 				}
+				lastActiveRead = time.Time{}
 				continue
 			}
 		}
 
+		p.recordActiveReadGap(&lastActiveRead, now)
 		if p.activeGen.Load() != 0 {
 			p.encodeAndEnqueueFloat32(outPCM, opusBuf)
 		}
@@ -455,6 +607,7 @@ func (p *Pipeline) readLoop48k() {
 	opusBuf := make([]byte, maxOpusPacketBytes)
 	silentFrames := silenceTailFrames
 	wasIdle := true
+	var lastActiveRead time.Time
 
 	for {
 		if _, err := io.ReadFull(p.reader, pcmBytes); err != nil {
@@ -464,6 +617,7 @@ func (p *Pipeline) readLoop48k() {
 			p.log.Error("audio pipeline read error", slog.Any("err", err))
 			return
 		}
+		now := time.Now()
 
 		decodePCM16(outPCM, pcmBytes)
 		if p.silenceGate {
@@ -478,10 +632,12 @@ func (p *Pipeline) readLoop48k() {
 					p.queue.markIdle()
 					wasIdle = true
 				}
+				lastActiveRead = time.Time{}
 				continue
 			}
 		}
 
+		p.recordActiveReadGap(&lastActiveRead, now)
 		if p.activeGen.Load() != 0 {
 			p.encodeAndEnqueue(outPCM, opusBuf)
 		}
@@ -631,18 +787,22 @@ func (fp *frameProvider) provideFrame(waitWhenIdle bool) ([]byte, bool, error) {
 		return nil, false, io.EOF
 	}
 
-	frame, active, prebuffering, prebufRem := fp.pipeline.queue.pop(time.Now())
+	frame, active, prebuffering, rebuffering, underrunNow, prebufRem := fp.pipeline.queue.pop(time.Now())
+	if underrunNow {
+		fp.pipeline.recordUnderrun(rebuffering)
+	}
 	if frame != nil {
 		return frame, true, nil
 	}
-	if !waitWhenIdle && (!active || prebuffering) {
+	if !waitWhenIdle {
+		if active && (underrunNow || rebuffering || !prebuffering) {
+			return nil, true, nil
+		}
 		return nil, false, nil
 	}
 
 	timeout := providerWaitWindow
-	if active && !prebuffering {
-		timeout = activeWaitWindow
-	} else if prebuffering && prebufRem > 0 && prebufRem < timeout {
+	if prebuffering && prebufRem > 0 && prebufRem < timeout {
 		timeout = prebufRem
 	}
 
@@ -650,12 +810,14 @@ func (fp *frameProvider) provideFrame(waitWhenIdle bool) ([]byte, bool, error) {
 	for {
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			frame, active, prebuffering, _ = fp.pipeline.queue.pop(time.Now())
+			frame, active, prebuffering, rebuffering, underrunNow, _ = fp.pipeline.queue.pop(time.Now())
+			if underrunNow {
+				fp.pipeline.recordUnderrun(rebuffering)
+			}
 			if frame != nil {
 				return frame, true, nil
 			}
-			if active && !prebuffering {
-				fp.pipeline.recordUnderrun()
+			if active && (underrunNow || rebuffering || !prebuffering) {
 				return nil, true, nil
 			}
 			return nil, false, nil
@@ -671,23 +833,25 @@ func (fp *frameProvider) provideFrame(waitWhenIdle bool) ([]byte, bool, error) {
 			if fp.pipeline.activeGen.Load() != fp.gen {
 				return nil, false, io.EOF
 			}
-			frame, active, prebuffering, _ = fp.pipeline.queue.pop(time.Now())
+			frame, active, prebuffering, rebuffering, underrunNow, _ = fp.pipeline.queue.pop(time.Now())
+			if underrunNow {
+				fp.pipeline.recordUnderrun(rebuffering)
+			}
 			if frame != nil {
 				return frame, true, nil
-			}
-			if !waitWhenIdle && (!active || prebuffering) {
-				return nil, false, nil
 			}
 		case <-fp.timer.C:
 			if fp.pipeline.activeGen.Load() != fp.gen {
 				return nil, false, io.EOF
 			}
-			frame, active, prebuffering, _ = fp.pipeline.queue.pop(time.Now())
+			frame, active, prebuffering, rebuffering, underrunNow, _ = fp.pipeline.queue.pop(time.Now())
+			if underrunNow {
+				fp.pipeline.recordUnderrun(rebuffering)
+			}
 			if frame != nil {
 				return frame, true, nil
 			}
-			if active && !prebuffering {
-				fp.pipeline.recordUnderrun()
+			if active && (underrunNow || rebuffering || !prebuffering) {
 				return nil, true, nil
 			}
 			return nil, false, nil

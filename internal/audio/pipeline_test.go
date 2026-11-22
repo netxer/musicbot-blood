@@ -185,7 +185,7 @@ func TestPipeline48k_DirectEncodeAndSilenceGate(t *testing.T) {
 	}
 	for i := range 2 {
 		var frame []byte
-		deadline := time.Now().Add(500 * time.Millisecond)
+		deadline := time.Now().Add(1500 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			var err error
 			frame, err = provider.ProvideOpusFrame()
@@ -232,7 +232,7 @@ func TestPipeline48k_DirectEncodeAndSilenceGate(t *testing.T) {
 	if _, err := pw.Write(buildTestPCMBlock48k(-4321)); err != nil {
 		t.Fatalf("write resumed audio: %v", err)
 	}
-	deadline := time.Now().Add(500 * time.Millisecond)
+	deadline := time.Now().Add(1500 * time.Millisecond)
 	var resumed []byte
 	for time.Now().Before(deadline) {
 		f, err := provider.ProvideOpusFrame()
@@ -306,7 +306,7 @@ func TestPipeline48kFloat32_DecodeEncodeAndClose(t *testing.T) {
 
 	for i, want := range wantSamples {
 		var frame []byte
-		deadline := time.Now().Add(500 * time.Millisecond)
+		deadline := time.Now().Add(1500 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			var err error
 			frame, err = provider.ProvideOpusFrame()
@@ -336,7 +336,7 @@ func TestPipeline48kFloat32_DecodeEncodeAndClose(t *testing.T) {
 	}
 }
 
-func TestPipeline48kFloat32_PrebufferHoldsUntilThreeFrames(t *testing.T) {
+func TestPipeline48kFloat32_PrebufferHoldsUntilTargetFrames(t *testing.T) {
 	pr, pw := io.Pipe()
 	enc := &mockFloat32Encoder{}
 	p := newPipelineWithIO48kFloat32(pr, enc, slog.New(slog.DiscardHandler))
@@ -352,7 +352,7 @@ func TestPipeline48kFloat32_PrebufferHoldsUntilThreeFrames(t *testing.T) {
 
 	waitEncodes := func(want int64) {
 		t.Helper()
-		deadline := time.Now().Add(200 * time.Millisecond)
+		deadline := time.Now().Add(400 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			if enc.encodeCount.Load() >= want {
 				return
@@ -362,32 +362,28 @@ func TestPipeline48kFloat32_PrebufferHoldsUntilThreeFrames(t *testing.T) {
 		t.Fatalf("timed out waiting for %d encodes, got %d", want, enc.encodeCount.Load())
 	}
 
-	// Frame 1 & 2 must stay buffered (idle=false reported to sender, zero release before frame 3).
-	if _, err := pw.Write(buildTestFloat32Block48k(0.1)); err != nil {
-		t.Fatalf("write 1: %v", err)
-	}
-	waitEncodes(1)
-	if frame, active, err := sp.ProvideOpusFrameState(); err != nil || frame != nil || active {
-		t.Fatalf("after 1 frame: got frame=%v active=%v err=%v, want nil/false/nil", frame, active, err)
-	}
-
-	if _, err := pw.Write(buildTestFloat32Block48k(0.2)); err != nil {
-		t.Fatalf("write 2: %v", err)
-	}
-	waitEncodes(2)
-	if frame, active, err := sp.ProvideOpusFrameState(); err != nil || frame != nil || active {
-		t.Fatalf("after 2 frames: got frame=%v active=%v err=%v, want nil/false/nil", frame, active, err)
+	// Frames 1..prebufferFrames-1 must stay buffered (idle=false reported to sender, zero release).
+	for i := range prebufferFrames - 1 {
+		val := float32(i+1) * 0.1
+		if _, err := pw.Write(buildTestFloat32Block48k(val)); err != nil {
+			t.Fatalf("write %d: %v", i+1, err)
+		}
+		waitEncodes(int64(i + 1))
+		if frame, active, err := sp.ProvideOpusFrameState(); err != nil || frame != nil || active {
+			t.Fatalf("after %d frames: got frame=%v active=%v err=%v, want nil/false/nil", i+1, frame, active, err)
+		}
 	}
 
-	// Frame 3 releases the prebuffer immediately in FIFO order.
+	// Final prebuffer frame releases the prebuffer immediately in FIFO order.
 	start := time.Now()
-	if _, err := pw.Write(buildTestFloat32Block48k(0.3)); err != nil {
-		t.Fatalf("write 3: %v", err)
+	lastVal := float32(prebufferFrames) * 0.1
+	if _, err := pw.Write(buildTestFloat32Block48k(lastVal)); err != nil {
+		t.Fatalf("write %d: %v", prebufferFrames, err)
 	}
-	waitEncodes(3)
+	waitEncodes(int64(prebufferFrames))
 
-	want := []float32{0.1, 0.2, 0.3}
-	for i, w := range want {
+	for i := range prebufferFrames {
+		want := float32(i+1) * 0.1
 		frame, active, err := sp.ProvideOpusFrameState()
 		if err != nil {
 			t.Fatalf("frame %d error: %v", i, err)
@@ -396,12 +392,152 @@ func TestPipeline48kFloat32_PrebufferHoldsUntilThreeFrames(t *testing.T) {
 			t.Fatalf("frame %d expected immediate release (active=true), got len=%d active=%v", i, len(frame), active)
 		}
 		got := math.Float32frombits(binary.LittleEndian.Uint32(frame[0:4]))
-		if got != w {
-			t.Fatalf("frame %d sample = %v, want %v", i, got, w)
+		if got != want {
+			t.Fatalf("frame %d sample = %v, want %v", i, got, want)
 		}
 	}
 	if elapsed := time.Since(start); elapsed >= prebufferMaxWait {
-		t.Fatalf("expected immediate release on 3rd frame (<%v), took %v", prebufferMaxWait, elapsed)
+		t.Fatalf("expected immediate release on %dth frame (<%v), took %v", prebufferFrames, prebufferMaxWait, elapsed)
+	}
+}
+
+func TestPipeline48kFloat32_RebuffersAfterUnderrun(t *testing.T) {
+	pr, pw := io.Pipe()
+	enc := &mockFloat32Encoder{}
+	p := newPipelineWithIO48kFloat32(pr, enc, slog.New(slog.DiscardHandler))
+	defer func() { _ = p.Close() }()
+	defer func() { _ = pw.Close() }()
+
+	provider := p.NewFrameProvider()
+	defer provider.Close()
+	sp := provider.(statefulProvider)
+
+	waitEncodes := func(want int64) {
+		t.Helper()
+		deadline := time.Now().Add(400 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if enc.encodeCount.Load() >= want {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d encodes, got %d", want, enc.encodeCount.Load())
+	}
+
+	// Prime prebufferFrames and drain them all cleanly.
+	for i := range prebufferFrames {
+		if _, err := pw.Write(buildTestFloat32Block48k(float32(i+1) * 0.05)); err != nil {
+			t.Fatalf("prime write %d: %v", i, err)
+		}
+	}
+	waitEncodes(int64(prebufferFrames))
+	for i := range prebufferFrames {
+		f, active, err := sp.ProvideOpusFrameState()
+		if err != nil || !active || len(f) != 6 {
+			t.Fatalf("drain prime frame %d: got len=%d active=%v err=%v", i, len(f), active, err)
+		}
+	}
+
+	// Calling ProvideOpusFrameState on empty active queue triggers non-blocking underrun + rebuffer.
+	f, active, err := sp.ProvideOpusFrameState()
+	if err != nil || f != nil || !active {
+		t.Fatalf("underrun poll: got (%v, %v, %v), want (nil, true, nil)", f, active, err)
+	}
+	if got := p.Underruns(); got != 1 {
+		t.Fatalf("Underruns() = %d, want 1", got)
+	}
+	if got := p.Rebuffers(); got != 1 {
+		t.Fatalf("Rebuffers() = %d, want 1", got)
+	}
+
+	// Pushing rebufferFrames-1 frames holds with active=true (no extra underrun increments).
+	base := prebufferFrames
+	for i := range rebufferFrames - 1 {
+		val := float32(100 + i)
+		if _, err := pw.Write(buildTestFloat32Block48k(val)); err != nil {
+			t.Fatalf("rebuffer write %d: %v", i, err)
+		}
+		waitEncodes(int64(base + i + 1))
+		f, active, err = sp.ProvideOpusFrameState()
+		if err != nil || f != nil || !active {
+			t.Fatalf("during rebuffer frame %d: got (%v, %v, %v), want (nil, true, nil)", i+1, f, active, err)
+		}
+	}
+	if got := p.Underruns(); got != 1 {
+		t.Fatalf("Underruns() changed during rebuffer = %d, want 1", got)
+	}
+
+	// The rebufferFrames-th frame releases all buffered frames immediately.
+	if _, err := pw.Write(buildTestFloat32Block48k(float32(100 + rebufferFrames - 1))); err != nil {
+		t.Fatalf("final rebuffer write: %v", err)
+	}
+	waitEncodes(int64(base + rebufferFrames))
+
+	for i := range rebufferFrames {
+		f, active, err = sp.ProvideOpusFrameState()
+		if err != nil || !active || len(f) != 6 {
+			t.Fatalf("rebuffered frame %d: got len=%d active=%v err=%v", i, len(f), active, err)
+		}
+		got := math.Float32frombits(binary.LittleEndian.Uint32(f[0:4]))
+		want := float32(100 + i)
+		if got != want {
+			t.Fatalf("rebuffered frame %d = %v, want %v", i, got, want)
+		}
+	}
+}
+
+func TestPipeline48kFloat32_StatsAndResetInterval(t *testing.T) {
+	pr, pw := io.Pipe()
+	enc := &mockFloat32Encoder{}
+	p := newPipelineWithIO48kFloat32(pr, enc, slog.New(slog.DiscardHandler))
+	defer func() { _ = p.Close() }()
+	defer func() { _ = pw.Close() }()
+
+	provider := p.NewFrameProvider()
+	defer provider.Close()
+	sp := provider.(statefulProvider)
+
+	// Write prebufferFrames + 1 frames with a measurable gap before the last frame.
+	for i := range prebufferFrames {
+		if _, err := pw.Write(buildTestFloat32Block48k(0.25)); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	time.Sleep(45 * time.Millisecond)
+	if _, err := pw.Write(buildTestFloat32Block48k(0.25)); err != nil {
+		t.Fatalf("delayed write: %v", err)
+	}
+
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if enc.encodeCount.Load() >= int64(prebufferFrames+1) {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	if _, active, err := sp.ProvideOpusFrameState(); err != nil || !active {
+		t.Fatalf("pop after prebuffer failed: active=%v err=%v", active, err)
+	}
+
+	st := p.Stats()
+	if st.FramesEncoded != uint64(prebufferFrames+1) {
+		t.Fatalf("FramesEncoded = %d, want %d", st.FramesEncoded, prebufferFrames+1)
+	}
+	if !st.HasQueueStats || st.MaxQueueLen < prebufferFrames || st.QueueLen != prebufferFrames {
+		t.Fatalf("unexpected queue stats: %+v", st)
+	}
+	if st.MaxReadGapMs < 30 {
+		t.Fatalf("MaxReadGapMs = %d, want >= 30ms", st.MaxReadGapMs)
+	}
+
+	p.ResetIntervalStats()
+	resetSt := p.Stats()
+	if resetSt.MaxReadGapMs != 0 || resetSt.HasQueueStats || resetSt.MinQueueLen != 0 || resetSt.MaxQueueLen != 0 {
+		t.Fatalf("expected reset interval stats to be zeroed, got %+v", resetSt)
+	}
+	if resetSt.FramesEncoded != st.FramesEncoded {
+		t.Fatalf("cumulative FramesEncoded should be preserved across ResetIntervalStats")
 	}
 }
 

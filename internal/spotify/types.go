@@ -105,3 +105,12 @@ type Status struct {
 	LastError   string
 	Track       *TrackInfo
 }
+
+// PositionTick carries periodic playback position heartbeats from the Web Playback SDK.
+type PositionTick struct {
+	TrackURI   string
+	PositionMs int64
+	DurationMs int
+	Paused     bool
+	Loading    bool
+}
