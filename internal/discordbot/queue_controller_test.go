@@ -218,10 +218,11 @@ func (r *fakeMediaResolver) streamCallCount(trackURL string) int {
 }
 
 type fakeExtPlayer struct {
-	mu       sync.Mutex
-	started  []string
-	opts     []media.StartOptions
-	onFinish []func(naturalEOF bool, err error)
+	mu         sync.Mutex
+	started    []string
+	opts       []media.StartOptions
+	onFinish   []func(naturalEOF bool, err error)
+	startErrFn func(media.StartOptions) error
 }
 
 func (p *fakeExtPlayer) Start(
@@ -245,10 +246,24 @@ func (p *fakeExtPlayer) StartWithOptions(
 	onFinish func(naturalEOF bool, err error),
 ) (*media.PlaybackHandle, error) {
 	p.mu.Lock()
-	p.started = append(p.started, opts.TrackURL)
-	p.opts = append(p.opts, opts)
-	p.onFinish = append(p.onFinish, onFinish)
+	errFn := p.startErrFn
+	if errFn == nil {
+		p.started = append(p.started, opts.TrackURL)
+		p.opts = append(p.opts, opts)
+		p.onFinish = append(p.onFinish, onFinish)
+	}
 	p.mu.Unlock()
+
+	if errFn != nil {
+		if err := errFn(opts); err != nil {
+			return nil, err
+		}
+		p.mu.Lock()
+		p.started = append(p.started, opts.TrackURL)
+		p.opts = append(p.opts, opts)
+		p.onFinish = append(p.onFinish, onFinish)
+		p.mu.Unlock()
+	}
 
 	h := &media.PlaybackHandle{}
 	h.SetVolume(opts.InitialVolume)
@@ -1115,5 +1130,185 @@ func TestQueueCoordinator_RecordsExternalBenchmarkRow(t *testing.T) {
 	}
 	if b.EndReason != "completed" || b.PauseCount != 1 || b.SeekCount != 1 || b.DriftMs != 0 || b.ActualWallMs != 40000 || b.PlayedSpotifyMs != 40000 || b.Anomaly != "" {
 		t.Fatalf("unexpected external benchmark metrics: %+v", b)
+	}
+}
+
+func TestQueueCoordinator_EnqueueReturnsErrorWhenStartFails(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "enqueue_fail.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	sp := &queueFakeSpotify{sinkName: "sink-fail", audioOnly: true}
+	resolver := &fakeMediaResolver{}
+	player := &fakeExtPlayer{
+		startErrFn: func(media.StartOptions) error {
+			return fmt.Errorf("ffmpeg failed to start")
+		},
+	}
+
+	qc := newQueueCoordinator("g-fail", 80, st, sp, resolver, player, slog.New(slog.DiscardHandler))
+	qc.tailDrainWait = 0
+	defer qc.Close()
+
+	res, err := qc.Enqueue(context.Background(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "u1", false)
+	if err == nil {
+		t.Fatalf("expected Enqueue to return startup error, got nil (res=%+v)", res)
+	}
+	if qc.IsManagingQueue() {
+		t.Fatal("expected coordinator not to remain in queue-managing mode after startup failure")
+	}
+}
+
+func TestQueueCoordinator_AdvanceDoesNotWedgeAfterConsecutiveErrors(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "advance_wedge.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	sp := &queueFakeSpotify{sinkName: "sink-wedge", audioOnly: true}
+	resolver := &fakeMediaResolver{}
+	player := &fakeExtPlayer{}
+
+	qc := newQueueCoordinator("g-wedge", 80, st, sp, resolver, player, slog.New(slog.DiscardHandler))
+	qc.tailDrainWait = 0
+	defer qc.Close()
+
+	// Start an initial external track.
+	res, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=firsttrack1", "u1", false)
+	if err != nil || !res.StartedNow {
+		t.Fatalf("initial Enqueue: res=%+v err=%v", res, err)
+	}
+
+	// Directly insert 3 Spotify items into the queue (which all fail in audio-only mode before StartWithOptions).
+	for i := 1; i <= 3; i++ {
+		if _, err := st.Enqueue(ctx, state.QueueItem{
+			GuildID:     "g-wedge",
+			Source:      string(media.SourceSpotify),
+			URL:         fmt.Sprintf("spotify:track:bad%d", i),
+			Title:       fmt.Sprintf("Bad Spotify %d", i),
+			RequestedBy: "u1",
+		}); err != nil {
+			t.Fatalf("st.Enqueue %d: %v", i, err)
+		}
+	}
+
+	// Skipping the external track fails 3 consecutive queued Spotify items and returns an error.
+	if _, err := qc.Skip(ctx); err == nil {
+		t.Fatal("expected Skip to fail after 3 consecutive unplayable Spotify items in audio-only mode")
+	}
+
+	// Coordinator must NOT remain wedged in modeQueueExternal.
+	if qc.IsManagingQueue() {
+		t.Fatal("coordinator remained wedged in queue-managing mode after consecutive advance failures")
+	}
+
+	// A subsequent valid YouTube enqueue must auto-start immediately.
+	res2, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=nextvalid12", "u1", false)
+	if err != nil {
+		t.Fatalf("follow-up Enqueue error: %v", err)
+	}
+	if !res2.StartedNow {
+		t.Fatalf("expected follow-up Enqueue to start immediately, got StartedNow=false (pos=%d)", res2.QueuePosition)
+	}
+}
+
+func TestQueueCoordinator_SeekFailureCleansUpBenchmarkAndPersistence(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "seek_fail.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	if err := st.UpsertSession(ctx, state.SavedSession{
+		GuildID:     "g-seekfail",
+		ChannelID:   "ch-1",
+		OwnerUserID: "u1",
+		Volume:      80,
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+
+	sp := &queueFakeSpotify{sinkName: "sink-seekfail"}
+	resolver := &fakeMediaResolver{}
+	failSeek := false
+	player := &fakeExtPlayer{
+		startErrFn: func(opts media.StartOptions) error {
+			if failSeek && opts.StartPosMs > 0 {
+				return fmt.Errorf("seek stream start failed")
+			}
+			return nil
+		},
+	}
+
+	var nowMu sync.Mutex
+	now := time.Unix(1760000000, 0).UTC()
+	tracker := newSongBenchmarkTrackerWithDeps(
+		"g-seekfail",
+		slog.New(slog.DiscardHandler),
+		st,
+		nil,
+		nil,
+		func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		},
+		nil,
+		0,
+	)
+
+	qc := newQueueCoordinator("g-seekfail", 80, st, sp, resolver, player, slog.New(slog.DiscardHandler))
+	qc.tailDrainWait = 0
+	qc.SetBenchmarkTracker(tracker)
+	defer qc.Close()
+
+	res, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=seektrack01", "u1", false)
+	if err != nil || !res.StartedNow {
+		t.Fatalf("Enqueue: res=%+v err=%v", res, err)
+	}
+
+	nowMu.Lock()
+	now = now.Add(5 * time.Second)
+	nowMu.Unlock()
+
+	failSeek = true
+	if _, err := qc.Seek(ctx, 30000); err == nil {
+		t.Fatal("expected Seek to return error")
+	}
+
+	// SQLite external playback state must be cleared.
+	saved, err := st.GetSession(ctx, "g-seekfail")
+	if err != nil || saved == nil {
+		t.Fatalf("GetSession: saved=%+v err=%v", saved, err)
+	}
+	if saved.ExtWasPlaying || saved.ExtURL != "" {
+		t.Fatalf("expected external persistence to be cleared after failed seek, got ExtWasPlaying=%v ExtURL=%q", saved.ExtWasPlaying, saved.ExtURL)
+	}
+
+	// Benchmark tracker must no longer be stuck in isExternal=true; subsequent Spotify tracks must be recorded.
+	tracker.OnState(newTrackStatus("spotify:track:afterseek", "After Seek", []string{"Artist"}, 180000, 0, false, false, false))
+	nowMu.Lock()
+	now = now.Add(5 * time.Second)
+	nowMu.Unlock()
+	tracker.OnState(newTrackStatus("", "", nil, 0, 0, false, false, true))
+	tracker.Close("done")
+
+	rows, err := st.ListSongBenchmarks(ctx, "g-seekfail", 10)
+	if err != nil {
+		t.Fatalf("ListSongBenchmarks: %v", err)
+	}
+	foundSpotify := false
+	for _, r := range rows {
+		if r.TrackURI == "spotify:track:afterseek" {
+			foundSpotify = true
+		}
+	}
+	if !foundSpotify {
+		t.Fatalf("expected Spotify benchmark after failed external seek to be recorded; rows=%+v", rows)
 	}
 }

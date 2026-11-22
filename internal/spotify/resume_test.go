@@ -5,13 +5,17 @@ package spotify
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 func newTestWebSDKSession(apiBaseURL string) *websdkSession {
@@ -274,5 +278,96 @@ func TestWebSDKSession_StatusRefreshesLivePosition(t *testing.T) {
 	}
 	if st.Track.PositionMs < 67890 || st.Track.PositionMs > 68500 {
 		t.Fatalf("PositionMs = %d, want ~67890 from live state", st.Track.PositionMs)
+	}
+}
+
+func TestWebSDKSession_SendCommandFailsImmediatelyOnWSDisconnect(t *testing.T) {
+	s := newTestWebSDKSession("")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		s.serveWS(r.Context(), conn)
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	clientConn, _, err := websocket.Dial(context.Background(), wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+
+	// Wait until serveWS has registered s.ws before sending the command.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.mu.Lock()
+		ready := s.ws != nil
+		s.mu.Unlock()
+		if ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for serveWS to register websocket")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cmdDone := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, err := s.sendCommandResult(ctx, "pause", nil)
+		cmdDone <- err
+	}()
+
+	// Read the command on the client side, then disconnect without sending cmd_result.
+	readCtx, readCancel := context.WithTimeout(context.Background(), time.Second)
+	defer readCancel()
+	if _, _, err := clientConn.Read(readCtx); err != nil {
+		t.Fatalf("clientConn.Read: %v", err)
+	}
+	_ = clientConn.Close(websocket.StatusGoingAway, "disconnect")
+
+	select {
+	case err := <-cmdDone:
+		if err == nil {
+			t.Fatal("expected error when WebSocket disconnects mid-command")
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("sendCommandResult timed out instead of failing on WS disconnect (elapsed=%v)", time.Since(start))
+		}
+		if !strings.Contains(err.Error(), "disconnected") {
+			t.Fatalf("expected disconnect error, got: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 1*time.Second {
+			t.Fatalf("sendCommandResult took too long to fail on disconnect: %v", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sendCommandResult hung after WebSocket disconnect")
+	}
+}
+
+func TestWebSDKSession_EnsureResumedPositionNilLoggerFallbackErrorDoesNotWait(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	s := newTestWebSDKSession(srv.URL)
+	s.log = nil
+	applyTestTrackState(s, "spotify:playlist:p1", "spotify:track:wrong", 0, false, false)
+
+	s.testLiveStateFn = func(context.Context) (*wsInboundMsg, error) {
+		return &wsInboundMsg{OK: true, Stopped: false, URI: "spotify:track:wrong", PositionMs: 90000}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	s.ensureResumedPosition(ctx, "spotify:playlist:p1", "spotify:track:want", 90000)
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("ensureResumedPosition blocked for %v after direct track fallback failed with nil logger", elapsed)
 	}
 }

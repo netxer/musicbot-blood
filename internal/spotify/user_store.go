@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
+
+var userStoreMu sync.RWMutex
 
 // UserTokens holds per-user Spotify OAuth2 tokens and profile metadata persisted on disk.
 type UserTokens struct {
@@ -42,6 +45,8 @@ func loadUserTokens(dataDir, userID string) (*UserTokens, error) {
 	if err := validateUserID(userID); err != nil {
 		return nil, err
 	}
+	userStoreMu.RLock()
+	defer userStoreMu.RUnlock()
 	path := userOAuthPath(dataDir, userID)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -72,6 +77,9 @@ func saveUserTokens(dataDir, userID string, tok *UserTokens) error {
 		return fmt.Errorf("cannot save empty spotify oauth tokens")
 	}
 
+	userStoreMu.Lock()
+	defer userStoreMu.Unlock()
+
 	dir := userDir(dataDir, userID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create user state dir: %w", err)
@@ -83,11 +91,11 @@ func saveUserTokens(dataDir, userID string, tok *UserTokens) error {
 	}
 
 	target := userOAuthPath(dataDir, userID)
-	tmpPath := target + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(dir, filepath.Base(target)+".*.tmp")
 	if err != nil {
 		return fmt.Errorf("open temp oauth file: %w", err)
 	}
+	tmpPath := f.Name()
 
 	cleanup := true
 	defer func() {
@@ -136,5 +144,7 @@ func deleteUserData(dataDir, userID string) error {
 	if err := validateUserID(userID); err != nil {
 		return err
 	}
+	userStoreMu.Lock()
+	defer userStoreMu.Unlock()
 	return os.RemoveAll(userDir(dataDir, userID))
 }

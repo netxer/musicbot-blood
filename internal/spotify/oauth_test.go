@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -237,5 +238,50 @@ func TestUserStoreAndTokenProvider(t *testing.T) {
 	st, err = readLinkStatusFromDisk(dataDir, userID)
 	if err != nil || st.Linked {
 		t.Fatalf("expected unlinked after deleteUserData, got %+v err=%v", st, err)
+	}
+}
+
+func TestSaveUserTokens_ConcurrentWriters(t *testing.T) {
+	dataDir := t.TempDir()
+	userID := "987654321098765432"
+
+	const workers = 4
+	const iters = 50
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*iters)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				tok := &UserTokens{
+					AccessToken:   "access-token",
+					RefreshToken:  "refresh-token",
+					ExpiresAt:     time.Now().Add(time.Hour).UTC(),
+					SpotifyUserID: "sp-user",
+					DisplayName:   "ConcurrentUser",
+				}
+				if err := saveUserTokens(dataDir, userID, tok); err != nil {
+					errCh <- err
+					return
+				}
+				loaded, err := loadUserTokens(dataDir, userID)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if loaded.RefreshToken != "refresh-token" {
+					errCh <- errors.New("unexpected refresh token after concurrent save")
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent saveUserTokens/loadUserTokens failed: %v", err)
 	}
 }

@@ -657,7 +657,7 @@ func (q *queueCoordinator) Enqueue(ctx context.Context, rawInput, requestedBy st
 			q.mu.Lock()
 			startedCur := q.currentItem
 			q.mu.Unlock()
-			startedFirst := startedCur == nil || startedCur.ID == firstSaved.ID
+			startedFirst := startedCur != nil && startedCur.ID == firstSaved.ID
 			queuePos := 0
 			if !startedFirst {
 				queuePos = beforeCount
@@ -1423,6 +1423,7 @@ func (q *queueCoordinator) startNextFromQueueLocked(ctx context.Context) error {
 	if q.store == nil {
 		return nil
 	}
+	var lastErr error
 	for attempts := 0; attempts < 5; attempts++ {
 		item, err := q.store.PopNextQueueItem(ctx, q.guildID)
 		if err != nil {
@@ -1430,9 +1431,13 @@ func (q *queueCoordinator) startNextFromQueueLocked(ctx context.Context) error {
 		}
 		if item == nil {
 			_, resErr := q.resumeSavedSpotifyLocked(ctx)
+			if lastErr != nil {
+				return lastErr
+			}
 			return resErr
 		}
 		if err := q.playQueueItemLocked(ctx, *item); err != nil {
+			lastErr = err
 			q.log.Warn("failed starting queued item; skipping to next",
 				slog.String("source", item.Source),
 				slog.String("title", item.Title),
@@ -1445,7 +1450,22 @@ func (q *queueCoordinator) startNextFromQueueLocked(ctx context.Context) error {
 		q.mu.Unlock()
 		return nil
 	}
+	if lastErr != nil {
+		return lastErr
+	}
 	return fmt.Errorf("failed starting queued tracks after multiple attempts")
+}
+
+func (q *queueCoordinator) resetQueueModeToIdleLocked(ctx context.Context) {
+	q.setSpotifyAudioMuted(false)
+	q.mu.Lock()
+	q.mode = modeSpotifyContext
+	q.currentItem = nil
+	q.externalPaused = false
+	q.externalPausedMs = 0
+	q.consecErrors = 0
+	q.mu.Unlock()
+	q.clearExternalPersistence(ctx)
 }
 
 func (q *queueCoordinator) advanceAfterQueueItemLocked(ctx context.Context, recordHistory bool) (string, error) {
@@ -1464,6 +1484,7 @@ func (q *queueCoordinator) advanceAfterQueueItemLocked(ctx context.Context, reco
 	if q.store != nil {
 		item, err := q.store.PopNextQueueItem(ctx, q.guildID)
 		if err != nil {
+			q.resetQueueModeToIdleLocked(ctx)
 			return "", err
 		}
 		if item != nil {
@@ -1476,7 +1497,7 @@ func (q *queueCoordinator) advanceAfterQueueItemLocked(ctx context.Context, reco
 				if !tooMany {
 					return q.advanceAfterQueueItemLocked(ctx, false)
 				}
-				q.clearExternalPersistence(ctx)
+				q.resetQueueModeToIdleLocked(ctx)
 				return "", playErr
 			}
 			q.mu.Lock()
@@ -1614,6 +1635,12 @@ func (q *queueCoordinator) startExternalStreamLocked(
 			q.externalPausedMs = 0
 		}
 		q.mu.Unlock()
+		q.clearExternalPersistence(ctx)
+		if kind == extStartSeek {
+			if bench := q.benchmarkHooks(); bench != nil {
+				bench.OnExternalEnd(item.URL, prevPosMs, "error")
+			}
+		}
 		return err
 	}
 

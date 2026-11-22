@@ -230,9 +230,12 @@ func (t *songBenchmarkTracker) OnState(st *spotify.Status) {
 
 	if st.Stopped || st.Track == nil || st.Track.URI == "" {
 		row, gateTrips, shouldPersist := t.finishCurrentLocked(now, "", "stopped")
+		if shouldPersist {
+			t.queuePersistLocked(row)
+		}
 		t.mu.Unlock()
 		if shouldPersist {
-			t.emitBenchmark(row, gateTrips, false)
+			t.logBenchmark(row, gateTrips)
 		}
 		return
 	}
@@ -260,10 +263,13 @@ func (t *songBenchmarkTracker) OnState(st *spotify.Status) {
 		}
 		advanceProgressLocked(t.current, now, st.Track.PositionMs, isPlaying, st.Paused)
 	}
+	if shouldPersist {
+		t.queuePersistLocked(completedRow)
+	}
 	t.mu.Unlock()
 
 	if shouldPersist {
-		t.emitBenchmark(completedRow, gateTrips, false)
+		t.logBenchmark(completedRow, gateTrips)
 	}
 }
 
@@ -310,10 +316,13 @@ func (t *songBenchmarkTracker) OnExternalStart(item state.QueueItem, startPosMs 
 	}
 
 	t.startExternalTrackLocked(item, startPosMs, now, paused)
+	if shouldPersist {
+		t.queuePersistLocked(completedRow)
+	}
 	t.mu.Unlock()
 
 	if shouldPersist {
-		t.emitBenchmark(completedRow, gateTrips, false)
+		t.logBenchmark(completedRow, gateTrips)
 	}
 }
 
@@ -492,10 +501,13 @@ func (t *songBenchmarkTracker) OnExternalEnd(trackURL string, finalPosMs int64, 
 		cur.lastWallAt = time.Time{}
 	}
 	row, gateTrips, shouldPersist := t.finishCurrentLocked(now, reason, reason)
+	if shouldPersist {
+		t.queuePersistLocked(row)
+	}
 	t.mu.Unlock()
 
 	if shouldPersist {
-		t.emitBenchmark(row, gateTrips, false)
+		t.logBenchmark(row, gateTrips)
 	}
 }
 
@@ -514,7 +526,8 @@ func (t *songBenchmarkTracker) Close(reason string) {
 
 		t.wg.Wait()
 		if shouldPersist {
-			t.emitBenchmark(row, gateTrips, true)
+			t.logBenchmark(row, gateTrips)
+			t.persistBenchmark(row)
 		}
 	})
 }
@@ -832,7 +845,7 @@ func classifyBenchmarkAnomaly(b state.SongBenchmark) string {
 	return strings.Join(flags, ",")
 }
 
-func (t *songBenchmarkTracker) emitBenchmark(row state.SongBenchmark, silenceGateTrips uint64, syncWrite bool) {
+func (t *songBenchmarkTracker) logBenchmark(row state.SongBenchmark, silenceGateTrips uint64) {
 	attrs := []any{
 		slog.String("guild_id", row.GuildID),
 		slog.String("track_uri", row.TrackURI),
@@ -867,24 +880,28 @@ func (t *songBenchmarkTracker) emitBenchmark(row state.SongBenchmark, silenceGat
 	} else {
 		t.log.Info("song playback benchmark", attrs...)
 	}
+}
 
+func (t *songBenchmarkTracker) persistBenchmark(row state.SongBenchmark) {
 	if t.store == nil {
 		return
 	}
-	writeFn := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), benchmarkPersistTimeout)
-		defer cancel()
-		if err := t.store.InsertSongBenchmark(ctx, row); err != nil {
-			t.log.Warn("failed persisting song benchmark", slog.String("track_uri", row.TrackURI), slog.Any("err", err))
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), benchmarkPersistTimeout)
+	defer cancel()
+	if err := t.store.InsertSongBenchmark(ctx, row); err != nil {
+		t.log.Warn("failed persisting song benchmark", slog.String("track_uri", row.TrackURI), slog.Any("err", err))
 	}
-	if syncWrite {
-		writeFn()
+}
+
+// queuePersistLocked schedules async benchmark persistence while holding t.mu so
+// t.wg.Add(1) is strictly ordered before Close sets t.closed = true and calls t.wg.Wait().
+func (t *songBenchmarkTracker) queuePersistLocked(row state.SongBenchmark) {
+	if t.store == nil || t.closed {
 		return
 	}
 	t.wg.Add(1)
 	go func() {
 		defer t.wg.Done()
-		writeFn()
+		t.persistBenchmark(row)
 	}()
 }

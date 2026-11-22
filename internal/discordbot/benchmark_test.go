@@ -473,3 +473,51 @@ func TestSongBenchmarkTracker_ExternalTrackLifecycleAndSpotifyIsolation(t *testi
 		t.Fatalf("external benchmark frame counts mismatch: %+v", b)
 	}
 }
+
+func TestSongBenchmarkTracker_ConcurrentEmitAndClose(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "bench_race.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	for iter := 0; iter < 50; iter++ {
+		var nowMu sync.Mutex
+		now := time.Unix(1760000000+int64(iter*100), 0).UTC()
+		tracker := newSongBenchmarkTrackerWithDeps(
+			"guild-race",
+			slog.New(slog.DiscardHandler),
+			st,
+			nil,
+			nil,
+			func() time.Time {
+				nowMu.Lock()
+				defer nowMu.Unlock()
+				return now
+			},
+			nil,
+			0,
+		)
+
+		tracker.OnState(newTrackStatus("spotify:track:race1", "Race Track", []string{"Artist"}, 180000, 0, false, false, false))
+		nowMu.Lock()
+		now = now.Add(5 * time.Second)
+		nowMu.Unlock()
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			tracker.OnState(newTrackStatus("", "", nil, 0, 0, false, false, true))
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			tracker.Close("left")
+		}()
+		close(start)
+		wg.Wait()
+	}
+}

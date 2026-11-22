@@ -747,6 +747,9 @@ func (s *websdkSession) serveWS(ctx context.Context, conn *websocket.Conn) {
 		return
 	}
 	prev := s.ws
+	if prev != nil {
+		s.failPendingCmdsLocked()
+	}
 	s.ws = conn
 	s.mu.Unlock()
 
@@ -760,6 +763,7 @@ func (s *websdkSession) serveWS(ctx context.Context, conn *websocket.Conn) {
 		if s.ws == conn {
 			s.ws = nil
 			s.connected = false
+			s.failPendingCmdsLocked()
 		}
 		s.mu.Unlock()
 	}()
@@ -1006,6 +1010,13 @@ func (s *websdkSession) sendCommand(ctx context.Context, action string, extra ma
 	return nil
 }
 
+func (s *websdkSession) failPendingCmdsLocked() {
+	for id, ch := range s.pendingCmds {
+		delete(s.pendingCmds, id)
+		close(ch)
+	}
+}
+
 func (s *websdkSession) sendCommandResult(ctx context.Context, action string, extra map[string]any) (*wsInboundMsg, error) {
 	s.mu.Lock()
 	if s.closed {
@@ -1046,7 +1057,10 @@ func (s *websdkSession) sendCommandResult(ctx context.Context, action string, ex
 	}
 
 	select {
-	case res := <-resCh:
+	case res, ok := <-resCh:
+		if !ok {
+			return nil, fmt.Errorf("spotify web player disconnected while awaiting %s", action)
+		}
 		if res == nil {
 			return nil, fmt.Errorf("empty cmd_result from spotify player")
 		}
@@ -1463,8 +1477,10 @@ func (s *websdkSession) ensureResumedPosition(ctx context.Context, contextURI, t
 				slog.Int64("position_ms", positionMs),
 			)
 		}
-		if playErr := s.startPlayWithRetries(ctx, "", trackURI, positionMs); playErr != nil && s.log != nil {
-			s.log.Warn("direct track fallback during resume failed", slog.String("track_uri", trackURI), slog.Any("err", playErr))
+		if playErr := s.startPlayWithRetries(ctx, "", trackURI, positionMs); playErr != nil {
+			if s.log != nil {
+				s.log.Warn("direct track fallback during resume failed", slog.String("track_uri", trackURI), slog.Any("err", playErr))
+			}
 		} else {
 			_, _, _ = s.waitForTrackState(ctx, trackURI, 2500*time.Millisecond)
 		}
