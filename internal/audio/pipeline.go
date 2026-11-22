@@ -84,6 +84,7 @@ type frameQueue struct {
 	prebuffering        bool
 	rebuffering         bool
 	prebufferSince      time.Time
+	transitionUntil     time.Time
 	streamActive        bool
 	minQueueLen         int
 	maxQueueLen         int
@@ -157,10 +158,43 @@ func (q *frameQueue) reset() {
 	q.currentPrebufTarget = q.prebufferTarget
 	q.rebuffering = false
 	q.prebufferSince = time.Time{}
+	q.transitionUntil = time.Time{}
 	q.minQueueLen = 0
 	q.maxQueueLen = 0
 	q.hasQueueStats = false
 	q.mu.Unlock()
+}
+
+func (q *frameQueue) resetForTransition(now time.Time) {
+	q.mu.Lock()
+	for i := range q.buf {
+		q.buf[i] = nil
+	}
+	q.head = 0
+	q.count = 0
+	q.streamActive = false
+	q.prebuffering = q.prebufferTarget > 0
+	q.currentPrebufTarget = q.prebufferTarget
+	q.rebuffering = false
+	q.prebufferSince = time.Time{}
+	if q.prebuffering {
+		q.transitionUntil = now.Add(prebufferMaxWait)
+	} else {
+		q.transitionUntil = time.Time{}
+	}
+	q.mu.Unlock()
+}
+
+func (q *frameQueue) isPrebuffering(now time.Time) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.prebuffering || q.rebuffering {
+		return false
+	}
+	if q.streamActive {
+		return true
+	}
+	return !q.transitionUntil.IsZero() && now.Before(q.transitionUntil)
 }
 
 func (q *frameQueue) push(frame []byte) (dropped int, queueLen int) {
@@ -195,6 +229,7 @@ func (q *frameQueue) push(frame []byte) (dropped int, queueLen int) {
 			q.rebuffering = false
 			q.currentPrebufTarget = q.prebufferTarget
 			q.prebufferSince = time.Time{}
+			q.transitionUntil = time.Time{}
 		}
 	}
 	if !q.prebuffering {
@@ -216,6 +251,7 @@ func (q *frameQueue) markIdle() {
 	changed := q.streamActive
 	q.streamActive = false
 	q.rebuffering = false
+	q.transitionUntil = time.Time{}
 	q.currentPrebufTarget = q.prebufferTarget
 	shouldSignal := changed
 
@@ -269,6 +305,7 @@ func (q *frameQueue) pop(now time.Time) (frame []byte, active bool, prebuffering
 		q.rebuffering = false
 		q.currentPrebufTarget = q.prebufferTarget
 		q.prebufferSince = time.Time{}
+		q.transitionUntil = time.Time{}
 	}
 
 	frame = q.buf[q.head]
@@ -299,9 +336,10 @@ type Pipeline struct {
 	mode         pcmMode
 	silenceGate  bool
 
-	queue     frameQueue
-	nextGen   atomic.Uint64
-	activeGen atomic.Uint64
+	queue            frameQueue
+	nextGen          atomic.Uint64
+	activeGen        atomic.Uint64
+	resetSilenceGate atomic.Bool
 
 	framesEncoded     atomic.Uint64
 	droppedFrames     atomic.Uint64
@@ -481,8 +519,15 @@ func (p *Pipeline) ResetIntervalStats() {
 	p.queue.resetQueueStats()
 }
 
-// ResetBuffer clears any queued Opus frames and re-arms the 1-second prebuffer.
+// ResetBuffer clears any queued Opus frames and re-arms the 1-second prebuffer for a new song/seek.
 func (p *Pipeline) ResetBuffer() {
+	p.resetSilenceGate.Store(true)
+	p.queue.resetForTransition(time.Now())
+}
+
+// ResetBufferForStop clears any queued Opus frames and immediately transitions to idle.
+func (p *Pipeline) ResetBufferForStop() {
+	p.resetSilenceGate.Store(true)
 	p.queue.reset()
 }
 
@@ -625,6 +670,11 @@ func (p *Pipeline) readLoop48kFloat32() {
 			return
 		}
 		now := time.Now()
+		if p.resetSilenceGate.Swap(false) {
+			silentFrames = silenceTailFrames
+			wasIdle = true
+			lastActiveRead = time.Time{}
+		}
 
 		decodePCMFloat32(outPCM, pcmBytes)
 		if p.silenceGate {
@@ -669,6 +719,11 @@ func (p *Pipeline) readLoop48k() {
 			return
 		}
 		now := time.Now()
+		if p.resetSilenceGate.Swap(false) {
+			silentFrames = silenceTailFrames
+			wasIdle = true
+			lastActiveRead = time.Time{}
+		}
 
 		decodePCM16(outPCM, pcmBytes)
 		if p.silenceGate {
@@ -827,6 +882,19 @@ func (fp *frameProvider) ProvideOpusFrame() ([]byte, error) {
 // false = genuinely idle / silence-gated / prebuffering), and any terminal error.
 func (fp *frameProvider) ProvideOpusFrameState() ([]byte, bool, error) {
 	return fp.provideFrame(false)
+}
+
+// IsPrebuffering reports whether the pipeline is actively filling its initial/song-transition prebuffer.
+func (fp *frameProvider) IsPrebuffering() bool {
+	select {
+	case <-fp.closed:
+		return false
+	default:
+	}
+	if fp.pipeline.activeGen.Load() != fp.gen {
+		return false
+	}
+	return fp.pipeline.queue.isPrebuffering(time.Now())
 }
 
 func (fp *frameProvider) provideFrame(waitWhenIdle bool) ([]byte, bool, error) {

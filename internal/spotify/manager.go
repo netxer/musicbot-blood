@@ -868,17 +868,19 @@ func (s *websdkSession) respondTokenRequest(ctx context.Context, conn *websocket
 }
 
 func (s *websdkSession) applyPlayerState(msg *wsInboundMsg) {
-	var shouldResetBuffer bool
+	var (
+		shouldResetForTrack bool
+		shouldResetForStop  bool
+	)
 	s.mu.Lock()
 	prevURI := ""
 	if s.track != nil {
 		prevURI = s.track.URI
 	}
-	wasBuffering := s.buffering
 
 	if msg.Stopped {
 		if !s.stopped {
-			shouldResetBuffer = true
+			shouldResetForStop = true
 		}
 		s.stopped = true
 		s.paused = false
@@ -892,8 +894,8 @@ func (s *websdkSession) applyPlayerState(msg *wsInboundMsg) {
 		if msg.Track != nil {
 			newURI = msg.Track.URI
 		}
-		if (newURI != "" && newURI != prevURI) || (wasBuffering && !msg.Loading && !msg.Paused) {
-			shouldResetBuffer = true
+		if newURI != "" && newURI != prevURI {
+			shouldResetForTrack = true
 		}
 		s.stopped = false
 		s.paused = msg.Paused
@@ -932,7 +934,9 @@ func (s *websdkSession) applyPlayerState(msg *wsInboundMsg) {
 	}
 	s.mu.Unlock()
 
-	if shouldResetBuffer {
+	if shouldResetForStop {
+		s.ResetAudioBufferForStop()
+	} else if shouldResetForTrack {
 		s.ResetAudioBuffer()
 	}
 	if cb != nil {
@@ -1154,6 +1158,12 @@ func (s *websdkSession) ResetAudioBuffer() {
 	}
 }
 
+func (s *websdkSession) ResetAudioBufferForStop() {
+	if s.pipeline != nil {
+		s.pipeline.ResetBufferForStop()
+	}
+}
+
 func (s *websdkSession) SetAudioBitrate(bitrate int) error {
 	if s.pipeline == nil {
 		return fmt.Errorf("audio pipeline is not initialized")
@@ -1175,7 +1185,7 @@ func (s *websdkSession) AuthPrompt() *AuthPrompt {
 func (s *websdkSession) Pause(ctx context.Context) error {
 	err := s.sendCommand(ctx, "pause", nil)
 	if err == nil {
-		s.ResetAudioBuffer()
+		s.ResetAudioBufferForStop()
 	}
 	return err
 }
@@ -1185,19 +1195,11 @@ func (s *websdkSession) Resume(ctx context.Context) error {
 }
 
 func (s *websdkSession) Next(ctx context.Context) error {
-	err := s.sendCommand(ctx, "next", nil)
-	if err == nil {
-		s.ResetAudioBuffer()
-	}
-	return err
+	return s.sendCommand(ctx, "next", nil)
 }
 
 func (s *websdkSession) Previous(ctx context.Context) error {
-	err := s.sendCommand(ctx, "previous", nil)
-	if err == nil {
-		s.ResetAudioBuffer()
-	}
-	return err
+	return s.sendCommand(ctx, "previous", nil)
 }
 
 func (s *websdkSession) doWithTokenRetry(ctx context.Context, fn func(token string) error) (string, error) {
@@ -1258,10 +1260,6 @@ func (s *websdkSession) Queue(ctx context.Context, rawInput string) (*QueueResul
 			return nil, fmt.Errorf("Spotify device %q is not active yet; try again in a moment", s.deviceName)
 		}
 		return nil, err
-	}
-
-	if startedDirect {
-		s.ResetAudioBuffer()
 	}
 
 	titleCtx, titleCancel := context.WithTimeout(ctx, 2*time.Second)

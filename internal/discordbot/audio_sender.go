@@ -27,6 +27,11 @@ type statefulOpusFrameProvider interface {
 	ProvideOpusFrameState() (frame []byte, active bool, err error)
 }
 
+type prebufferingOpusFrameProvider interface {
+	statefulOpusFrameProvider
+	IsPrebuffering() bool
+}
+
 type voiceOutput interface {
 	daveReady() bool
 	setSpeaking(ctx context.Context, flags voice.SpeakingFlags) error
@@ -108,6 +113,7 @@ type monotonicAudioSender struct {
 	silentFrames         int
 	sentSpeakingStop     bool
 	sentSpeakingStart    bool
+	resyncClock          bool
 	consecutiveUnderruns int
 
 	statsMu        sync.Mutex
@@ -161,8 +167,9 @@ func (s *monotonicAudioSender) run() {
 		nextTick = nextTick.Add(s.framePeriod)
 		now := time.Now()
 		wait := nextTick.Sub(now)
-		if now.Sub(nextTick) > maxPhaseSlip {
-			// Resync grid cleanly after a prolonged stall without bursting packets back-to-back.
+		if s.resyncClock || now.Sub(nextTick) > maxPhaseSlip {
+			s.resyncClock = false
+			// Resync grid cleanly after speaking handshake or a prolonged stall without bursting packets back-to-back.
 			nextTick = now.Add(s.framePeriod)
 			wait = s.framePeriod
 		} else if wait < minWait {
@@ -206,6 +213,36 @@ func (s *monotonicAudioSender) send() {
 	}
 
 	if len(opus) == 0 {
+		prebuffering := false
+		if pp, ok := s.opusProvider.(prebufferingOpusFrameProvider); ok {
+			prebuffering = pp.IsPrebuffering()
+		}
+		if prebuffering && !errors.Is(err, io.EOF) {
+			s.consecutiveUnderruns = 0
+			s.clearLastAudioWrite()
+			if !s.sentSpeakingStart {
+				ctx, cancel := context.WithTimeout(s.ctx, speakingCallTimeout)
+				speakErr := s.out.setSpeaking(ctx, voice.SpeakingFlagMicrophone)
+				cancel()
+				if speakErr != nil {
+					s.handleErr(speakErr)
+					if s.ctx.Err() != nil {
+						return
+					}
+				}
+				s.sentSpeakingStart = true
+				s.sentSpeakingStop = false
+				s.resyncClock = true
+			}
+			s.silentFrames = silenceFramesToSend
+			if _, writeErr := s.out.writeOpus(voice.SilenceAudioFrame); writeErr != nil {
+				s.handleErr(writeErr)
+				return
+			}
+			s.sentSilence.Add(1)
+			return
+		}
+
 		if active && !errors.Is(err, io.EOF) {
 			s.consecutiveUnderruns++
 			if s.consecutiveUnderruns < maxActiveUnderrunTicks {
@@ -267,6 +304,7 @@ func (s *monotonicAudioSender) send() {
 		s.sentSpeakingStart = true
 		s.sentSpeakingStop = false
 		s.silentFrames = silenceFramesToSend
+		s.resyncClock = true
 	}
 
 	if _, writeErr := s.out.writeOpus(opus); writeErr != nil {
