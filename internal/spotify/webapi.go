@@ -195,6 +195,14 @@ func (c *playerAPIClient) Seek(ctx context.Context, accessToken, deviceID string
 	return c.doActionRequest(ctx, http.MethodPut, endpoint, accessToken, nil)
 }
 
+func (c *playerAPIClient) Pause(ctx context.Context, accessToken, deviceID string) error {
+	endpoint := c.apiBaseURL + "/v1/me/player/pause"
+	if deviceID != "" {
+		endpoint += "?device_id=" + url.QueryEscape(deviceID)
+	}
+	return c.doActionRequest(ctx, http.MethodPut, endpoint, accessToken, nil)
+}
+
 type playOffset struct {
 	URI string `json:"uri"`
 }

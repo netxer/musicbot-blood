@@ -49,6 +49,67 @@ func unloadModule(ctx context.Context, moduleID int) error {
 	return nil
 }
 
+// setSinkNonExternalInputsMute mutes or unmutes every PulseAudio sink-input routed to sinkName
+// except "musicbot-ext" (pacat), guaranteeing Chrome/Spotify audio cannot bleed over YouTube/SoundCloud.
+func setSinkNonExternalInputsMute(ctx context.Context, sinkName string, mute bool) error {
+	if strings.TrimSpace(sinkName) == "" {
+		return nil
+	}
+	sinksOut, err := exec.CommandContext(ctx, "pactl", "list", "sinks", "short").Output()
+	if err != nil {
+		return fmt.Errorf("pactl list sinks short: %w", err)
+	}
+	sinkIdx := ""
+	for _, line := range strings.Split(string(sinksOut), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == sinkName {
+			sinkIdx = fields[0]
+			break
+		}
+	}
+	if sinkIdx == "" {
+		return nil
+	}
+
+	inputsOut, err := exec.CommandContext(ctx, "pactl", "list", "sink-inputs").Output()
+	if err != nil {
+		return fmt.Errorf("pactl list sink-inputs: %w", err)
+	}
+
+	muteVal := "0"
+	if mute {
+		muteVal = "1"
+	}
+
+	var curID, curSink, curApp string
+	flush := func() {
+		if curID != "" && curSink == sinkIdx && curApp != "musicbot-ext" {
+			_ = exec.CommandContext(ctx, "pactl", "set-sink-input-mute", curID, muteVal).Run()
+		}
+	}
+
+	for _, rawLine := range strings.Split(string(inputsOut), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "Sink Input #") {
+			flush()
+			curID = strings.TrimPrefix(line, "Sink Input #")
+			curSink = ""
+			curApp = ""
+			continue
+		}
+		if strings.HasPrefix(line, "Sink:") {
+			curSink = strings.TrimSpace(strings.TrimPrefix(line, "Sink:"))
+			continue
+		}
+		if strings.HasPrefix(line, "application.name =") {
+			val := strings.TrimSpace(strings.TrimPrefix(line, "application.name ="))
+			curApp = strings.Trim(val, `"`)
+		}
+	}
+	flush()
+	return nil
+}
+
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer

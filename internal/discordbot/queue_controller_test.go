@@ -22,9 +22,19 @@ type queueFakeSpotify struct {
 	playTrackCalls []string
 	resetCalls     int
 	stopResetCalls int
+	muted          bool
 }
 
 func (f *queueFakeSpotify) PulseSinkName() string { return f.sinkName }
+func (f *queueFakeSpotify) PauseSpotifyOnly(ctx context.Context) error {
+	return f.Pause(ctx)
+}
+func (f *queueFakeSpotify) SetSpotifyAudioMuted(_ context.Context, muted bool) error {
+	f.mu.Lock()
+	f.muted = muted
+	f.mu.Unlock()
+	return nil
+}
 func (f *queueFakeSpotify) ResolveSpotifyItem(_ context.Context, rawInput string) (*spotify.QueueResult, error) {
 	uri, _, _, err := spotify.ParseTrackOrEpisodeURI(rawInput)
 	if err != nil {
@@ -232,12 +242,38 @@ func TestQueueCoordinator_UnifiedFIFOAndSpotifyResume(t *testing.T) {
 	}
 	player.mu.Unlock()
 	sp.mu.Lock()
-	if sp.pauseCount != 1 {
-		t.Fatalf("pauseCount = %d, want 1", sp.pauseCount)
+	if sp.pauseCount < 1 {
+		t.Fatalf("pauseCount = %d, want >= 1", sp.pauseCount)
+	}
+	if !sp.muted {
+		t.Fatal("expected Chrome/Spotify sink-input to be muted during YouTube playback")
+	}
+	pausesBeforeAutoPlay := sp.pauseCount
+	sp.mu.Unlock()
+
+	// Simulate Spotify Web Playback SDK auto-playing Song B after track load finishes while YouTube is playing.
+	qc.OnSpotifyState(&spotify.Status{
+		Connected:  true,
+		Stopped:    false,
+		Paused:     false,
+		ContextURI: "spotify:playlist:main",
+		Track: &spotify.TrackInfo{
+			URI:        "spotify:track:songB",
+			Name:       "Song B",
+			PositionMs: 120,
+			DurationMs: 190000,
+		},
+	})
+	sp.mu.Lock()
+	if sp.pauseCount <= pausesBeforeAutoPlay {
+		t.Fatalf("expected coordinator to re-pause Spotify when it reported unpaused during YouTube playback (pauseCount=%d)", sp.pauseCount)
+	}
+	if !sp.muted {
+		t.Fatal("expected Spotify audio to remain muted during YouTube playback")
 	}
 	sp.mu.Unlock()
 
-	// YT #1 finishes naturally -> coordinator pops Spotify #2 and plays it via PlayTrackURI.
+	// YT #1 finishes naturally -> coordinator pops Spotify #2, unmutes Chrome, and plays via PlayTrackURI.
 	player.finishLast(true, nil)
 	waitUntil(t, time.Second, func() bool {
 		sp.mu.Lock()
@@ -245,6 +281,9 @@ func TestQueueCoordinator_UnifiedFIFOAndSpotifyResume(t *testing.T) {
 		return len(sp.playTrackCalls) == 1
 	})
 	sp.mu.Lock()
+	if sp.muted {
+		t.Fatal("expected Spotify audio to be unmuted when switching to queued Spotify track")
+	}
 	if sp.playTrackCalls[0] != "spotify:track:4cOdK2wGLETKBW3PvgPWqT" {
 		t.Fatalf("playTrackCalls = %v, want [spotify:track:4cOdK2wGLETKBW3PvgPWqT]", sp.playTrackCalls)
 	}

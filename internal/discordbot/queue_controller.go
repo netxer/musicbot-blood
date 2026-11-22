@@ -45,6 +45,11 @@ type spotifyQueueSession interface {
 	ResetAudioBufferForStop()
 }
 
+type spotifyPauseMuteSession interface {
+	PauseSpotifyOnly(ctx context.Context) error
+	SetSpotifyAudioMuted(ctx context.Context, muted bool) error
+}
+
 type playbackMode int
 
 const (
@@ -104,9 +109,10 @@ type queueCoordinator struct {
 	currentItem     *state.QueueItem
 	externalHandle  *media.PlaybackHandle
 	externalGen     uint64
-	savedSpotify    *spotifyResumeSnapshot
-	history         []state.QueueItem
-	consecErrors    int
+	savedSpotify        *spotifyResumeSnapshot
+	history             []state.QueueItem
+	consecErrors        int
+	lastEnforcedPauseAt time.Time
 
 	// Last observed Spotify context playback state (modeSpotifyContext).
 	lastSpotTrackURI string
@@ -170,6 +176,7 @@ func (q *queueCoordinator) Close() {
 	if handle != nil {
 		handle.Stop()
 	}
+	q.setSpotifyAudioMuted(false)
 }
 
 // IsPlayingExternal returns true if a YouTube or SoundCloud track is actively playing.
@@ -445,6 +452,10 @@ func (q *queueCoordinator) OnSpotifyPositionTick(tick spotify.PositionTick) {
 				q.queueSpotDurMs = int64(tick.DurationMs)
 			}
 		}
+	case modeQueueExternal:
+		if !tick.Paused {
+			go q.enforceSpotifyPausedDuringExternal()
+		}
 	}
 }
 
@@ -608,7 +619,23 @@ func (q *queueCoordinator) OnSpotifyState(st *spotify.Status) {
 		}
 
 	case modeQueueExternal:
-		// Ignore Spotify's paused state notifications while YouTube/SoundCloud owns audio output.
+		// Spotify Web Playback SDK can ignore a pause sent mid-track-load and auto-play once loaded.
+		// Actively keep Chrome muted and re-issue pause whenever Spotify reports unpaused playback.
+		if !st.Stopped {
+			q.setSpotifyAudioMuted(true)
+			if !st.Paused {
+				q.mu.Lock()
+				shouldPause := q.lastEnforcedPauseAt.IsZero() || time.Since(q.lastEnforcedPauseAt) >= 100*time.Millisecond
+				if shouldPause {
+					q.lastEnforcedPauseAt = time.Now()
+				}
+				q.mu.Unlock()
+				if shouldPause {
+					q.log.Info("Spotify remained unpaused during external playback; re-pausing Spotify")
+					q.pauseSpotifyOnly()
+				}
+			}
+		}
 	}
 }
 
@@ -876,6 +903,7 @@ func (q *queueCoordinator) playQueueItemLocked(ctx context.Context, item state.Q
 		q.queueSpotStartedAt = time.Now()
 		q.mu.Unlock()
 
+		q.setSpotifyAudioMuted(false)
 		sq.ResetAudioBuffer()
 		playCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		err := sq.PlayTrackURI(playCtx, item.URL)
@@ -907,13 +935,18 @@ func (q *queueCoordinator) playQueueItemLocked(ctx context.Context, item state.Q
 		q.externalGen++
 		gen := q.externalGen
 		vol := q.volume
+		q.lastEnforcedPauseAt = time.Time{}
 		q.mu.Unlock()
 
+		// Mute Chrome's PulseAudio sink-input immediately and pause Spotify so both can never overlap.
+		q.setSpotifyAudioMuted(true)
+		q.pauseSpotifyOnly()
 		sq.ResetAudioBuffer()
 		handle, err := q.player.Start(q.ctx, sinkName, item.URL, vol, func(naturalEOF bool, playErr error) {
 			go q.onExternalTrackFinished(gen, item, naturalEOF, playErr)
 		})
 		if err != nil {
+			q.setSpotifyAudioMuted(false)
 			q.mu.Lock()
 			if q.externalGen == gen {
 				q.mode = modeSpotifyContext
@@ -931,6 +964,16 @@ func (q *queueCoordinator) playQueueItemLocked(ctx context.Context, item state.Q
 		}
 		q.externalHandle = handle
 		q.mu.Unlock()
+
+		// Re-verify Spotify stays paused & muted shortly after track load settles.
+		time.AfterFunc(400*time.Millisecond, func() {
+			q.mu.Lock()
+			stillActive := !q.closed && q.mode == modeQueueExternal && q.externalGen == gen
+			q.mu.Unlock()
+			if stillActive {
+				q.enforceSpotifyPausedDuringExternal()
+			}
+		})
 
 		q.log.Info("started queued external track",
 			slog.String("source", item.Source),
@@ -1007,6 +1050,8 @@ func (q *queueCoordinator) resumeSavedSpotifyLocked(ctx context.Context) (bool, 
 	q.currentItem = nil
 	q.mu.Unlock()
 
+	q.setSpotifyAudioMuted(false)
+
 	if snap == nil || !snap.wasPlaying || (snap.contextURI == "" && snap.trackURI == "") {
 		q.resetPipelineBufferForStop()
 		return false, nil
@@ -1035,12 +1080,51 @@ func (q *queueCoordinator) resumeSavedSpotifyLocked(ctx context.Context) (bool, 
 }
 
 func (q *queueCoordinator) pauseSpotifyBestEffort() {
+	q.pauseSpotifyOnly()
+}
+
+func (q *queueCoordinator) pauseSpotifyOnly() {
 	if q.spSess == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(q.ctx, 3*time.Second)
+	defer cancel()
+	if spm, ok := q.spSess.(spotifyPauseMuteSession); ok && spm != nil {
+		_ = spm.PauseSpotifyOnly(ctx)
+		return
+	}
 	_ = q.spSess.Pause(ctx)
-	cancel()
+}
+
+func (q *queueCoordinator) setSpotifyAudioMuted(muted bool) {
+	if q.spSess == nil {
+		return
+	}
+	if spm, ok := q.spSess.(spotifyPauseMuteSession); ok && spm != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = spm.SetSpotifyAudioMuted(ctx, muted)
+		cancel()
+	}
+}
+
+func (q *queueCoordinator) enforceSpotifyPausedDuringExternal() {
+	q.transitionMu.Lock()
+	defer q.transitionMu.Unlock()
+
+	q.mu.Lock()
+	if q.closed || q.mode != modeQueueExternal {
+		q.mu.Unlock()
+		return
+	}
+	if time.Since(q.lastEnforcedPauseAt) < 250*time.Millisecond {
+		q.mu.Unlock()
+		return
+	}
+	q.lastEnforcedPauseAt = time.Now()
+	q.mu.Unlock()
+
+	q.setSpotifyAudioMuted(true)
+	q.pauseSpotifyOnly()
 }
 
 func (q *queueCoordinator) resetPipelineBuffer() {

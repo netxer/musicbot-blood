@@ -1170,6 +1170,31 @@ func (s *websdkSession) PulseSinkName() string {
 	return s.sinkName
 }
 
+// PauseSpotifyOnly pauses Spotify playback without resetting the shared audio pipeline buffer
+// (safe to call while YouTube/SoundCloud is actively streaming into the same sink).
+func (s *websdkSession) PauseSpotifyOnly(ctx context.Context) error {
+	if err := s.sendCommand(ctx, "pause", nil); err == nil {
+		return nil
+	}
+	s.mu.Lock()
+	deviceID := s.deviceID
+	closed := s.closed
+	s.mu.Unlock()
+	if closed || s.manager == nil || s.manager.playerAPI == nil || s.tokens == nil {
+		return fmt.Errorf("spotify session unavailable for pause")
+	}
+	_, err := s.doWithTokenRetry(ctx, func(tok string) error {
+		return s.manager.playerAPI.Pause(ctx, tok, deviceID)
+	})
+	return err
+}
+
+// SetSpotifyAudioMuted mutes or unmutes Chrome's PulseAudio sink-input(s) on this session's sink
+// so Spotify audio cannot bleed over YouTube/SoundCloud playback.
+func (s *websdkSession) SetSpotifyAudioMuted(ctx context.Context, muted bool) error {
+	return setSinkNonExternalInputsMute(ctx, s.sinkName, muted)
+}
+
 // ResolveSpotifyItem parses a Spotify track/episode URL or URI and fetches display metadata
 // without enqueuing it on Spotify's native queue.
 func (s *websdkSession) ResolveSpotifyItem(ctx context.Context, rawInput string) (*QueueResult, error) {
