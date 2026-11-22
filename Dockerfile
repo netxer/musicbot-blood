@@ -12,13 +12,23 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 WORKDIR /src
 
 COPY go.mod go.sum* ./
-RUN --mount=type=cache,target=/go/pkg/mod \
-	go mod download
+RUN go mod download && \
+	CGO_ENABLED=1 go build -trimpath \
+		modernc.org/sqlite \
+		github.com/disgoorg/disgo \
+		github.com/disgoorg/disgo/bot \
+		github.com/disgoorg/disgo/cache \
+		github.com/disgoorg/disgo/discord \
+		github.com/disgoorg/disgo/events \
+		github.com/disgoorg/disgo/gateway \
+		github.com/disgoorg/disgo/voice \
+		github.com/disgoorg/snowflake/v2 \
+		github.com/thomas-vilte/dave-go/session \
+		github.com/coder/websocket
 
-COPY . .
-RUN --mount=type=cache,target=/go/pkg/mod \
-	--mount=type=cache,target=/root/.cache/go-build \
-	CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/musicbot ./cmd/musicbot
+COPY cmd ./cmd
+COPY internal ./internal
+RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/musicbot ./cmd/musicbot
 
 FROM debian:bookworm-slim
 
@@ -55,9 +65,10 @@ RUN useradd -m -u 10001 -s /bin/bash bot \
 	&& chmod 1777 /tmp/.X11-unix \
 	&& chown -R bot:bot /data
 
-COPY --from=builder /out/musicbot /usr/local/bin/musicbot
 COPY scripts/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh && chmod 755 /usr/local/bin/entrypoint.sh
+
+COPY --from=builder /out/musicbot /usr/local/bin/musicbot
 
 ENV XDG_RUNTIME_DIR=/tmp/runtime-bot \
 	PULSE_SERVER=unix:/tmp/runtime-bot/pulse/native \

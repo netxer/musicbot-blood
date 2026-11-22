@@ -11,6 +11,10 @@ on:
       - main
   workflow_dispatch: {}
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: Go Vet & Race Tests
@@ -24,16 +28,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/apt-opus-debs
-          key: ${{ runner.os }}-apt-opus-v1
+          key: ${{ runner.os }}-apt-opus-v2
 
       - name: Install native Opus dependencies
         run: |
           if [ "${{ steps.cache-apt.outputs.cache-hit }}" = "true" ] && compgen -G "$HOME/apt-opus-debs/*.deb" > /dev/null; then
-            sudo dpkg -i "$HOME/apt-opus-debs"/*.deb
+            sudo dpkg -i "$HOME/apt-opus-debs"/*.deb || { sudo apt-get update && sudo apt-get install -y --no-install-recommends -f libopus-dev libopusfile-dev; }
           else
             mkdir -p "$HOME/apt-opus-debs"
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends -o Dir::Cache::Archives="$HOME/apt-opus-debs" gcc pkg-config libopus-dev libopusfile-dev
+            sudo apt-get install -y --no-install-recommends \
+              -o Dir::Cache::Archives="$HOME/apt-opus-debs" \
+              libopus-dev libopusfile-dev
+            sudo rm -rf "$HOME/apt-opus-debs/partial" "$HOME/apt-opus-debs/lock"
+            sudo chown -R "$(id -u):$(id -g)" "$HOME/apt-opus-debs"
           fi
 
       - name: Set up Go
@@ -48,8 +56,40 @@ jobs:
       - name: Run unit tests with race detector
         run: go test -race -count=1 ./...
 
+  docker-pr:
+    name: Build Container (PR Verify)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: false
+          cache-from: ${{ github.event.pull_request.head.repo.full_name == github.repository && format('type=registry,ref=ghcr.io/{0}:buildcache', github.repository) || '' }}
+
   docker:
     name: Build & Push Container (GHCR)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     needs: test
     permissions:
@@ -63,7 +103,6 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -77,7 +116,6 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=ref,event=branch
-            type=ref,event=pr
             type=semver,pattern={{version}}
             type=sha,prefix=sha-
             type=raw,value=latest,enable={{is_default_branch}}
@@ -88,12 +126,8 @@ jobs:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: |
-            type=gha
-            type=registry,ref=ghcr.io/${{ github.repository }}:buildcache
-          cache-to: |
-            type=gha,mode=max
-            ${{ github.event_name != 'pull_request' && format('type=registry,ref=ghcr.io/{0}:buildcache,mode=max', github.repository) || '' }}
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache,mode=max
