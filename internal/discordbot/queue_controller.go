@@ -165,9 +165,10 @@ type queueCoordinator struct {
 	spSess   spotify.Session
 	resolver MediaResolver
 	player   MediaPlayer
-	bench    externalBenchmarkHooks
-	onChange func()
-	log      *slog.Logger
+	bench       externalBenchmarkHooks
+	onChange    func()
+	onTrackPlay func(state.QueueItem)
+	log         *slog.Logger
 
 	ctx            context.Context
 	cancel         context.CancelFunc
@@ -276,6 +277,22 @@ func (q *queueCoordinator) notifyChange() {
 	q.mu.Unlock()
 	if fn != nil {
 		fn()
+	}
+}
+
+// SetOnTrackPlay registers a callback fired whenever a queued track starts playing fresh.
+func (q *queueCoordinator) SetOnTrackPlay(fn func(state.QueueItem)) {
+	q.mu.Lock()
+	q.onTrackPlay = fn
+	q.mu.Unlock()
+}
+
+func (q *queueCoordinator) notifyTrackPlay(item state.QueueItem) {
+	q.mu.Lock()
+	fn := q.onTrackPlay
+	q.mu.Unlock()
+	if fn != nil {
+		fn(item)
 	}
 }
 
@@ -1517,6 +1534,7 @@ func (q *queueCoordinator) playQueueItemLocked(ctx context.Context, item state.Q
 			return err
 		}
 		q.triggerPrewarm()
+		q.notifyTrackPlay(cp)
 		q.notifyChange()
 		q.log.Info("started queued Spotify track", slog.String("title", item.Title), slog.String("uri", item.URL))
 		return nil
@@ -1614,6 +1632,9 @@ func (q *queueCoordinator) startExternalStreamLocked(
 	q.mu.Unlock()
 
 	q.persistExternalState(ctx, &cp, startPosMs, true, false)
+	if kind == extStartFresh {
+		q.notifyTrackPlay(cp)
+	}
 
 	if bench := q.benchmarkHooks(); bench != nil {
 		switch kind {

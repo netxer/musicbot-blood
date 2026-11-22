@@ -855,3 +855,130 @@ func TestStore_LastPlaybackPersistenceAnd24hExpiry(t *testing.T) {
 		t.Fatalf("expected g1 pruned after 24h, got (%+v, %v)", gotAfterPrune, err)
 	}
 }
+
+func TestStore_PlayHistory(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "history.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open error: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	base := time.Unix(1760000000, 0).UTC()
+
+	// Record first track.
+	inserted, err := st.RecordPlayHistory(ctx, PlayHistoryItem{
+		GuildID:     "g1",
+		Source:      "spotify",
+		URL:         "https://open.spotify.com/track/abc",
+		Title:       "Strange Animal",
+		Artist:      "Gowan",
+		DurationMs:  282000,
+		RequestedBy: "u1",
+		PlayedAt:    base,
+	})
+	if err != nil || !inserted {
+		t.Fatalf("RecordPlayHistory #1 = (%v, %v), want (true, nil)", inserted, err)
+	}
+
+	// Consecutive duplicate (same URL) is suppressed.
+	inserted, err = st.RecordPlayHistory(ctx, PlayHistoryItem{
+		GuildID:  "g1",
+		Source:   "spotify",
+		URL:      "https://open.spotify.com/track/ABC",
+		Title:    "Strange Animal",
+		Artist:   "Gowan",
+		PlayedAt: base.Add(10 * time.Second),
+	})
+	if err != nil || inserted {
+		t.Fatalf("RecordPlayHistory duplicate = (%v, %v), want (false, nil)", inserted, err)
+	}
+
+	// Second distinct track with special LIKE characters in title.
+	inserted, err = st.RecordPlayHistory(ctx, PlayHistoryItem{
+		GuildID:     "g1",
+		Source:      "youtube",
+		URL:         "https://www.youtube.com/watch?v=xyz",
+		Title:       "100% Chill_Vibes",
+		Artist:      "LoFi Beats",
+		DurationMs:  195000,
+		RequestedBy: "u2",
+		PlayedAt:    base.Add(2 * time.Minute),
+	})
+	if err != nil || !inserted {
+		t.Fatalf("RecordPlayHistory #2 = (%v, %v), want (true, nil)", inserted, err)
+	}
+
+	// Re-playing the first track after a different track IS recorded again.
+	inserted, err = st.RecordPlayHistory(ctx, PlayHistoryItem{
+		GuildID:  "g1",
+		Source:   "spotify",
+		URL:      "https://open.spotify.com/track/abc",
+		Title:    "Strange Animal",
+		Artist:   "Gowan",
+		PlayedAt: base.Add(5 * time.Minute),
+	})
+	if err != nil || !inserted {
+		t.Fatalf("RecordPlayHistory replay = (%v, %v), want (true, nil)", inserted, err)
+	}
+
+	// Different guild stays isolated.
+	if _, err := st.RecordPlayHistory(ctx, PlayHistoryItem{
+		GuildID:  "g2",
+		Source:   "soundcloud",
+		URL:      "https://soundcloud.com/other/track",
+		Title:    "Other Guild Song",
+		Artist:   "Other",
+		PlayedAt: base.Add(6 * time.Minute),
+	}); err != nil {
+		t.Fatalf("RecordPlayHistory g2 error: %v", err)
+	}
+
+	// List newest-first.
+	rows, err := st.ListPlayHistory(ctx, "g1", "", 10)
+	if err != nil {
+		t.Fatalf("ListPlayHistory error: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("len(rows) = %d, want 3", len(rows))
+	}
+	if rows[0].Title != "Strange Animal" || rows[1].Title != "100% Chill_Vibes" || rows[2].Title != "Strange Animal" {
+		t.Fatalf("unexpected history order: %+v", rows)
+	}
+	if rows[1].RequestedBy != "u2" || rows[2].RequestedBy != "u1" {
+		t.Fatalf("unexpected RequestedBy values: %+v", rows)
+	}
+
+	// Search by artist (case-insensitive).
+	byArtist, err := st.ListPlayHistory(ctx, "g1", "lofi", 10)
+	if err != nil || len(byArtist) != 1 || byArtist[0].Title != "100% Chill_Vibes" {
+		t.Fatalf("ListPlayHistory(lofi) = (%+v, %v)", byArtist, err)
+	}
+
+	// Search with SQL LIKE wildcards treated literally.
+	byLiteral, err := st.ListPlayHistory(ctx, "g1", "100% chill_", 10)
+	if err != nil || len(byLiteral) != 1 || byLiteral[0].Title != "100% Chill_Vibes" {
+		t.Fatalf("ListPlayHistory(100%% chill_) = (%+v, %v)", byLiteral, err)
+	}
+
+	// Verify cap pruning at MaxPlayHistoryPerGuild.
+	for i := 0; i < MaxPlayHistoryPerGuild+15; i++ {
+		if _, err := st.RecordPlayHistory(ctx, PlayHistoryItem{
+			GuildID:  "g-cap",
+			Source:   "youtube",
+			URL:      fmt.Sprintf("https://youtu.be/t%d", i),
+			Title:    fmt.Sprintf("Track %d", i),
+			PlayedAt: base.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatalf("RecordPlayHistory cap loop %d error: %v", i, err)
+		}
+	}
+	var capCount int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM play_history WHERE guild_id = 'g-cap';`).Scan(&capCount); err != nil {
+		t.Fatalf("count g-cap: %v", err)
+	}
+	if capCount != MaxPlayHistoryPerGuild {
+		t.Fatalf("g-cap row count = %d, want %d", capCount, MaxPlayHistoryPerGuild)
+	}
+}

@@ -305,14 +305,14 @@ func TestBuildStatusAndQueueMessages_WithLiveButtonsAndControlExecution(t *testi
 	}
 }
 
-func TestSlashCommands_All21CommandsRegistered(t *testing.T) {
+func TestSlashCommands_All22CommandsRegistered(t *testing.T) {
 	cmds := slashCommands()
-	if len(cmds) != 21 {
-		t.Fatalf("len(slashCommands()) = %d, want 21", len(cmds))
+	if len(cmds) != 22 {
+		t.Fatalf("len(slashCommands()) = %d, want 22", len(cmds))
 	}
 	want := map[string]bool{
 		"link": true, "unlink": true, "join": true, "rejoin": true, "leave": true,
-		"que": true, "queue": true, "remove": true, "move": true,
+		"que": true, "queue": true, "history": true, "remove": true, "move": true,
 		"shuffle": true, "clear": true, "pause": true, "resume": true,
 		"seek": true, "next": true, "previous": true, "volume": true,
 		"quality": true, "status": true, "benchmarks": true, "invite": true,
@@ -338,6 +338,19 @@ func TestSlashCommands_All21CommandsRegistered(t *testing.T) {
 	}
 	if !queOpts["song"] || !queOpts["play_next"] {
 		t.Fatalf("/que options = %v, want song and play_next", queOpts)
+	}
+
+	// Verify /history has optional query and limit (1-25) options.
+	histOpts := map[string]discord.ApplicationCommandOption{}
+	for _, opt := range got["history"].Options {
+		histOpts[opt.OptionName()] = opt
+	}
+	if _, ok := histOpts["query"]; !ok {
+		t.Fatalf("/history missing query option: %+v", got["history"].Options)
+	}
+	limitOpt, ok := histOpts["limit"].(discord.ApplicationCommandOptionInt)
+	if !ok || limitOpt.MinValue == nil || *limitOpt.MinValue != 1 || limitOpt.MaxValue == nil || *limitOpt.MaxValue != 25 {
+		t.Fatalf("/history limit option should be Int 1-25: %+v", histOpts["limit"])
 	}
 
 	// Verify /move has from and to with MinValue=1.

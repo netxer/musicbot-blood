@@ -111,7 +111,22 @@ CREATE TABLE IF NOT EXISTS last_playback (
 );
 
 CREATE INDEX IF NOT EXISTS idx_last_playback_expires
-ON last_playback (expires_at ASC);`
+ON last_playback (expires_at ASC);
+
+CREATE TABLE IF NOT EXISTS play_history (
+	id           INTEGER PRIMARY KEY AUTOINCREMENT,
+	guild_id     TEXT NOT NULL,
+	source       TEXT NOT NULL DEFAULT '',
+	url          TEXT NOT NULL DEFAULT '',
+	title        TEXT NOT NULL DEFAULT '',
+	artist       TEXT NOT NULL DEFAULT '',
+	duration_ms  INTEGER NOT NULL DEFAULT 0,
+	requested_by TEXT NOT NULL DEFAULT '',
+	played_at    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_play_history_guild_played
+ON play_history (guild_id, played_at DESC, id DESC);`
 
 var addColumnMigrations = []string{
 	`ALTER TABLE active_sessions ADD COLUMN audio_only INTEGER NOT NULL DEFAULT 0;`,
@@ -231,6 +246,22 @@ type LastPlayback struct {
 // HasTrack reports whether this snapshot contains a resumable Spotify or YouTube/SoundCloud track.
 func (l LastPlayback) HasTrack() bool {
 	return l.ExtURL != "" || l.TrackURI != "" || l.ContextURI != ""
+}
+
+// MaxPlayHistoryPerGuild caps how many played track records are kept per server.
+const MaxPlayHistoryPerGuild = 200
+
+// PlayHistoryItem represents one track that played in a server (Spotify, YouTube, or SoundCloud).
+type PlayHistoryItem struct {
+	ID          int64
+	GuildID     string
+	Source      string // "spotify", "youtube", "soundcloud"
+	URL         string // canonical web URL or URI
+	Title       string
+	Artist      string
+	DurationMs  int64
+	RequestedBy string // Discord user ID if queued via /que
+	PlayedAt    time.Time
 }
 
 const lastPlaybackColumns = `guild_id, owner_user_id, volume, audio_only, context_uri, track_uri, track_title, track_artist, position_ms,
@@ -1258,4 +1289,163 @@ func scanLastPlayback(scanner rowScanner) (LastPlayback, error) {
 	rec.LeftAt = time.Unix(leftUnix, 0).UTC()
 	rec.ExpiresAt = time.Unix(expiresUnix, 0).UTC()
 	return rec, nil
+}
+
+// RecordPlayHistory inserts a played track into the server's play_history table, skipping
+// consecutive duplicates of the same track and pruning entries beyond MaxPlayHistoryPerGuild.
+// It returns true when a new history row was inserted.
+func (s *Store) RecordPlayHistory(ctx context.Context, item PlayHistoryItem) (bool, error) {
+	guildID := strings.TrimSpace(item.GuildID)
+	url := strings.TrimSpace(item.URL)
+	title := strings.TrimSpace(item.Title)
+	artist := strings.TrimSpace(item.Artist)
+	if guildID == "" {
+		return false, fmt.Errorf("play history guild_id is required")
+	}
+	if url == "" && title == "" {
+		return false, nil
+	}
+	playedAt := item.PlayedAt
+	if playedAt.IsZero() {
+		playedAt = time.Now().UTC()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin record play history %s: %w", guildID, err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	var lastURL, lastTitle, lastArtist string
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT url, title, artist FROM play_history WHERE guild_id = ? ORDER BY id DESC LIMIT 1;`,
+		guildID,
+	).Scan(&lastURL, &lastTitle, &lastArtist)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("check latest play history %s: %w", guildID, err)
+	}
+	if err == nil {
+		if url != "" && strings.EqualFold(strings.TrimSpace(lastURL), url) {
+			return false, nil
+		}
+		if url == "" && strings.EqualFold(strings.TrimSpace(lastTitle), title) && strings.EqualFold(strings.TrimSpace(lastArtist), artist) {
+			return false, nil
+		}
+	}
+
+	const insertQ = `
+INSERT INTO play_history (guild_id, source, url, title, artist, duration_ms, requested_by, played_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);`
+	if _, err := tx.ExecContext(
+		ctx,
+		insertQ,
+		guildID,
+		strings.TrimSpace(item.Source),
+		url,
+		title,
+		artist,
+		item.DurationMs,
+		strings.TrimSpace(item.RequestedBy),
+		playedAt.UnixMilli(),
+	); err != nil {
+		return false, fmt.Errorf("insert play history %s: %w", guildID, err)
+	}
+
+	const pruneQ = `
+DELETE FROM play_history
+WHERE guild_id = ?
+  AND id NOT IN (
+    SELECT id FROM play_history
+    WHERE guild_id = ?
+    ORDER BY played_at DESC, id DESC
+    LIMIT ?
+  );`
+	if _, err := tx.ExecContext(ctx, pruneQ, guildID, guildID, MaxPlayHistoryPerGuild); err != nil {
+		return false, fmt.Errorf("prune play history %s: %w", guildID, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit play history %s: %w", guildID, err)
+	}
+	return true, nil
+}
+
+// ListPlayHistory returns recently played tracks for guildID ordered newest-first.
+// When query is non-empty, results are filtered case-insensitively against title and artist.
+func (s *Store) ListPlayHistory(ctx context.Context, guildID, query string, limit int) ([]PlayHistoryItem, error) {
+	if limit <= 0 {
+		limit = 10
+	} else if limit > 25 {
+		limit = 25
+	}
+
+	trimmedQuery := strings.TrimSpace(query)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if trimmedQuery != "" {
+		likePattern := "%" + escapeSQLLike(strings.ToLower(trimmedQuery)) + "%"
+		const q = `
+SELECT id, guild_id, source, url, title, artist, duration_ms, requested_by, played_at
+FROM play_history
+WHERE guild_id = ?
+  AND (LOWER(title) LIKE ? ESCAPE '\' OR LOWER(artist) LIKE ? ESCAPE '\')
+ORDER BY played_at DESC, id DESC
+LIMIT ?;`
+		rows, err = s.db.QueryContext(ctx, q, guildID, likePattern, likePattern, limit)
+	} else {
+		const q = `
+SELECT id, guild_id, source, url, title, artist, duration_ms, requested_by, played_at
+FROM play_history
+WHERE guild_id = ?
+ORDER BY played_at DESC, id DESC
+LIMIT ?;`
+		rows, err = s.db.QueryContext(ctx, q, guildID, limit)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list play history %s: %w", guildID, err)
+	}
+	defer rows.Close()
+
+	var out []PlayHistoryItem
+	for rows.Next() {
+		item, err := scanPlayHistoryItem(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan play history %s: %w", guildID, err)
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate play history %s: %w", guildID, err)
+	}
+	return out, nil
+}
+
+func scanPlayHistoryItem(scanner rowScanner) (PlayHistoryItem, error) {
+	var (
+		item        PlayHistoryItem
+		playedMilli int64
+	)
+	if err := scanner.Scan(
+		&item.ID,
+		&item.GuildID,
+		&item.Source,
+		&item.URL,
+		&item.Title,
+		&item.Artist,
+		&item.DurationMs,
+		&item.RequestedBy,
+		&playedMilli,
+	); err != nil {
+		return PlayHistoryItem{}, err
+	}
+	item.PlayedAt = time.UnixMilli(playedMilli).UTC()
+	return item, nil
+}
+
+func escapeSQLLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }

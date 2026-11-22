@@ -40,9 +40,10 @@ const (
 	defaultIdleLeaveTimeout  = 2 * time.Minute
 	defaultIdleCheckInterval = 5 * time.Second
 	stateDBTimeout            = 3 * time.Second
-	maxRestoreAge             = 6 * time.Hour
-	lastPlaybackPruneInterval = time.Hour
-	spotifyGreenColor         = 0x1DB954
+	maxRestoreAge                 = 6 * time.Hour
+	lastPlaybackPruneInterval     = time.Hour
+	defaultQueResponseDeleteDelay = 5 * time.Second
+	spotifyGreenColor             = 0x1DB954
 	invitePermissions     = discord.PermissionViewChannel | discord.PermissionConnect | discord.PermissionSpeak
 )
 
@@ -65,6 +66,12 @@ type LastPlaybackStore interface {
 	GetLastPlayback(ctx context.Context, guildID string) (*state.LastPlayback, error)
 	DeleteLastPlayback(ctx context.Context, guildID string) error
 	PruneExpiredLastPlayback(ctx context.Context, now time.Time) (int64, error)
+}
+
+// PlayHistoryStore persists and queries recently played songs per server for /history.
+type PlayHistoryStore interface {
+	RecordPlayHistory(ctx context.Context, item state.PlayHistoryItem) (bool, error)
+	ListPlayHistory(ctx context.Context, guildID, query string, limit int) ([]state.PlayHistoryItem, error)
 }
 
 type statusMenuRef struct {
@@ -118,10 +125,12 @@ type Bot struct {
 	sendersMu sync.Mutex
 	senders   map[voice.OpusFrameProvider]*monotonicAudioSender
 
-	statusMenuMu      sync.Mutex
-	statusMenus       map[snowflake.ID]statusMenuRef
-	lastMenuSpotKey   map[snowflake.ID]string
-	statusMenuUpdater func(channelID, messageID snowflake.ID, update discord.MessageUpdate) error
+	statusMenuMu       sync.Mutex
+	statusMenus        map[snowflake.ID]statusMenuRef
+	lastMenuSpotKey    map[snowflake.ID]string
+	statusMenuUpdater  func(channelID, messageID snowflake.ID, update discord.MessageUpdate) error
+	queDeleteDelay     time.Duration
+	interactionDeleter func(token string) error
 
 	opMu sync.Mutex // serializes voice/Spotify session lifecycle transitions
 }
@@ -157,6 +166,7 @@ func New(cfg *config.Config, spManager spotify.Manager, store SessionStore, log 
 		senders:             make(map[voice.OpusFrameProvider]*monotonicAudioSender),
 		statusMenus:         make(map[snowflake.ID]statusMenuRef),
 		lastMenuSpotKey:     make(map[snowflake.ID]string),
+		queDeleteDelay:      defaultQueResponseDeleteDelay,
 	}
 
 	client, err := disgo.New(cfg.DiscordToken,
@@ -253,6 +263,8 @@ func slashCommands() []discord.ApplicationCommandCreate {
 	maxVol := 100
 	minBenchCount := 1
 	maxBenchCount := 10
+	minHistoryLimit := 1
+	maxHistoryLimit := 25
 	minQueuePos := 1
 	return []discord.ApplicationCommandCreate{
 		discord.SlashCommandCreate{
@@ -308,6 +320,24 @@ func slashCommands() []discord.ApplicationCommandCreate {
 		discord.SlashCommandCreate{
 			Name:        "queue",
 			Description: "View the currently playing song and upcoming queue",
+		},
+		discord.SlashCommandCreate{
+			Name:        "history",
+			Description: "Show recently played songs in this server (with optional search filter)",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionString{
+					Name:        "query",
+					Description: "Optional: filter by song title or artist name",
+					Required:    false,
+				},
+				discord.ApplicationCommandOptionInt{
+					Name:        "limit",
+					Description: "Number of recent songs to show (1-25, default 10)",
+					Required:    false,
+					MinValue:    &minHistoryLimit,
+					MaxValue:    &maxHistoryLimit,
+				},
+			},
 		},
 		discord.SlashCommandCreate{
 			Name:        "remove",
@@ -488,6 +518,8 @@ func (b *Bot) onApplicationCommand(e *events.ApplicationCommandInteractionCreate
 		go b.handleQue(e, guildID, userID, roleIDs)
 	case "queue":
 		go b.handleQueue(e, guildID, userID, roleIDs)
+	case "history":
+		go b.handleHistory(e, guildID, userID, roleIDs)
 	case "remove":
 		go b.handleRemove(e, guildID, userID, roleIDs)
 	case "move":
@@ -1243,6 +1275,7 @@ func (b *Bot) handleQue(
 		}
 		b.updateDeferredText(e, formatQueueAddMessage(res))
 		b.refreshStatusMenuAsync(guildID)
+		b.scheduleDeleteInteractionResponse(e.Token(), b.queResponseDeleteDelay())
 		return
 	}
 
@@ -1261,10 +1294,12 @@ func (b *Bot) handleQue(
 	if res.StartedDirect {
 		b.updateDeferredText(e, fmt.Sprintf("Started playing %s.", label))
 		b.refreshStatusMenuAsync(guildID)
+		b.scheduleDeleteInteractionResponse(e.Token(), b.queResponseDeleteDelay())
 		return
 	}
 	b.updateDeferredText(e, fmt.Sprintf("Added %s to the queue.", label))
 	b.refreshStatusMenuAsync(guildID)
+	b.scheduleDeleteInteractionResponse(e.Token(), b.queResponseDeleteDelay())
 }
 
 func formatQueueAddMessage(res *QueueAddResult) string {
@@ -1344,6 +1379,193 @@ func (b *Bot) handleQueue(
 	if _, err := b.client.Rest.UpdateInteractionResponse(b.client.ApplicationID, e.Token(), update); err != nil {
 		b.log.Warn("failed to update /queue response", slog.Any("err", err))
 	}
+}
+
+func (b *Bot) handleHistory(
+	e *events.ApplicationCommandInteractionCreate,
+	guildID, userID snowflake.ID,
+	roleIDs []snowflake.ID,
+) {
+	if !b.access.IsMemberAuthorized(userID, roleIDs) {
+		b.replyEphemeral(e, "You are not authorized to control this bot.")
+		return
+	}
+
+	histStore, ok := b.store.(PlayHistoryStore)
+	if !ok || histStore == nil {
+		b.replyEphemeral(e, "Play history storage is unavailable.")
+		return
+	}
+
+	if err := e.DeferCreateMessage(true); err != nil {
+		b.log.Warn("failed to defer /history interaction", slog.Any("err", err))
+		return
+	}
+
+	data := e.SlashCommandInteractionData()
+	query := strings.TrimSpace(data.String("query"))
+	limit := data.Int("limit")
+	if limit <= 0 {
+		limit = 10
+	} else if limit > 25 {
+		limit = 25
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), stateDBTimeout)
+	items, err := histStore.ListPlayHistory(ctx, guildID.String(), query, limit)
+	cancel()
+	if err != nil {
+		b.updateDeferredText(e, fmt.Sprintf("Could not load play history: %v", err))
+		return
+	}
+	if len(items) == 0 {
+		if query != "" {
+			b.updateDeferredText(e, fmt.Sprintf("No recently played songs matched **%s**.", query))
+			return
+		}
+		b.updateDeferredText(e, "No songs have been recorded in this server's play history yet.")
+		return
+	}
+
+	embed := buildHistoryEmbed(items, query)
+	if _, err := b.client.Rest.UpdateInteractionResponse(b.client.ApplicationID, e.Token(), discord.MessageUpdate{
+		Embeds: &[]discord.Embed{embed},
+	}); err != nil {
+		b.log.Warn("failed to update /history response", slog.Any("err", err))
+	}
+}
+
+func buildHistoryEmbed(items []state.PlayHistoryItem, query string) discord.Embed {
+	title := "Recently Played"
+	if q := strings.TrimSpace(query); q != "" {
+		title = fmt.Sprintf("Recently Played — %q", q)
+	}
+
+	var desc strings.Builder
+	shown := 0
+	for i, item := range items {
+		name := strings.TrimSpace(item.Title)
+		if name == "" {
+			name = strings.TrimSpace(item.URL)
+		}
+		if name == "" {
+			name = "Unknown track"
+		}
+
+		displayTitle := fmt.Sprintf("**%s**", name)
+		linkURL := normalizeHistoryURL(item.Source, item.URL)
+		if strings.HasPrefix(linkURL, "https://") || strings.HasPrefix(linkURL, "http://") {
+			displayTitle = fmt.Sprintf("**[%s](%s)**", escapeMarkdownLinkText(name), linkURL)
+		}
+
+		var line strings.Builder
+		fmt.Fprintf(&line, "%d. %s", i+1, displayTitle)
+		if artist := strings.TrimSpace(item.Artist); artist != "" {
+			fmt.Fprintf(&line, " — %s", artist)
+		}
+		if item.DurationMs > 0 {
+			fmt.Fprintf(&line, " (`%s`)", formatDurationMs(item.DurationMs))
+		}
+
+		var meta []string
+		if src := strings.TrimSpace(item.Source); src != "" {
+			meta = append(meta, media.Source(src).Label())
+		}
+		if req := strings.TrimSpace(item.RequestedBy); req != "" {
+			meta = append(meta, fmt.Sprintf("queued by <@%s>", req))
+		}
+		if !item.PlayedAt.IsZero() {
+			meta = append(meta, fmt.Sprintf("<t:%d:R>", item.PlayedAt.Unix()))
+		}
+		if len(meta) > 0 {
+			fmt.Fprintf(&line, "\n   %s", strings.Join(meta, " • "))
+		}
+		line.WriteString("\n")
+
+		entry := line.String()
+		if desc.Len()+len(entry) > 3950 {
+			break
+		}
+		desc.WriteString(entry)
+		shown++
+	}
+
+	footerText := fmt.Sprintf("Showing %d song(s) • Use /history query:<name> to search", shown)
+	if shown < len(items) {
+		footerText = fmt.Sprintf("Showing %d of %d song(s) • Use /history query:<name> to search", shown, len(items))
+	}
+
+	return discord.Embed{
+		Title:       title,
+		Description: strings.TrimSpace(desc.String()),
+		Color:       spotifyGreenColor,
+		Footer:      &discord.EmbedFooter{Text: footerText},
+	}
+}
+
+func normalizeHistoryURL(source, rawURL string) string {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return ""
+	}
+	if strings.HasPrefix(u, "spotify:track:") {
+		if id := strings.TrimPrefix(u, "spotify:track:"); id != "" {
+			return "https://open.spotify.com/track/" + id
+		}
+	}
+	if strings.HasPrefix(u, "spotify:episode:") {
+		if id := strings.TrimPrefix(u, "spotify:episode:"); id != "" {
+			return "https://open.spotify.com/episode/" + id
+		}
+	}
+	return u
+}
+
+func escapeMarkdownLinkText(s string) string {
+	r := strings.NewReplacer("[", `\[`, "]", `\]`)
+	return r.Replace(s)
+}
+
+func (b *Bot) recordPlayHistory(guildID snowflake.ID, item state.PlayHistoryItem) {
+	if b.store == nil {
+		return
+	}
+	histStore, ok := b.store.(PlayHistoryStore)
+	if !ok || histStore == nil {
+		return
+	}
+	item.GuildID = guildID.String()
+	item.URL = normalizeHistoryURL(item.Source, item.URL)
+	if strings.TrimSpace(item.URL) == "" && strings.TrimSpace(item.Title) == "" {
+		return
+	}
+	if item.PlayedAt.IsZero() {
+		item.PlayedAt = time.Now().UTC()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), stateDBTimeout)
+	defer cancel()
+	if _, err := histStore.RecordPlayHistory(ctx, item); err != nil {
+		b.log.Warn("failed recording play history", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+	}
+}
+
+func (b *Bot) recordSpotifyPlayHistory(guildID snowflake.ID, st *spotify.Status) {
+	if st == nil || st.Stopped || st.Paused || st.Track == nil {
+		return
+	}
+	title := strings.TrimSpace(st.Track.Name)
+	uri := strings.TrimSpace(st.Track.URI)
+	if title == "" {
+		return
+	}
+	b.recordPlayHistory(guildID, state.PlayHistoryItem{
+		Source:     string(media.SourceSpotify),
+		URL:        uri,
+		Title:      title,
+		Artist:     strings.Join(st.Track.Artists, ", "),
+		DurationMs: int64(st.Track.DurationMs),
+		PlayedAt:   time.Now().UTC(),
+	})
 }
 
 func (b *Bot) handleRemove(
@@ -2543,6 +2765,17 @@ func (b *Bot) newGuildQueueCoordinator(guildID snowflake.ID, initialVolume int, 
 	if tracker != nil {
 		qc.SetBenchmarkTracker(tracker)
 	}
+	qc.SetOnTrackPlay(func(item state.QueueItem) {
+		b.recordPlayHistory(guildID, state.PlayHistoryItem{
+			Source:      item.Source,
+			URL:         item.URL,
+			Title:       item.Title,
+			Artist:      item.Artist,
+			DurationMs:  item.DurationMs,
+			RequestedBy: item.RequestedBy,
+			PlayedAt:    time.Now().UTC(),
+		})
+	})
 	qc.SetOnChange(func() {
 		b.refreshStatusMenuAsync(guildID)
 	})
@@ -2604,6 +2837,7 @@ func (b *Bot) attachSessionHooks(guildID snowflake.ID, spSess spotify.Session, t
 			tracker.OnState(st)
 		}
 		if queueCoord == nil || !queueCoord.IsPlayingExternal() {
+			b.recordSpotifyPlayHistory(guildID, st)
 			if b.markSpotifyMenuStateChanged(guildID, st) {
 				b.refreshStatusMenuAsync(guildID)
 			}
@@ -2954,6 +3188,51 @@ func (b *Bot) updateDeferredText(e *events.ApplicationCommandInteractionCreate, 
 	}); err != nil {
 		b.log.Warn("failed to update deferred reply", slog.Any("err", err))
 	}
+}
+
+func (b *Bot) queResponseDeleteDelay() time.Duration {
+	if b.queDeleteDelay > 0 {
+		return b.queDeleteDelay
+	}
+	return defaultQueResponseDeleteDelay
+}
+
+func (b *Bot) scheduleDeleteInteractionResponse(token string, delay time.Duration) {
+	if token == "" {
+		return
+	}
+	if delay <= 0 {
+		delay = defaultQueResponseDeleteDelay
+	}
+	go func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		if b.restoreCtx != nil {
+			select {
+			case <-b.restoreCtx.Done():
+				return
+			case <-timer.C:
+			}
+		} else {
+			<-timer.C
+		}
+		if b.shuttingDown.Load() {
+			return
+		}
+		if err := b.deleteInteractionResponse(token); err != nil {
+			b.log.Warn("failed to auto-delete interaction response", slog.Any("err", err))
+		}
+	}()
+}
+
+func (b *Bot) deleteInteractionResponse(token string) error {
+	if b.interactionDeleter != nil {
+		return b.interactionDeleter(token)
+	}
+	if b.client == nil || b.client.Rest == nil {
+		return nil
+	}
+	return b.client.Rest.DeleteInteractionResponse(b.client.ApplicationID, token)
 }
 
 func (b *Bot) updateDeferredWithStatusMenu(
