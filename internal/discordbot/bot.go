@@ -112,6 +112,12 @@ type Bot struct {
 	restoreMu      sync.Mutex
 	restoredGuilds map[snowflake.ID]bool
 
+	cmdSyncMu            sync.Mutex
+	syncedCommandGuilds  map[snowflake.ID]bool
+	syncingCommandGuilds map[snowflake.ID]bool
+	globalCommandSetter  func(commands []discord.ApplicationCommandCreate) error
+	guildCommandSetter   func(guildID snowflake.ID, commands []discord.ApplicationCommandCreate) error
+
 	emptyLeaveDelay     time.Duration
 	idleLeaveTimeout    time.Duration
 	idleLeaveConfigured bool
@@ -154,9 +160,11 @@ func New(cfg *config.Config, spManager spotify.Manager, store SessionStore, log 
 		extPlayer:       media.NewPulsePlayer(cookiesPath, log),
 		log:             log.With("component", "discordbot"),
 		sessions:        newSessionRegistry(),
-		restoreCtx:      restoreCtx,
-		restoreCancel:   restoreCancel,
-		restoredGuilds:  make(map[snowflake.ID]bool),
+		restoreCtx:           restoreCtx,
+		restoreCancel:        restoreCancel,
+		restoredGuilds:       make(map[snowflake.ID]bool),
+		syncedCommandGuilds:  make(map[snowflake.ID]bool),
+		syncingCommandGuilds: make(map[snowflake.ID]bool),
 		emptyLeaveDelay:     emptyLeaveGracePeriod,
 		idleLeaveTimeout:    cfg.IdleLeaveTimeout,
 		idleLeaveConfigured: true,
@@ -190,6 +198,7 @@ func New(cfg *config.Config, spManager spotify.Manager, store SessionStore, log 
 			),
 		),
 		bot.WithEventListenerFunc(b.onGuildReady),
+		bot.WithEventListenerFunc(b.onGuildJoin),
 		bot.WithEventListenerFunc(b.onApplicationCommand),
 		bot.WithEventListenerFunc(b.onComponentInteraction),
 		bot.WithEventListenerFunc(b.onVoiceStateUpdate),
@@ -460,23 +469,95 @@ func slashCommands() []discord.ApplicationCommandCreate {
 	}
 }
 
-func (b *Bot) registerCommands() error {
-	commands := slashCommands()
+func (b *Bot) setGlobalCommands(commands []discord.ApplicationCommandCreate) error {
+	if b.globalCommandSetter != nil {
+		return b.globalCommandSetter(commands)
+	}
+	_, err := b.client.Rest.SetGlobalCommands(b.client.ApplicationID, commands)
+	return err
+}
 
-	if len(b.cfg.GuildIDs) > 0 {
+func (b *Bot) setGuildCommands(guildID snowflake.ID, commands []discord.ApplicationCommandCreate) error {
+	if b.guildCommandSetter != nil {
+		return b.guildCommandSetter(guildID, commands)
+	}
+	_, err := b.client.Rest.SetGuildCommands(b.client.ApplicationID, guildID, commands)
+	return err
+}
+
+func (b *Bot) registerCommands() error {
+	// Clear global commands so clients don't keep stale/duplicate cached definitions;
+	// commands are synced per-guild on GuildReady / GuildJoin (and upfront for configured GuildIDs).
+	if err := b.setGlobalCommands([]discord.ApplicationCommandCreate{}); err != nil {
+		return fmt.Errorf("clear global commands: %w", err)
+	}
+	if b.log != nil {
+		b.log.Info("cleared global slash commands; using per-guild command sync")
+	}
+
+	if b.cfg != nil && len(b.cfg.GuildIDs) > 0 {
 		for _, gid := range b.cfg.GuildIDs {
-			if _, err := b.client.Rest.SetGuildCommands(b.client.ApplicationID, gid, commands); err != nil {
+			if err := b.syncGuildCommands(gid, false); err != nil {
 				return fmt.Errorf("set guild commands for %s: %w", gid, err)
 			}
 		}
-		b.log.Info("registered guild slash commands", slog.Int("guild_count", len(b.cfg.GuildIDs)))
+		if b.log != nil {
+			b.log.Info("registered configured guild slash commands", slog.Int("guild_count", len(b.cfg.GuildIDs)))
+		}
+	}
+	return nil
+}
+
+func (b *Bot) syncGuildCommands(guildID snowflake.ID, force bool) error {
+	if b.shuttingDown.Load() {
 		return nil
 	}
 
-	if _, err := b.client.Rest.SetGlobalCommands(b.client.ApplicationID, commands); err != nil {
-		return fmt.Errorf("set global commands: %w", err)
+	b.cmdSyncMu.Lock()
+	if b.syncedCommandGuilds == nil {
+		b.syncedCommandGuilds = make(map[snowflake.ID]bool)
 	}
-	b.log.Info("registered global slash commands")
+	if b.syncingCommandGuilds == nil {
+		b.syncingCommandGuilds = make(map[snowflake.ID]bool)
+	}
+	if b.syncingCommandGuilds[guildID] || (!force && b.syncedCommandGuilds[guildID]) {
+		b.cmdSyncMu.Unlock()
+		return nil
+	}
+	b.syncingCommandGuilds[guildID] = true
+	b.cmdSyncMu.Unlock()
+
+	allowed := b.access == nil || b.access.IsGuildAllowed(guildID)
+	commands := []discord.ApplicationCommandCreate{}
+	if allowed {
+		commands = slashCommands()
+	}
+
+	err := b.setGuildCommands(guildID, commands)
+
+	b.cmdSyncMu.Lock()
+	delete(b.syncingCommandGuilds, guildID)
+	if err == nil {
+		b.syncedCommandGuilds[guildID] = true
+	}
+	b.cmdSyncMu.Unlock()
+
+	if err != nil {
+		if b.log != nil {
+			b.log.Warn("failed to sync guild slash commands",
+				slog.String("guild_id", guildID.String()),
+				slog.Any("err", err),
+			)
+		}
+		return err
+	}
+	if b.log != nil {
+		b.log.Info("synced guild slash commands",
+			slog.String("guild_id", guildID.String()),
+			slog.Bool("allowed", allowed),
+			slog.Int("command_count", len(commands)),
+		)
+	}
 	return nil
 }
 
@@ -2471,13 +2552,29 @@ func (b *Bot) tryDisconnectIdleSession(ctx context.Context, guildID snowflake.ID
 }
 
 func (b *Bot) onGuildReady(e *events.GuildReady) {
-	if b.store == nil || b.shuttingDown.Load() {
+	if b.shuttingDown.Load() {
+		return
+	}
+	go func() {
+		_ = b.syncGuildCommands(e.GuildID, false)
+	}()
+
+	if b.store == nil {
 		return
 	}
 	if !b.markRestoreAttempted(e.GuildID) {
 		return
 	}
 	go b.tryRestoreGuild(e.GuildID)
+}
+
+func (b *Bot) onGuildJoin(e *events.GuildJoin) {
+	if b.shuttingDown.Load() {
+		return
+	}
+	go func() {
+		_ = b.syncGuildCommands(e.GuildID, true)
+	}()
 }
 
 func (b *Bot) markRestoreAttempted(guildID snowflake.ID) bool {
