@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
@@ -28,6 +29,9 @@ const (
 	ctrlActionRefresh = "refresh"
 
 	maxSeekSeconds = 24 * 3600 // 24 hours upper bound against integer overflow
+
+	spotifyControlSyncTimeout      = 2 * time.Second
+	spotifyControlSyncPollInterval = 75 * time.Millisecond
 )
 
 // parseSeekPosition parses a user-supplied playback position in SS, MM:SS, or HH:MM:SS format
@@ -139,7 +143,7 @@ func buildStatusControlRow(paused bool) discord.ActionRowComponent {
 	return discord.NewActionRow(
 		discord.NewSecondaryButton("Previous", makeControlButtonID(ctrlViewStatus, ctrlActionPrev)),
 		buildPauseResumeButton(ctrlViewStatus, paused),
-		discord.NewSecondaryButton("Skip", makeControlButtonID(ctrlViewStatus, ctrlActionNext)),
+		discord.NewSecondaryButton("Next", makeControlButtonID(ctrlViewStatus, ctrlActionNext)),
 		discord.NewSecondaryButton("Refresh", makeControlButtonID(ctrlViewStatus, ctrlActionRefresh)),
 	)
 }
@@ -148,7 +152,7 @@ func buildQueueControlRow(paused bool) discord.ActionRowComponent {
 	return discord.NewActionRow(
 		discord.NewSecondaryButton("Previous", makeControlButtonID(ctrlViewQueue, ctrlActionPrev)),
 		buildPauseResumeButton(ctrlViewQueue, paused),
-		discord.NewSecondaryButton("Skip", makeControlButtonID(ctrlViewQueue, ctrlActionNext)),
+		discord.NewSecondaryButton("Next", makeControlButtonID(ctrlViewQueue, ctrlActionNext)),
 		discord.NewSecondaryButton("Shuffle", makeControlButtonID(ctrlViewQueue, ctrlActionShuffle)),
 		discord.NewSecondaryButton("Refresh", makeControlButtonID(ctrlViewQueue, ctrlActionRefresh)),
 	)
@@ -208,8 +212,14 @@ func (b *Bot) handleControlButton(
 				timeout = spotifyResumeTimeout
 			}
 			actCtx, actCancel := context.WithTimeout(context.Background(), timeout)
+			before := captureSpotifyControlSnapshot(actCtx, sess, action)
 			actionErr = b.executeControlAction(actCtx, sess, action)
 			actCancel()
+			if actionErr == nil && before.valid && (sess.queue == nil || !sess.queue.IsPlayingExternal()) {
+				waitCtx, waitCancel := context.WithTimeout(context.Background(), spotifyControlSyncTimeout)
+				waitForSpotifyControlSync(waitCtx, sess.spSession, action, before, spotifyControlSyncPollInterval)
+				waitCancel()
+			}
 		}
 	}
 
@@ -332,6 +342,103 @@ func isSessionPaused(ctx context.Context, sess guildSession) bool {
 		return false
 	}
 	return st.Paused
+}
+
+type spotifyControlSnapshot struct {
+	valid    bool
+	trackURI string
+	posMs    int64
+	paused   bool
+	stopped  bool
+}
+
+func captureSpotifyControlSnapshot(ctx context.Context, sess guildSession, action string) spotifyControlSnapshot {
+	switch action {
+	case ctrlActionNext, ctrlActionPrev, ctrlActionToggle:
+	default:
+		return spotifyControlSnapshot{}
+	}
+	if sess.audioOnly || isAudioOnlySession(sess.spSession) || sess.spSession == nil {
+		return spotifyControlSnapshot{}
+	}
+	if sess.queue != nil && sess.queue.IsPlayingExternal() {
+		return spotifyControlSnapshot{}
+	}
+	st, err := sess.spSession.Status(ctx)
+	if err != nil || st == nil {
+		return spotifyControlSnapshot{}
+	}
+	snap := spotifyControlSnapshot{
+		valid:   true,
+		paused:  st.Paused,
+		stopped: st.Stopped || st.Track == nil,
+	}
+	if st.Track != nil {
+		snap.trackURI = st.Track.URI
+		snap.posMs = st.Track.PositionMs
+	}
+	return snap
+}
+
+func spotifyControlStateChanged(action string, before spotifyControlSnapshot, st *spotify.Status) bool {
+	if st == nil {
+		return false
+	}
+	curStopped := st.Stopped || st.Track == nil
+	var (
+		curURI string
+		curPos int64
+	)
+	if st.Track != nil {
+		curURI = st.Track.URI
+		curPos = st.Track.PositionMs
+	}
+	switch action {
+	case ctrlActionNext:
+		if before.stopped {
+			return !curStopped
+		}
+		return curStopped || curURI != before.trackURI
+	case ctrlActionPrev:
+		if before.stopped {
+			return !curStopped
+		}
+		return curStopped || curURI != before.trackURI || (before.posMs > 3000 && curPos < 2000)
+	case ctrlActionToggle:
+		return curStopped != before.stopped || st.Paused != before.paused
+	default:
+		return true
+	}
+}
+
+func waitForSpotifyControlSync(
+	ctx context.Context,
+	spSess spotify.Session,
+	action string,
+	before spotifyControlSnapshot,
+	pollInterval time.Duration,
+) {
+	if !before.valid || spSess == nil {
+		return
+	}
+	if pollInterval <= 0 {
+		pollInterval = spotifyControlSyncPollInterval
+	}
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		st, err := spSess.Status(ctx)
+		if err == nil && spotifyControlStateChanged(action, before, st) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.ID) (discord.Embed, []discord.LayoutComponent, error) {

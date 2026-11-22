@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
@@ -118,6 +119,10 @@ func TestControlButtonIDRoutingAndPauseResumeRendering(t *testing.T) {
 	if togglePlaying.Label != "Pause" || togglePlaying.Style != discord.ButtonStylePrimary || togglePlaying.CustomID != "mb:ctrl:status:toggle" {
 		t.Fatalf("status playing toggle button = %+v", togglePlaying)
 	}
+	nextStatusBtn := statusPlaying.Components[2].(discord.ButtonComponent)
+	if nextStatusBtn.Label != "Next" || nextStatusBtn.CustomID != "mb:ctrl:status:next" {
+		t.Fatalf("status next button = %+v, want label Next", nextStatusBtn)
+	}
 
 	statusPaused := buildStatusControlRow(true)
 	togglePaused := statusPaused.Components[1].(discord.ButtonComponent)
@@ -125,15 +130,19 @@ func TestControlButtonIDRoutingAndPauseResumeRendering(t *testing.T) {
 		t.Fatalf("status paused toggle button = %+v", togglePaused)
 	}
 
-	// Verify /queue row has 5 buttons including Shuffle and reflects paused state.
+	// Verify /queue row has 5 buttons including Next & Shuffle and reflects paused state.
 	queuePaused := buildQueueControlRow(true)
 	if len(queuePaused.Components) != 5 {
 		t.Fatalf("queue row button count = %d, want 5", len(queuePaused.Components))
 	}
 	qToggle := queuePaused.Components[1].(discord.ButtonComponent)
+	qNext := queuePaused.Components[2].(discord.ButtonComponent)
 	qShuffle := queuePaused.Components[3].(discord.ButtonComponent)
 	if qToggle.Label != "Resume" || qToggle.CustomID != "mb:ctrl:queue:toggle" {
 		t.Fatalf("queue paused toggle button = %+v", qToggle)
+	}
+	if qNext.Label != "Next" || qNext.CustomID != "mb:ctrl:queue:next" {
+		t.Fatalf("queue next button = %+v, want label Next", qNext)
 	}
 	if qShuffle.Label != "Shuffle" || qShuffle.CustomID != "mb:ctrl:queue:shuffle" {
 		t.Fatalf("queue shuffle button = %+v", qShuffle)
@@ -416,5 +425,141 @@ func TestOnComponentInteraction_EnforcesGuildAndMemberACL(t *testing.T) {
 	b.onComponentInteraction(newButtonEvent(disallowedGuild, blockedUser, "other:button", &reply))
 	if reply != "" {
 		t.Fatalf("expected unknown button ID to be ignored, got reply %q", reply)
+	}
+}
+
+func TestWaitForSpotifyControlSync_WaitsForAsyncTrackAndStateChange(t *testing.T) {
+	guildID := snowflake.ID(6101)
+	chanID := snowflake.ID(6102)
+	userID := snowflake.ID(6103)
+
+	fake := &fakeSession{
+		status: &spotify.Status{
+			Connected: true,
+			Track: &spotify.TrackInfo{
+				URI:        "spotify:track:old",
+				Name:       "Survive",
+				Artists:    []string{"Rise Against"},
+				Album:      "The Sufferer & The Witness",
+				DurationMs: 220000,
+				PositionMs: 2000,
+			},
+		},
+	}
+
+	sess := guildSession{
+		guildID:     guildID,
+		channelID:   chanID,
+		ownerUserID: userID,
+		spSession:   fake,
+	}
+
+	b := &Bot{
+		cfg:      &config.Config{SpotifyDeviceName: "Discord Music Bot", SpotifyInitialVolume: 80},
+		spotify:  &fakeSpotifyManager{},
+		log:      slog.New(slog.DiscardHandler),
+		sessions: newSessionRegistry(),
+	}
+	b.sessions.Set(sess)
+
+	ctx := context.Background()
+	before := captureSpotifyControlSnapshot(ctx, sess, ctrlActionNext)
+	if !before.valid || before.trackURI != "spotify:track:old" {
+		t.Fatalf("unexpected before snapshot: %+v", before)
+	}
+
+	// Simulate Spotify Web Playback SDK emitting player_state_changed asynchronously after Next().
+	go func() {
+		time.Sleep(35 * time.Millisecond)
+		fake.mu.Lock()
+		fake.status = &spotify.Status{
+			Connected: true,
+			Track: &spotify.TrackInfo{
+				URI:        "spotify:track:new",
+				Name:       "Prayer of the Refugee",
+				Artists:    []string{"Rise Against"},
+				Album:      "The Sufferer & The Witness",
+				DurationMs: 199000,
+				PositionMs: 100,
+			},
+		}
+		fake.mu.Unlock()
+	}()
+
+	waitCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	waitForSpotifyControlSync(waitCtx, fake, ctrlActionNext, before, 10*time.Millisecond)
+
+	embed, _, err := b.buildStatusMessage(ctx, guildID, userID)
+	if err != nil {
+		t.Fatalf("buildStatusMessage after Next sync: %v", err)
+	}
+	if !strings.Contains(embed.Description, "Prayer of the Refugee") {
+		t.Fatalf("expected status embed to reflect new track after Next, got %q", embed.Description)
+	}
+
+	// Previous restarting the same track (>3s -> <2s) should also be detected without waiting for full timeout.
+	fake.mu.Lock()
+	fake.status = &spotify.Status{
+		Connected: true,
+		Track: &spotify.TrackInfo{
+			URI:        "spotify:track:new",
+			Name:       "Prayer of the Refugee",
+			Artists:    []string{"Rise Against"},
+			Album:      "The Sufferer & The Witness",
+			DurationMs: 199000,
+			PositionMs: 45000,
+		},
+	}
+	fake.mu.Unlock()
+	beforePrev := captureSpotifyControlSnapshot(ctx, sess, ctrlActionPrev)
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		fake.mu.Lock()
+		fake.status = &spotify.Status{
+			Connected: true,
+			Track: &spotify.TrackInfo{
+				URI:        "spotify:track:new",
+				Name:       "Prayer of the Refugee",
+				Artists:    []string{"Rise Against"},
+				Album:      "The Sufferer & The Witness",
+				DurationMs: 199000,
+				PositionMs: 200,
+			},
+		}
+		fake.mu.Unlock()
+	}()
+	start := time.Now()
+	prevCtx, prevCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer prevCancel()
+	waitForSpotifyControlSync(prevCtx, fake, ctrlActionPrev, beforePrev, 10*time.Millisecond)
+	if elapsed := time.Since(start); elapsed >= 300*time.Millisecond {
+		t.Fatalf("expected Previous track-restart sync to return promptly, took %v", elapsed)
+	}
+
+	// Toggle waiting for Paused flip.
+	beforeToggle := captureSpotifyControlSnapshot(ctx, sess, ctrlActionToggle)
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		fake.mu.Lock()
+		fake.status = &spotify.Status{
+			Connected: true,
+			Paused:    true,
+			Track: &spotify.TrackInfo{
+				URI:        "spotify:track:new",
+				Name:       "Prayer of the Refugee",
+				Artists:    []string{"Rise Against"},
+				Album:      "The Sufferer & The Witness",
+				DurationMs: 199000,
+				PositionMs: 200,
+			},
+		}
+		fake.mu.Unlock()
+	}()
+	togCtx, togCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer togCancel()
+	waitForSpotifyControlSync(togCtx, fake, ctrlActionToggle, beforeToggle, 10*time.Millisecond)
+	if !isSessionPaused(ctx, sess) {
+		t.Fatal("expected paused state after toggle sync")
 	}
 }

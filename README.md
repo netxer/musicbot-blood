@@ -93,7 +93,7 @@ When present, both track resolution and streaming automatically pass `--cookies 
 
 ## Slash Commands
 
-`/status` and `/queue` also include **interactive playback control buttons** (such as Previous, Pause/Resume, Skip, Shuffle, and Refresh) for quick one-click control directly inside Discord.
+`/status` and `/queue` also include **interactive playback control buttons** (such as Previous, Pause/Resume, Next, Shuffle, and Refresh) for quick one-click control directly inside Discord.
 
 | Command | Description |
 |---|---|
