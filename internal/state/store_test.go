@@ -278,3 +278,57 @@ func TestStore_SongBenchmarksInsertAndList(t *testing.T) {
 		t.Fatalf("limit=1 got=%+v err=%v", limited, err)
 	}
 }
+
+func TestStore_UpdatePosition(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "pos.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open error: %v", err)
+	}
+
+	ctx := context.Background()
+	initialTime := time.Unix(1760000000, 0).UTC()
+	if err := st.UpsertSession(ctx, SavedSession{
+		GuildID:     "g-pos",
+		ChannelID:   "ch-1",
+		OwnerUserID: "usr-1",
+		Volume:      75,
+		ContextURI:  "spotify:playlist:pl1",
+		TrackURI:    "spotify:track:tr1",
+		PositionMs:  1000,
+		WasPlaying:  true,
+		UpdatedAt:   initialTime,
+	}); err != nil {
+		t.Fatalf("UpsertSession error: %v", err)
+	}
+
+	if err := st.UpdatePosition(ctx, "g-pos", 95432); err != nil {
+		t.Fatalf("UpdatePosition error: %v", err)
+	}
+	// Negative position clamps to 0; test normal value survives reopen and keeps metadata intact.
+	_ = st.Close()
+
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open error: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	got, err := st2.GetSession(ctx, "g-pos")
+	if err != nil || got == nil {
+		t.Fatalf("GetSession error=%v got=%v", err, got)
+	}
+	if got.PositionMs != 95432 || got.ChannelID != "ch-1" || got.OwnerUserID != "usr-1" ||
+		got.Volume != 75 || got.ContextURI != "spotify:playlist:pl1" || got.TrackURI != "spotify:track:tr1" ||
+		!got.WasPlaying || !got.UpdatedAt.After(initialTime) {
+		t.Fatalf("UpdatePosition mutated or failed to persist fields: %+v", got)
+	}
+
+	if err := st2.UpdatePosition(ctx, "g-pos", -250); err != nil {
+		t.Fatalf("UpdatePosition negative clamp error: %v", err)
+	}
+	got, _ = st2.GetSession(ctx, "g-pos")
+	if got.PositionMs != 0 {
+		t.Fatalf("expected negative position to clamp to 0, got %d", got.PositionMs)
+	}
+}

@@ -158,6 +158,30 @@
               case 'previous':
                 await player.previousTrack();
                 break;
+              case 'seek':
+                await player.seek(Math.max(0, Math.floor(Number(msg.position_ms) || 0)));
+                break;
+              case 'get_state': {
+                const state = await player.getCurrentState();
+                if (!state) {
+                  send({ type: 'cmd_result', id, ok: true, stopped: true });
+                  return;
+                }
+                const cur = state.track_window && state.track_window.current_track;
+                send({
+                  type: 'cmd_result',
+                  id,
+                  ok: true,
+                  stopped: false,
+                  paused: Boolean(state.paused),
+                  loading: Boolean(state.loading),
+                  position_ms: Number(state.position) || 0,
+                  duration_ms: Number(state.duration) || 0,
+                  context_uri: (state.context && state.context.uri) ? state.context.uri : '',
+                  uri: cur && cur.uri ? cur.uri : ''
+                });
+                return;
+              }
               case 'set_volume':
                 await player.setVolume(Math.max(0, Math.min(1, Number(msg.volume) || 0)));
                 break;

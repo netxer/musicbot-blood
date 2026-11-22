@@ -273,6 +273,18 @@ WHERE guild_id = ?;`
 	return nil
 }
 
+// UpdatePosition updates only position_ms and updated_at for an active guild session.
+func (s *Store) UpdatePosition(ctx context.Context, guildID string, positionMs int64) error {
+	if positionMs < 0 {
+		positionMs = 0
+	}
+	const q = `UPDATE active_sessions SET position_ms = ?, updated_at = ? WHERE guild_id = ?;`
+	if _, err := s.db.ExecContext(ctx, q, positionMs, time.Now().Unix(), guildID); err != nil {
+		return fmt.Errorf("update position %s: %w", guildID, err)
+	}
+	return nil
+}
+
 // DeleteSession deletes any saved session for guildID.
 func (s *Store) DeleteSession(ctx context.Context, guildID string) error {
 	const q = `DELETE FROM active_sessions WHERE guild_id = ?;`

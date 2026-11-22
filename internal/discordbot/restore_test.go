@@ -22,6 +22,7 @@ type fakeSession struct {
 	closed      bool
 	status      *spotify.Status
 	onState     func(*spotify.Status)
+	onPosTick   func(spotify.PositionTick)
 	volumeCalls []int
 	resumeCalls []struct {
 		contextURI string
@@ -56,6 +57,11 @@ func (f *fakeSession) ResumePlayback(_ context.Context, contextURI, trackURI str
 func (f *fakeSession) OnStateChange(fn func(*spotify.Status)) {
 	f.mu.Lock()
 	f.onState = fn
+	f.mu.Unlock()
+}
+func (f *fakeSession) OnPositionTick(fn func(spotify.PositionTick)) {
+	f.mu.Lock()
+	f.onPosTick = fn
 	f.mu.Unlock()
 }
 func (f *fakeSession) SetVolume(_ context.Context, percent int) error {
@@ -191,6 +197,28 @@ func TestBot_RestoreHelpersAndStateStorePersistence(t *testing.T) {
 	if got.Volume != 75 || got.ContextURI != "spotify:album:a1" || got.TrackURI != "spotify:track:t1" ||
 		got.PositionMs != 54321 || !got.WasPlaying {
 		t.Fatalf("unexpected persisted state after OnStateChange: %+v", got)
+	}
+
+	// Trigger periodic OnPositionTick and verify SQLite position_ms updates without altering metadata.
+	fake.mu.Lock()
+	tickCb := fake.onPosTick
+	fake.mu.Unlock()
+	if tickCb == nil {
+		t.Fatal("expected OnPositionTick callback to be registered")
+	}
+	tickCb(spotify.PositionTick{
+		TrackURI:   "spotify:track:t1",
+		PositionMs: 112233,
+		DurationMs: 240000,
+		Paused:     false,
+		Loading:    false,
+	})
+	got, err = st.GetSession(ctx, guildID.String())
+	if err != nil || got == nil {
+		t.Fatalf("GetSession after tick error=%v got=%v", err, got)
+	}
+	if got.PositionMs != 112233 || got.ChannelID != chanID.String() || got.TrackURI != "spotify:track:t1" || !got.WasPlaying {
+		t.Fatalf("unexpected persisted state after OnPositionTick: %+v", got)
 	}
 
 	// Channel move updates SQLite.

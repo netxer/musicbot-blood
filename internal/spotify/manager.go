@@ -491,12 +491,13 @@ func (m *ManagerImpl) StartSession(ctx context.Context, userID, sessionKey strin
 		sinkModuleID: sinkModuleID,
 		profileDir:   profileDir,
 		log:          userLog,
-		volume:       initialVol,
-		stopped:      true,
-		readyCh:      make(chan struct{}),
-		fatalCh:      make(chan error, 1),
-		chromeDone:   make(chan struct{}),
-		pendingCmds:  make(map[int64]chan error),
+		volume:        initialVol,
+		stopped:       true,
+		readyCh:       make(chan struct{}),
+		fatalCh:       make(chan error, 1),
+		chromeDone:    make(chan struct{}),
+		pendingCmds:   make(map[int64]chan *wsInboundMsg),
+		stateNotifyCh: make(chan struct{}),
 	}
 
 	m.registerSession(sess)
@@ -680,12 +681,13 @@ type websdkSession struct {
 
 	closeOnce sync.Once
 
-	wsWriteMu   sync.Mutex
-	mu          sync.Mutex
-	closed      bool
-	ws          *websocket.Conn
-	nextCmdID   int64
-	pendingCmds map[int64]chan error
+	wsWriteMu     sync.Mutex
+	mu            sync.Mutex
+	closed        bool
+	ws            *websocket.Conn
+	nextCmdID     int64
+	pendingCmds   map[int64]chan *wsInboundMsg
+	stateNotifyCh chan struct{}
 
 	connected      bool
 	deviceID       string
@@ -700,6 +702,11 @@ type websdkSession struct {
 	stateUpdatedAt time.Time
 	onStateChange  func(*Status)
 	onPositionTick func(PositionTick)
+
+	// Optional test hooks for deterministic resume verification without Chrome/HTTP.
+	testLiveStateFn func(context.Context) (*wsInboundMsg, error)
+	testSeekFn      func(context.Context, int64) error
+	testPlayTrackFn func(context.Context, string, int64) error
 }
 
 type wsInboundMsg struct {
@@ -821,11 +828,8 @@ func (s *websdkSession) handleWSMessage(ctx context.Context, conn *websocket.Con
 		delete(s.pendingCmds, msg.ID)
 		s.mu.Unlock()
 		if ch != nil {
-			if msg.OK {
-				ch <- nil
-			} else {
-				ch <- errors.New(msg.Error)
-			}
+			cp := *msg
+			ch <- &cp
 		}
 
 	case "console":
@@ -899,6 +903,10 @@ func (s *websdkSession) applyPlayerState(msg *wsInboundMsg) {
 			s.track = nil
 		}
 	}
+	if s.stateNotifyCh != nil {
+		close(s.stateNotifyCh)
+		s.stateNotifyCh = make(chan struct{})
+	}
 	cb := s.onStateChange
 	var snap *Status
 	if cb != nil {
@@ -961,19 +969,33 @@ func (s *websdkSession) writeWSJSON(ctx context.Context, conn *websocket.Conn, p
 }
 
 func (s *websdkSession) sendCommand(ctx context.Context, action string, extra map[string]any) error {
+	res, err := s.sendCommandResult(ctx, action, extra)
+	if err != nil {
+		return err
+	}
+	if !res.OK {
+		return errors.New(res.Error)
+	}
+	return nil
+}
+
+func (s *websdkSession) sendCommandResult(ctx context.Context, action string, extra map[string]any) (*wsInboundMsg, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return fmt.Errorf("spotify session is closed")
+		return nil, fmt.Errorf("spotify session is closed")
 	}
 	conn := s.ws
 	if conn == nil {
 		s.mu.Unlock()
-		return fmt.Errorf("spotify web player is not connected")
+		return nil, fmt.Errorf("spotify web player is not connected")
 	}
 	s.nextCmdID++
 	id := s.nextCmdID
-	resCh := make(chan error, 1)
+	resCh := make(chan *wsInboundMsg, 1)
+	if s.pendingCmds == nil {
+		s.pendingCmds = make(map[int64]chan *wsInboundMsg)
+	}
 	s.pendingCmds[id] = resCh
 	s.mu.Unlock()
 
@@ -993,21 +1015,69 @@ func (s *websdkSession) sendCommand(ctx context.Context, action string, extra ma
 	}
 
 	if err := s.writeWSJSON(ctx, conn, payload); err != nil {
-		return err
+		return nil, err
 	}
 
 	select {
-	case err := <-resCh:
-		return err
+	case res := <-resCh:
+		if res == nil {
+			return nil, fmt.Errorf("empty cmd_result from spotify player")
+		}
+		return res, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
 }
 
-func (s *websdkSession) Status(_ context.Context) (*Status, error) {
+func (s *websdkSession) fetchLiveState(ctx context.Context) (*wsInboundMsg, error) {
+	if s.testLiveStateFn != nil {
+		return s.testLiveStateFn(ctx)
+	}
+	s.mu.Lock()
+	hasWS := s.ws != nil && !s.closed
+	s.mu.Unlock()
+	if !hasWS {
+		return nil, fmt.Errorf("spotify web player is not connected")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	liveCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	return s.sendCommandResult(liveCtx, "get_state", nil)
+}
+
+func (s *websdkSession) Status(ctx context.Context) (*Status, error) {
+	if live, err := s.fetchLiveState(ctx); err == nil && live != nil && live.OK {
+		s.mu.Lock()
+		if !live.Stopped && s.track != nil && (live.URI == "" || s.track.URI == live.URI) {
+			s.basePosMs = live.PositionMs
+			s.paused = live.Paused
+			s.buffering = live.Loading
+			s.stateUpdatedAt = time.Now()
+		}
+		s.mu.Unlock()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.snapshotStatusLocked(), nil
+}
+
+func (s *websdkSession) currentPosMsLocked() int64 {
+	if s.track == nil {
+		return 0
+	}
+	pos := s.basePosMs
+	if !s.stopped && !s.paused && !s.buffering && !s.stateUpdatedAt.IsZero() {
+		pos += time.Since(s.stateUpdatedAt).Milliseconds()
+	}
+	if pos < 0 {
+		pos = 0
+	}
+	if s.track.DurationMs > 0 && pos > int64(s.track.DurationMs) {
+		pos = int64(s.track.DurationMs)
+	}
+	return pos
 }
 
 func (s *websdkSession) snapshotStatusLocked() *Status {
@@ -1024,19 +1094,9 @@ func (s *websdkSession) snapshotStatusLocked() *Status {
 		LastError:   s.lastError,
 	}
 	if s.track != nil {
-		pos := s.basePosMs
-		if !s.stopped && !s.paused && !s.buffering && !s.stateUpdatedAt.IsZero() {
-			pos += time.Since(s.stateUpdatedAt).Milliseconds()
-		}
-		if pos < 0 {
-			pos = 0
-		}
-		if s.track.DurationMs > 0 && pos > int64(s.track.DurationMs) {
-			pos = int64(s.track.DurationMs)
-		}
 		cp := *s.track
 		cp.Artists = append([]string(nil), s.track.Artists...)
-		cp.PositionMs = pos
+		cp.PositionMs = s.currentPosMsLocked()
 		out.Track = &cp
 	}
 	return out
@@ -1159,9 +1219,12 @@ func (s *websdkSession) Queue(ctx context.Context, rawInput string) (*QueueResul
 	}, nil
 }
 
-func (s *websdkSession) ResumePlayback(ctx context.Context, contextURI, trackURI string, positionMs int64) error {
-	if contextURI == "" && trackURI == "" {
-		return nil
+func (s *websdkSession) Seek(ctx context.Context, positionMs int64) error {
+	if positionMs < 0 {
+		positionMs = 0
+	}
+	if s.testSeekFn != nil {
+		return s.testSeekFn(ctx, positionMs)
 	}
 
 	s.mu.Lock()
@@ -1171,6 +1234,61 @@ func (s *websdkSession) ResumePlayback(ctx context.Context, contextURI, trackURI
 	if closed {
 		return fmt.Errorf("spotify session is closed")
 	}
+
+	if err := s.sendCommand(ctx, "seek", map[string]any{"position_ms": positionMs}); err == nil {
+		s.mu.Lock()
+		if !s.stopped && s.track != nil {
+			s.basePosMs = positionMs
+			s.stateUpdatedAt = time.Now()
+		}
+		s.mu.Unlock()
+		return nil
+	}
+
+	if s.manager == nil || s.manager.playerAPI == nil || s.tokens == nil {
+		return fmt.Errorf("spotify web player seek failed and Web API unavailable")
+	}
+	_, apiErr := s.doWithTokenRetry(ctx, func(tok string) error {
+		return s.manager.playerAPI.Seek(ctx, tok, deviceID, positionMs)
+	})
+	return apiErr
+}
+
+func (s *websdkSession) ResumePlayback(ctx context.Context, contextURI, trackURI string, positionMs int64) error {
+	if contextURI == "" && trackURI == "" {
+		return nil
+	}
+	if positionMs < 0 {
+		positionMs = 0
+	}
+
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return fmt.Errorf("spotify session is closed")
+	}
+
+	if err := s.startPlayWithRetries(ctx, contextURI, trackURI, positionMs); err != nil {
+		return err
+	}
+
+	if positionMs > 2000 {
+		if err := s.ensureResumedPosition(ctx, contextURI, trackURI, positionMs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *websdkSession) startPlayWithRetries(ctx context.Context, contextURI, trackURI string, positionMs int64) error {
+	if contextURI == "" && trackURI != "" && s.testPlayTrackFn != nil {
+		return s.testPlayTrackFn(ctx, trackURI, positionMs)
+	}
+
+	s.mu.Lock()
+	deviceID := s.deviceID
+	s.mu.Unlock()
 
 	api := s.manager.playerAPI
 	backoffs := []time.Duration{
@@ -1201,6 +1319,178 @@ func (s *websdkSession) ResumePlayback(ctx context.Context, contextURI, trackURI
 		return fmt.Errorf("Spotify device %q is not active yet; try again in a moment", s.deviceName)
 	}
 	return err
+}
+
+func (s *websdkSession) ensureResumedPosition(ctx context.Context, contextURI, trackURI string, positionMs int64) error {
+	activeURI, _, activeOK := s.waitForTrackState(ctx, "", 3500*time.Millisecond)
+
+	if trackURI != "" && (!activeOK || activeURI != trackURI) && contextURI != "" {
+		if s.log != nil {
+			s.log.Warn(
+				"resumed context landed on different track; retrying direct track playback",
+				slog.String("expected_uri", trackURI),
+				slog.String("actual_uri", activeURI),
+				slog.Int64("position_ms", positionMs),
+			)
+		}
+		if playErr := s.startPlayWithRetries(ctx, "", trackURI, positionMs); playErr != nil && s.log != nil {
+			s.log.Warn("direct track fallback during resume failed", slog.String("track_uri", trackURI), slog.Any("err", playErr))
+		} else {
+			_, _, _ = s.waitForTrackState(ctx, trackURI, 2500*time.Millisecond)
+		}
+	}
+
+	_, landedPos := s.readLandedPosition(ctx)
+	if absDiffInt64(landedPos, positionMs) <= 3000 {
+		if s.log != nil {
+			s.log.Info(
+				"verified resumed playback position",
+				slog.String("track_uri", trackURI),
+				slog.Int64("target_ms", positionMs),
+				slog.Int64("landed_ms", landedPos),
+			)
+		}
+		return nil
+	}
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		notifyCh := s.snapshotNotifyCh()
+
+		seekCtx, seekCancel := context.WithTimeout(ctx, 3*time.Second)
+		seekErr := s.Seek(seekCtx, positionMs)
+		seekCancel()
+		if seekErr != nil && s.log != nil {
+			s.log.Warn(
+				"seek attempt during resume failed",
+				slog.Int("attempt", attempt),
+				slog.Int64("target_ms", positionMs),
+				slog.Any("err", seekErr),
+			)
+		}
+
+		s.waitNotifyOrDelay(ctx, notifyCh, 350*time.Millisecond)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		_, landedPos = s.readLandedPosition(ctx)
+		if seekErr == nil && absDiffInt64(landedPos, positionMs) <= 4000 {
+			if s.log != nil {
+				s.log.Info(
+					"corrected resumed playback position via seek",
+					slog.String("track_uri", trackURI),
+					slog.Int64("target_ms", positionMs),
+					slog.Int64("landed_ms", landedPos),
+					slog.Int("attempt", attempt),
+				)
+			}
+			return nil
+		}
+	}
+
+	if s.log != nil {
+		s.log.Warn(
+			"resumed playback position remained off after seek retries",
+			slog.String("track_uri", trackURI),
+			slog.Int64("target_ms", positionMs),
+			slog.Int64("landed_ms", landedPos),
+		)
+	}
+	return nil
+}
+
+func (s *websdkSession) waitForTrackState(ctx context.Context, expectedURI string, maxWait time.Duration) (string, int64, bool) {
+	deadline := time.Now().Add(maxWait)
+	for {
+		s.mu.Lock()
+		closed := s.closed
+		ready := !closed && !s.stopped && !s.buffering && s.track != nil && s.track.URI != "" &&
+			(expectedURI == "" || s.track.URI == expectedURI)
+		var curURI string
+		var curPos int64
+		if ready {
+			curURI = s.track.URI
+			curPos = s.currentPosMsLocked()
+		}
+		ch := s.stateNotifyCh
+		s.mu.Unlock()
+
+		if ready {
+			return curURI, curPos, true
+		}
+		if closed {
+			return "", 0, false
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return "", 0, false
+		}
+		timer := time.NewTimer(rem)
+		if ch == nil {
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", 0, false
+			case <-timer.C:
+				return "", 0, false
+			}
+		}
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", 0, false
+		case <-ch:
+			timer.Stop()
+		case <-timer.C:
+			return "", 0, false
+		}
+	}
+}
+
+func (s *websdkSession) readLandedPosition(ctx context.Context) (string, int64) {
+	if live, err := s.fetchLiveState(ctx); err == nil && live != nil && live.OK && !live.Stopped {
+		return live.URI, live.PositionMs
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.track == nil {
+		return "", 0
+	}
+	return s.track.URI, s.currentPosMsLocked()
+}
+
+func (s *websdkSession) snapshotNotifyCh() <-chan struct{} {
+	s.mu.Lock()
+	ch := s.stateNotifyCh
+	s.mu.Unlock()
+	return ch
+}
+
+func (s *websdkSession) waitNotifyOrDelay(ctx context.Context, ch <-chan struct{}, d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	if ch == nil {
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		return
+	}
+	select {
+	case <-ctx.Done():
+	case <-ch:
+	case <-timer.C:
+	}
+}
+
+func absDiffInt64(a, b int64) int64 {
+	if a >= b {
+		return a - b
+	}
+	return b - a
 }
 
 func (s *websdkSession) SetVolume(ctx context.Context, percent int) error {
@@ -1240,7 +1530,11 @@ func (s *websdkSession) Close(_ context.Context) error {
 		s.ws = nil
 		for id, ch := range s.pendingCmds {
 			delete(s.pendingCmds, id)
-			ch <- errors.New("spotify session closed")
+			ch <- &wsInboundMsg{OK: false, Error: "spotify session closed"}
+		}
+		if s.stateNotifyCh != nil {
+			close(s.stateNotifyCh)
+			s.stateNotifyCh = nil
 		}
 		s.mu.Unlock()
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -181,6 +182,17 @@ func (c *playerAPIClient) AddToQueue(ctx context.Context, accessToken, deviceID,
 
 func (c *playerAPIClient) StartPlayback(ctx context.Context, accessToken, deviceID, uri string) error {
 	return c.ResumePlayback(ctx, accessToken, deviceID, "", uri, 0)
+}
+
+func (c *playerAPIClient) Seek(ctx context.Context, accessToken, deviceID string, positionMs int64) error {
+	if positionMs < 0 {
+		positionMs = 0
+	}
+	endpoint := c.apiBaseURL + "/v1/me/player/seek?position_ms=" + strconv.FormatInt(positionMs, 10)
+	if deviceID != "" {
+		endpoint += "&device_id=" + url.QueryEscape(deviceID)
+	}
+	return c.doActionRequest(ctx, http.MethodPut, endpoint, accessToken, nil)
 }
 
 type playOffset struct {

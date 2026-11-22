@@ -30,7 +30,7 @@ const (
 	spotifyCallTimeout    = 5 * time.Second
 	spotifyQueueTimeout   = 10 * time.Second
 	spotifyStartTimeout   = 35 * time.Second
-	spotifyResumeTimeout  = 15 * time.Second
+	spotifyResumeTimeout  = 20 * time.Second
 	spotifyLinkTimeout    = 20 * time.Second
 	emptyLeaveGracePeriod = 30 * time.Second
 	stateDBTimeout        = 3 * time.Second
@@ -46,6 +46,10 @@ type SessionStore interface {
 	UpdateChannel(ctx context.Context, guildID, channelID string) error
 	UpdatePlayback(ctx context.Context, guildID string, volume int, contextURI, trackURI string, positionMs int64, wasPlaying bool) error
 	DeleteSession(ctx context.Context, guildID string) error
+}
+
+type positionStore interface {
+	UpdatePosition(ctx context.Context, guildID string, positionMs int64) error
 }
 
 // InviteURL returns the Discord OAuth2 URL to add the bot with voice permissions to a server.
@@ -1309,7 +1313,10 @@ func (b *Bot) tryRestoreGuild(guildID snowflake.ID) {
 		spSession:   spSess,
 		benchmark:   tracker,
 	})
-	b.attachSessionHooks(guildID, spSess, tracker)
+	shouldResume := saved.WasPlaying && (saved.TrackURI != "" || saved.ContextURI != "")
+	if !shouldResume {
+		b.attachSessionHooks(guildID, spSess, tracker)
+	}
 	b.opMu.Unlock()
 
 	b.log.Info(
@@ -1328,7 +1335,7 @@ func (b *Bot) tryRestoreGuild(guildID snowflake.ID) {
 		volCancel()
 	}
 
-	if saved.WasPlaying && (saved.TrackURI != "" || saved.ContextURI != "") {
+	if shouldResume {
 		resumeCtx, resumeCancel := context.WithTimeout(b.restoreCtx, spotifyResumeTimeout)
 		if err := spSess.ResumePlayback(resumeCtx, saved.ContextURI, saved.TrackURI, saved.PositionMs); err != nil {
 			b.log.Warn("failed resuming Spotify playback after restart", slog.String("guild_id", guildID.String()), slog.Any("err", err))
@@ -1341,6 +1348,26 @@ func (b *Bot) tryRestoreGuild(guildID snowflake.ID) {
 			)
 		}
 		resumeCancel()
+
+		if _, stillActive := b.sessions.GetByGuild(guildID); stillActive && !b.shuttingDown.Load() {
+			b.attachSessionHooks(guildID, spSess, tracker)
+			stCtx, stCancel := context.WithTimeout(b.restoreCtx, spotifyCallTimeout)
+			st, stErr := spSess.Status(stCtx)
+			stCancel()
+			if stErr == nil && st != nil {
+				if tracker != nil {
+					tracker.OnState(st)
+				}
+				if b.store != nil {
+					vol, ctxURI, trkURI, posMs, wasPlaying := extractPlaybackFields(st, b.cfg.SpotifyInitialVolume)
+					if trkURI != "" || ctxURI != "" {
+						dbCtx, dbCancel := context.WithTimeout(context.Background(), stateDBTimeout)
+						_ = b.store.UpdatePlayback(dbCtx, guildID.String(), vol, ctxURI, trkURI, posMs, wasPlaying)
+						dbCancel()
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -1412,10 +1439,27 @@ func (b *Bot) attachSessionHooks(guildID snowflake.ID, spSess spotify.Session, t
 	if spSess == nil {
 		return
 	}
-	if tracker != nil {
-		if pts, ok := spSess.(positionTickSource); ok {
-			pts.OnPositionTick(tracker.OnPositionTick)
-		}
+	if pts, ok := spSess.(positionTickSource); ok {
+		pts.OnPositionTick(func(tick spotify.PositionTick) {
+			if b.shuttingDown.Load() {
+				return
+			}
+			if !tick.Paused && !tick.Loading && tick.PositionMs > 0 {
+				if ps, ok := b.store.(positionStore); ok && ps != nil {
+					if _, active := b.sessions.GetByGuild(guildID); active {
+						ctx, cancel := context.WithTimeout(context.Background(), stateDBTimeout)
+						err := ps.UpdatePosition(ctx, guildID.String(), tick.PositionMs)
+						cancel()
+						if err != nil {
+							b.log.Warn("failed updating persisted playback position", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+						}
+					}
+				}
+			}
+			if tracker != nil {
+				tracker.OnPositionTick(tick)
+			}
+		})
 	}
 	spSess.OnStateChange(func(st *spotify.Status) {
 		if b.shuttingDown.Load() || st == nil {

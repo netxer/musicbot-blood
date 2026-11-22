@@ -268,3 +268,49 @@ func TestPlayerAPIClient_ResumePlayback(t *testing.T) {
 		t.Fatalf("unexpected track-only payload: %+v", requests)
 	}
 }
+
+func TestPlayerAPIClient_Seek(t *testing.T) {
+	statusCode := http.StatusNoContent
+	var gotMethod, gotPath, gotPos, gotDev string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok-seek" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotPos = r.URL.Query().Get("position_ms")
+		gotDev = r.URL.Query().Get("device_id")
+		w.WriteHeader(statusCode)
+	}))
+	defer srv.Close()
+
+	c := newPlayerAPIClient(srv.Client())
+	c.apiBaseURL = srv.URL
+	ctx := context.Background()
+
+	if err := c.Seek(ctx, "tok-seek", "dev-9", 98765); err != nil {
+		t.Fatalf("Seek 204 error: %v", err)
+	}
+	if gotMethod != http.MethodPut || gotPath != "/v1/me/player/seek" || gotPos != "98765" || gotDev != "dev-9" {
+		t.Fatalf("unexpected Seek request: method=%s path=%s pos=%s dev=%s", gotMethod, gotPath, gotPos, gotDev)
+	}
+
+	// Negative position clamps to 0.
+	if err := c.Seek(ctx, "tok-seek", "", -50); err != nil {
+		t.Fatalf("Seek clamp error: %v", err)
+	}
+	if gotPos != "0" || gotDev != "" {
+		t.Fatalf("expected clamped pos=0 and empty dev, got pos=%s dev=%s", gotPos, gotDev)
+	}
+
+	if err := c.Seek(ctx, "bad-tok", "dev-9", 1000); !errors.Is(err, ErrAuthExpired) {
+		t.Fatalf("expected ErrAuthExpired on 401, got %v", err)
+	}
+
+	statusCode = http.StatusNotFound
+	if err := c.Seek(ctx, "tok-seek", "dev-9", 1000); !errors.Is(err, errNoActiveDevice) {
+		t.Fatalf("expected errNoActiveDevice on 404, got %v", err)
+	}
+}
