@@ -1,25 +1,32 @@
+# syntax=docker/dockerfile:1
 FROM --platform=linux/amd64 golang:1.26-bookworm AS builder
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+	--mount=type=cache,target=/var/lib/apt,sharing=locked \
+	apt-get update && apt-get install -y --no-install-recommends \
 	gcc \
 	pkg-config \
 	libopus-dev \
-	libopusfile-dev \
-	&& rm -rf /var/lib/apt/lists/*
+	libopusfile-dev
 
 WORKDIR /src
 
 COPY go.mod go.sum* ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod \
+	go mod download
 
 COPY . .
-RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/musicbot ./cmd/musicbot
+RUN --mount=type=cache,target=/go/pkg/mod \
+	--mount=type=cache,target=/root/.cache/go-build \
+	CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/musicbot ./cmd/musicbot
 
 FROM --platform=linux/amd64 debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+	--mount=type=cache,target=/var/lib/apt,sharing=locked \
+	apt-get update && apt-get install -y --no-install-recommends \
 	ca-certificates \
 	curl \
 	gnupg \
@@ -36,8 +43,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	&& curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/google-chrome.deb \
 	&& apt-get install -y --no-install-recommends /tmp/google-chrome.deb \
 	&& rm -f /tmp/google-chrome.deb \
-	&& test -f /opt/google/chrome/WidevineCdm/_platform_specific/linux_x64/libwidevinecdm.so \
-	&& rm -rf /var/lib/apt/lists/*
+	&& test -f /opt/google/chrome/WidevineCdm/_platform_specific/linux_x64/libwidevinecdm.so
 
 RUN useradd -m -u 10001 -s /bin/bash bot \
 	&& mkdir -p /data /tmp/.X11-unix \

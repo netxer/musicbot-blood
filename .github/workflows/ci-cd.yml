@@ -19,10 +19,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Cache native Opus apt packages
+        id: cache-apt
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-opus-debs
+          key: ${{ runner.os }}-apt-opus-v1
+
       - name: Install native Opus dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc pkg-config libopus-dev libopusfile-dev
+          if [ "${{ steps.cache-apt.outputs.cache-hit }}" = "true" ] && compgen -G "$HOME/apt-opus-debs/*.deb" > /dev/null; then
+            sudo dpkg -i "$HOME/apt-opus-debs"/*.deb
+          else
+            mkdir -p "$HOME/apt-opus-debs"
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends -o Dir::Cache::Archives="$HOME/apt-opus-debs" gcc pkg-config libopus-dev libopusfile-dev
+          fi
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -79,5 +91,9 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: |
+            type=gha
+            type=registry,ref=ghcr.io/${{ github.repository }}:buildcache
+          cache-to: |
+            type=gha,mode=max
+            ${{ github.event_name != 'pull_request' && format('type=registry,ref=ghcr.io/{0}:buildcache,mode=max', github.repository) || '' }}
