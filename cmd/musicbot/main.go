@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -20,6 +21,11 @@ func main() {
 }
 
 func run() int {
+	// Reduce Go GC pause frequency on 20 ms real-time audio goroutines unless explicitly overridden.
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(200)
+	}
+
 	cfg, err := config.LoadFromEnv()
 	if err != nil {
 		slog.Error("configuration error", slog.Any("err", err))

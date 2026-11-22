@@ -81,7 +81,7 @@ func startMonitorCapture(sinkName string) (io.ReadCloser, error) {
 		"--format=float32le",
 		"--rate=48000",
 		"--channels=2",
-		"--latency-msec=100",
+		"--latency-msec=150",
 		"--process-time-msec=20",
 		"--device="+sinkName+".monitor",
 	)

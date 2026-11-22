@@ -19,12 +19,12 @@ import (
 const (
 	frameDuration         = 20 * time.Millisecond
 	providerWaitWindow    = 15 * time.Millisecond
-	prebufferFrames       = 15
-	rebufferFrames        = 10
-	prebufferMaxWait      = 400 * time.Millisecond
+	prebufferFrames       = 50
+	rebufferFrames        = 25
+	prebufferMaxWait      = 1200 * time.Millisecond
 	maxClockGap           = 60 * time.Millisecond
-	frameQueueCap         = 120
-	softTrimTarget        = 20
+	frameQueueCap         = 200
+	softTrimTarget        = 55
 	maxOpusPacketBytes    = 4000
 	silenceTailFrames     = 100
 	floatSilenceThreshold = float32(1e-6) // -120 dBFS: gates digital zero and soxr-hq ringout

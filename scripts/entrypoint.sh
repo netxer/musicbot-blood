@@ -55,13 +55,26 @@ for _ in $(seq 1 30); do
   sleep 0.1
 done
 
+rm -rf "${XDG_RUNTIME_DIR}/pulse" "${HOME:-/home/bot}/.config/pulse" 2>/dev/null || true
+mkdir -p "${HOME:-/home/bot}/.config/pulse"
+cat > "${HOME:-/home/bot}/.config/pulse/daemon.conf" <<'EOF'
+default-sample-format = float32le
+default-sample-rate = 48000
+alternate-sample-rate = 44100
+default-fragments = 4
+default-fragment-size-msec = 25
+resample-method = soxr-hq
+high-priority = yes
+realtime-scheduling = no
+EOF
+
 pulseaudio -n \
   --daemonize=no \
   --exit-idle-time=-1 \
   --disallow-exit \
   --resample-method=soxr-hq \
   --realtime=no \
-  --high-priority=no \
+  --high-priority=yes \
   --load="module-native-protocol-unix auth-anonymous=1" \
   --load="module-null-sink sink_name=default_null rate=48000 channels=2 format=float32le" \
   --load="module-always-sink" \

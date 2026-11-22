@@ -514,6 +514,7 @@ func (m *ManagerImpl) StartSession(ctx context.Context, userID, sessionKey strin
 		"--disable-background-timer-throttling",
 		"--disable-backgrounding-occluded-windows",
 		"--disable-renderer-backgrounding",
+		"--audio-buffer-size=4096",
 		"--disable-features=Translate,MediaRouter,CalculateNativeWinOcclusion",
 		"--window-size=800,600",
 		"--user-data-dir=" + profileDir,
@@ -526,6 +527,7 @@ func (m *ManagerImpl) StartSession(ctx context.Context, userID, sessionKey strin
 		os.Environ(),
 		"DISPLAY="+m.cfg.ChromeDisplay,
 		"PULSE_SINK="+sinkName,
+		"PULSE_LATENCY_MSEC=120",
 	)
 	cmd.Stderr = &sess.chromeStderr
 

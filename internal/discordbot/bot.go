@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -129,6 +130,12 @@ func New(cfg *config.Config, spManager spotify.Manager, store SessionStore, log 
 			voice.WithDaveSessionCreateFunc(session.CreateFunc()),
 			voice.WithConnConfigOpts(
 				voice.WithConnAudioSenderCreateFunc(b.createAudioSender),
+				voice.WithUDPConnConfigOpts(
+					voice.WithUDPConnDialer(&net.Dialer{
+						Timeout: 5 * time.Second,
+						Control: voiceUDPSockControl,
+					}),
+				),
 			),
 		),
 		bot.WithEventListenerFunc(b.onGuildReady),

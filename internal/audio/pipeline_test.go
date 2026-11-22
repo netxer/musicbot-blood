@@ -185,7 +185,7 @@ func TestPipeline48k_DirectEncodeAndSilenceGate(t *testing.T) {
 	}
 	for i := range 2 {
 		var frame []byte
-		deadline := time.Now().Add(1500 * time.Millisecond)
+		deadline := time.Now().Add(2500 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			var err error
 			frame, err = provider.ProvideOpusFrame()
@@ -232,7 +232,7 @@ func TestPipeline48k_DirectEncodeAndSilenceGate(t *testing.T) {
 	if _, err := pw.Write(buildTestPCMBlock48k(-4321)); err != nil {
 		t.Fatalf("write resumed audio: %v", err)
 	}
-	deadline := time.Now().Add(1500 * time.Millisecond)
+	deadline := time.Now().Add(2500 * time.Millisecond)
 	var resumed []byte
 	for time.Now().Before(deadline) {
 		f, err := provider.ProvideOpusFrame()
@@ -320,7 +320,7 @@ func TestPipeline48kFloat32_DecodeEncodeAndClose(t *testing.T) {
 
 	for i, want := range wantSamples {
 		var frame []byte
-		deadline := time.Now().Add(1500 * time.Millisecond)
+		deadline := time.Now().Add(2500 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			var err error
 			frame, err = provider.ProvideOpusFrame()
@@ -682,7 +682,7 @@ func TestPipeline48kFloat32_NoFalseMidPlaybackTimeouts(t *testing.T) {
 	received := 0
 	midPlaybackNilFrames := 0
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	for received < totalFrames && time.Now().Before(deadline) {
 		f, active, err := sp.ProvideOpusFrameState()
 		if err != nil {

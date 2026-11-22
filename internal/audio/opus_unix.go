@@ -25,6 +25,10 @@ static int opus_enc_set_max_bandwidth(OpusEncoder *st, opus_int32 bw) {
 static int opus_enc_set_signal(OpusEncoder *st, opus_int32 signal) {
 	return opus_encoder_ctl(st, OPUS_SET_SIGNAL(signal));
 }
+
+static int opus_enc_set_packet_loss_perc(OpusEncoder *st, opus_int32 perc) {
+	return opus_encoder_ctl(st, OPUS_SET_PACKET_LOSS_PERC(perc));
+}
 */
 import "C"
 
@@ -77,9 +81,13 @@ func newOpusEncoder() (opusEncoder, error) {
 		_ = enc.Close()
 		return nil, fmt.Errorf("set opus bitrate: %s (%d)", opusErrorString(res), int(res))
 	}
-	if res := C.opus_enc_set_inband_fec(enc.ptr, 0); res != C.OPUS_OK {
+	if res := C.opus_enc_set_inband_fec(enc.ptr, 1); res != C.OPUS_OK {
 		_ = enc.Close()
 		return nil, fmt.Errorf("set opus in-band FEC: %s (%d)", opusErrorString(res), int(res))
+	}
+	if res := C.opus_enc_set_packet_loss_perc(enc.ptr, 5); res != C.OPUS_OK {
+		_ = enc.Close()
+		return nil, fmt.Errorf("set opus packet loss perc: %s (%d)", opusErrorString(res), int(res))
 	}
 	if res := C.opus_enc_set_complexity(enc.ptr, C.opus_int32(opusComplexity)); res != C.OPUS_OK {
 		_ = enc.Close()
