@@ -76,6 +76,9 @@ func New(cfg *config.Config, spManager spotify.Manager, log *slog.Logger) (*Bot,
 		),
 		bot.WithVoiceManagerConfigOpts(
 			voice.WithDaveSessionCreateFunc(session.CreateFunc()),
+			voice.WithConnConfigOpts(
+				voice.WithConnAudioSenderCreateFunc(newMonotonicAudioSender),
+			),
 		),
 		bot.WithEventListenerFunc(b.onApplicationCommand),
 		bot.WithEventListenerFunc(b.onVoiceStateUpdate),

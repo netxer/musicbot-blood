@@ -36,7 +36,9 @@ func TestOAuthClient_AuthorizeURL(t *testing.T) {
 }
 
 func TestOAuthClient_ExchangeAndRefresh(t *testing.T) {
-	product := "premium"
+	includeProduct := false
+	product := ""
+	displayName := "Alice"
 	rotateRefresh := false
 	failInvalidGrant := false
 
@@ -84,11 +86,14 @@ func TestOAuthClient_ExchangeAndRefresh(t *testing.T) {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]string{
+			resp := map[string]string{
 				"id":           "sp-user-1",
-				"display_name": "Alice",
-				"product":      product,
-			})
+				"display_name": displayName,
+			}
+			if includeProduct {
+				resp["product"] = product
+			}
+			_ = json.NewEncoder(w).Encode(resp)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -101,20 +106,37 @@ func TestOAuthClient_ExchangeAndRefresh(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Free account must fail with ErrPremiumRequired.
-	product = "free"
-	if _, err := c.ExchangeCode(ctx, "auth-code"); !errors.Is(err, ErrPremiumRequired) {
-		t.Fatalf("expected ErrPremiumRequired for free account, got %v", err)
-	}
-
-	// Premium account succeeds.
-	product = "premium"
+	// /v1/me omitting `product` (Feb 2026 Development Mode behavior) succeeds.
+	includeProduct = false
+	displayName = "Alice"
 	tok, err := c.ExchangeCode(ctx, "auth-code")
 	if err != nil {
-		t.Fatalf("ExchangeCode error: %v", err)
+		t.Fatalf("ExchangeCode without product field error: %v", err)
 	}
 	if tok.AccessToken != "access-1" || tok.RefreshToken != "refresh-1" || tok.DisplayName != "Alice" || tok.SpotifyUserID != "sp-user-1" {
-		t.Fatalf("unexpected UserTokens: %+v", tok)
+		t.Fatalf("unexpected UserTokens without product: %+v", tok)
+	}
+
+	// Non-premium `product` also succeeds during OAuth (Web Playback SDK enforces Premium via account_error).
+	includeProduct = true
+	product = "free"
+	freeTok, err := c.ExchangeCode(ctx, "auth-code")
+	if err != nil {
+		t.Fatalf("ExchangeCode for non-premium product error: %v", err)
+	}
+	if freeTok.AccessToken != "access-1" || freeTok.RefreshToken != "refresh-1" || freeTok.DisplayName != "Alice" || freeTok.SpotifyUserID != "sp-user-1" {
+		t.Fatalf("unexpected UserTokens for non-premium product: %+v", freeTok)
+	}
+
+	// Blank display_name falls back to SpotifyUserID.
+	includeProduct = false
+	displayName = "   "
+	fallbackTok, err := c.ExchangeCode(ctx, "auth-code")
+	if err != nil {
+		t.Fatalf("ExchangeCode with blank display_name error: %v", err)
+	}
+	if fallbackTok.DisplayName != "sp-user-1" || fallbackTok.SpotifyUserID != "sp-user-1" {
+		t.Fatalf("expected DisplayName fallback to sp-user-1, got %+v", fallbackTok)
 	}
 
 	// Refresh preserves existing refresh token when omitted.
@@ -122,7 +144,7 @@ func TestOAuthClient_ExchangeAndRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RefreshToken error: %v", err)
 	}
-	if refreshed.AccessToken != "access-2" || refreshed.RefreshToken != "refresh-1" {
+	if refreshed.AccessToken != "access-2" || refreshed.RefreshToken != "refresh-1" || refreshed.DisplayName != "Alice" || refreshed.SpotifyUserID != "sp-user-1" {
 		t.Fatalf("unexpected refreshed tokens without rotation: %+v", refreshed)
 	}
 

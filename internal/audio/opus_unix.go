@@ -2,22 +2,169 @@
 
 package audio
 
-import (
-	"fmt"
+/*
+#cgo pkg-config: opus
+#include <opus.h>
 
-	"gopkg.in/hraban/opus.v2"
+static int opus_enc_set_bitrate(OpusEncoder *st, opus_int32 bitrate) {
+	return opus_encoder_ctl(st, OPUS_SET_BITRATE(bitrate));
+}
+
+static int opus_enc_set_inband_fec(OpusEncoder *st, opus_int32 fec) {
+	return opus_encoder_ctl(st, OPUS_SET_INBAND_FEC(fec));
+}
+
+static int opus_enc_set_complexity(OpusEncoder *st, opus_int32 complexity) {
+	return opus_encoder_ctl(st, OPUS_SET_COMPLEXITY(complexity));
+}
+
+static int opus_enc_set_max_bandwidth(OpusEncoder *st, opus_int32 bw) {
+	return opus_encoder_ctl(st, OPUS_SET_MAX_BANDWIDTH(bw));
+}
+
+static int opus_enc_set_signal(OpusEncoder *st, opus_int32 signal) {
+	return opus_encoder_ctl(st, OPUS_SET_SIGNAL(signal));
+}
+*/
+import "C"
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
+	"unsafe"
 )
 
-func newOpusEncoder() (FrameEncoder, error) {
-	enc, err := opus.NewEncoder(OutputSampleRate, Channels, opus.AppAudio)
-	if err != nil {
-		return nil, fmt.Errorf("init opus encoder: %w", err)
+const (
+	opusBitrate    = 256000
+	opusComplexity = 10
+)
+
+type cgoOpusEncoder struct {
+	mu       sync.Mutex
+	ptr      *C.OpusEncoder
+	channels int
+}
+
+func opusErrorString(code C.int) string {
+	return C.GoString(C.opus_strerror(code))
+}
+
+func newOpusEncoder() (opusEncoder, error) {
+	var errCode C.int
+	ptr := C.opus_encoder_create(
+		C.opus_int32(OutputSampleRate),
+		C.int(Channels),
+		C.OPUS_APPLICATION_AUDIO,
+		&errCode,
+	)
+	if errCode != C.OPUS_OK || ptr == nil {
+		return nil, fmt.Errorf("init opus encoder: %s (%d)", opusErrorString(errCode), int(errCode))
 	}
-	if err := enc.SetBitrate(128000); err != nil {
-		return nil, fmt.Errorf("set opus bitrate: %w", err)
+
+	enc := &cgoOpusEncoder{
+		ptr:      ptr,
+		channels: Channels,
 	}
-	if err := enc.SetInBandFEC(true); err != nil {
-		return nil, fmt.Errorf("set opus in-band FEC: %w", err)
+	runtime.SetFinalizer(enc, func(e *cgoOpusEncoder) {
+		_ = e.Close()
+	})
+
+	if res := C.opus_enc_set_bitrate(enc.ptr, C.opus_int32(opusBitrate)); res != C.OPUS_OK {
+		_ = enc.Close()
+		return nil, fmt.Errorf("set opus bitrate: %s (%d)", opusErrorString(res), int(res))
 	}
+	if res := C.opus_enc_set_inband_fec(enc.ptr, 0); res != C.OPUS_OK {
+		_ = enc.Close()
+		return nil, fmt.Errorf("set opus in-band FEC: %s (%d)", opusErrorString(res), int(res))
+	}
+	if res := C.opus_enc_set_complexity(enc.ptr, C.opus_int32(opusComplexity)); res != C.OPUS_OK {
+		_ = enc.Close()
+		return nil, fmt.Errorf("set opus complexity: %s (%d)", opusErrorString(res), int(res))
+	}
+	if res := C.opus_enc_set_max_bandwidth(enc.ptr, C.OPUS_BANDWIDTH_FULLBAND); res != C.OPUS_OK {
+		_ = enc.Close()
+		return nil, fmt.Errorf("set opus max bandwidth: %s (%d)", opusErrorString(res), int(res))
+	}
+	if res := C.opus_enc_set_signal(enc.ptr, C.OPUS_SIGNAL_MUSIC); res != C.OPUS_OK {
+		_ = enc.Close()
+		return nil, fmt.Errorf("set opus signal mode: %s (%d)", opusErrorString(res), int(res))
+	}
+
 	return enc, nil
+}
+
+func (e *cgoOpusEncoder) Encode(pcm []int16, data []byte) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.ptr == nil {
+		return 0, errors.New("opus encoder closed")
+	}
+	if len(pcm) == 0 {
+		return 0, errors.New("opus: no PCM data supplied")
+	}
+	if len(data) == 0 {
+		return 0, errors.New("opus: no output buffer supplied")
+	}
+	if len(pcm)%e.channels != 0 {
+		return 0, fmt.Errorf("opus: PCM length %d is not a multiple of %d channels", len(pcm), e.channels)
+	}
+
+	frameSize := len(pcm) / e.channels
+	n := C.opus_encode(
+		e.ptr,
+		(*C.opus_int16)(unsafe.Pointer(&pcm[0])),
+		C.int(frameSize),
+		(*C.uchar)(unsafe.Pointer(&data[0])),
+		C.opus_int32(len(data)),
+	)
+	if n < 0 {
+		return 0, fmt.Errorf("opus encode: %s (%d)", opusErrorString(C.int(n)), int(n))
+	}
+	return int(n), nil
+}
+
+func (e *cgoOpusEncoder) EncodeFloat32(pcm []float32, data []byte) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.ptr == nil {
+		return 0, errors.New("opus encoder closed")
+	}
+	if len(pcm) == 0 {
+		return 0, errors.New("opus: no PCM data supplied")
+	}
+	if len(data) == 0 {
+		return 0, errors.New("opus: no output buffer supplied")
+	}
+	if len(pcm)%e.channels != 0 {
+		return 0, fmt.Errorf("opus: PCM length %d is not a multiple of %d channels", len(pcm), e.channels)
+	}
+
+	frameSize := len(pcm) / e.channels
+	n := C.opus_encode_float(
+		e.ptr,
+		(*C.float)(unsafe.Pointer(&pcm[0])),
+		C.int(frameSize),
+		(*C.uchar)(unsafe.Pointer(&data[0])),
+		C.opus_int32(len(data)),
+	)
+	if n < 0 {
+		return 0, fmt.Errorf("opus encode float32: %s (%d)", opusErrorString(C.int(n)), int(n))
+	}
+	return int(n), nil
+}
+
+func (e *cgoOpusEncoder) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.ptr != nil {
+		C.opus_encoder_destroy(e.ptr)
+		e.ptr = nil
+		runtime.SetFinalizer(e, nil)
+	}
+	return nil
 }

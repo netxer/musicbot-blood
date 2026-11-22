@@ -59,8 +59,11 @@ pulseaudio -n \
   --daemonize=no \
   --exit-idle-time=-1 \
   --disallow-exit \
+  --resample-method=soxr-hq \
+  --realtime=no \
+  --high-priority=no \
   --load="module-native-protocol-unix auth-anonymous=1" \
-  --load="module-null-sink sink_name=default_null rate=48000 channels=2 format=s16le" \
+  --load="module-null-sink sink_name=default_null rate=48000 channels=2 format=float32le" \
   --load="module-always-sink" \
   --log-target=stderr \
   --log-level=warning &

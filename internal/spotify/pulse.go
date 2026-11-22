@@ -24,7 +24,7 @@ func createNullSink(ctx context.Context, sinkName string) (int, error) {
 		"sink_name="+sinkName,
 		"rate=48000",
 		"channels=2",
-		"format=s16le",
+		"format=float32le",
 	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -78,10 +78,10 @@ func startMonitorCapture(sinkName string) (io.ReadCloser, error) {
 	cmd := exec.Command(
 		"parec",
 		"--raw",
-		"--format=s16le",
+		"--format=float32le",
 		"--rate=48000",
 		"--channels=2",
-		"--latency-msec=20",
+		"--latency-msec=40",
 		"--process-time-msec=10",
 		"--device="+sinkName+".monitor",
 	)

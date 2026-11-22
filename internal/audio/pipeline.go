@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -15,12 +16,26 @@ import (
 )
 
 const (
-	frameDuration      = 20 * time.Millisecond
-	providerWaitWindow = 15 * time.Millisecond
-	maxClockGap        = 60 * time.Millisecond
-	frameQueueCap      = 6
-	maxOpusPacketBytes = 4000
-	silenceTailFrames  = 5
+	frameDuration         = 20 * time.Millisecond
+	providerWaitWindow    = 15 * time.Millisecond
+	activeWaitWindow      = 15 * time.Millisecond
+	prebufferFrames       = 3
+	prebufferMaxWait      = 100 * time.Millisecond
+	maxClockGap           = 60 * time.Millisecond
+	frameQueueCap         = 24
+	softTrimTarget        = 6
+	maxOpusPacketBytes    = 4000
+	silenceTailFrames     = 5
+	floatSilenceThreshold = float32(1e-6) // -120 dBFS: gates digital zero and soxr-hq ringout
+	warnLogInterval       = 2 * time.Second
+)
+
+type pcmMode uint8
+
+const (
+	pcmMode44kInt16 pcmMode = iota
+	pcmMode48kInt16
+	pcmMode48kFloat32
 )
 
 // FrameEncoder encodes 960 stereo frames (1920 int16 samples) of 48 kHz PCM into Opus.
@@ -28,19 +43,173 @@ type FrameEncoder interface {
 	Encode(pcm []int16, data []byte) (int, error)
 }
 
-// Pipeline reads raw stereo s16le PCM (either 44.1 kHz from a FIFO or 48 kHz from PulseAudio),
+// Float32FrameEncoder encodes 960 stereo frames (1920 float32 samples) of 48 kHz PCM into Opus.
+type Float32FrameEncoder interface {
+	EncodeFloat32(pcm []float32, data []byte) (int, error)
+}
+
+type opusEncoder interface {
+	FrameEncoder
+	Float32FrameEncoder
+}
+
+type frameQueue struct {
+	mu              sync.Mutex
+	buf             [frameQueueCap][]byte
+	head            int
+	count           int
+	prebufferTarget int
+	prebuffering    bool
+	prebufferSince  time.Time
+	streamActive    bool
+	notify          chan struct{}
+}
+
+func newFrameQueue(prebufferTarget int) frameQueue {
+	return frameQueue{
+		prebufferTarget: prebufferTarget,
+		prebuffering:    prebufferTarget > 0,
+		notify:          make(chan struct{}, 1),
+	}
+}
+
+func (q *frameQueue) signal() {
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (q *frameQueue) reset() {
+	q.mu.Lock()
+	for i := range q.buf {
+		q.buf[i] = nil
+	}
+	q.head = 0
+	q.count = 0
+	q.streamActive = false
+	q.prebuffering = q.prebufferTarget > 0
+	q.prebufferSince = time.Time{}
+	q.mu.Unlock()
+}
+
+func (q *frameQueue) push(frame []byte) (dropped int, queueLen int) {
+	q.mu.Lock()
+	q.streamActive = true
+
+	if q.count >= frameQueueCap {
+		// Soft-trim oldest frames to restore bounded playout latency on sustained consumer stall.
+		keep := softTrimTarget - 1
+		if keep < 0 {
+			keep = 0
+		}
+		dropCount := q.count - keep
+		for range dropCount {
+			q.buf[q.head] = nil
+			q.head = (q.head + 1) % frameQueueCap
+		}
+		q.count -= dropCount
+		dropped = dropCount
+	}
+
+	tail := (q.head + q.count) % frameQueueCap
+	q.buf[tail] = frame
+	q.count++
+
+	if q.prebuffering {
+		if q.prebufferSince.IsZero() {
+			q.prebufferSince = time.Now()
+		}
+		if q.count >= q.prebufferTarget {
+			q.prebuffering = false
+			q.prebufferSince = time.Time{}
+		}
+	}
+
+	ready := !q.prebuffering && q.count > 0
+	queueLen = q.count
+	q.mu.Unlock()
+
+	if ready {
+		q.signal()
+	}
+	return dropped, queueLen
+}
+
+func (q *frameQueue) markIdle() {
+	q.mu.Lock()
+	changed := q.streamActive
+	q.streamActive = false
+	shouldSignal := changed
+
+	if q.count == 0 {
+		q.prebuffering = q.prebufferTarget > 0
+		q.prebufferSince = time.Time{}
+	} else if q.prebuffering {
+		// Flush any remaining short-burst frames immediately on idle/EOF.
+		q.prebuffering = false
+		q.prebufferSince = time.Time{}
+		shouldSignal = true
+	}
+	q.mu.Unlock()
+
+	if shouldSignal {
+		q.signal()
+	}
+}
+
+func (q *frameQueue) pop(now time.Time) (frame []byte, active bool, prebuffering bool, prebufRem time.Duration) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if q.count == 0 {
+		if !q.streamActive {
+			q.prebuffering = q.prebufferTarget > 0
+			q.prebufferSince = time.Time{}
+		}
+		return nil, q.streamActive, q.prebuffering, 0
+	}
+
+	if q.prebuffering {
+		elapsed := now.Sub(q.prebufferSince)
+		if elapsed < prebufferMaxWait {
+			return nil, q.streamActive, true, prebufferMaxWait - elapsed
+		}
+		q.prebuffering = false
+		q.prebufferSince = time.Time{}
+	}
+
+	frame = q.buf[q.head]
+	q.buf[q.head] = nil
+	q.head = (q.head + 1) % frameQueueCap
+	q.count--
+
+	if q.count == 0 && !q.streamActive {
+		q.prebuffering = q.prebufferTarget > 0
+		q.prebufferSince = time.Time{}
+	}
+	return frame, true, false, 0
+}
+
+// Pipeline reads raw stereo PCM (44.1 kHz s16le from a FIFO, or 48 kHz s16le/float32le from PulseAudio),
 // encodes Opus packets, and serves the active Discord voice provider.
 type Pipeline struct {
-	reader      io.ReadCloser
-	fifoPath    string
-	encoder     FrameEncoder
-	log         *slog.Logger
-	direct48k   bool
-	silenceGate bool
+	reader       io.ReadCloser
+	fifoPath     string
+	encoder      FrameEncoder
+	floatEncoder Float32FrameEncoder
+	log          *slog.Logger
+	mode         pcmMode
+	silenceGate  bool
 
-	framesCh  chan []byte
+	queue     frameQueue
 	nextGen   atomic.Uint64
 	activeGen atomic.Uint64
+
+	droppedFrames     atomic.Uint64
+	underruns         atomic.Uint64
+	lastDropLogNs     atomic.Int64
+	lastUnderrunLogNs atomic.Int64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -83,40 +252,76 @@ func NewPipeline48k(r io.ReadCloser, log *slog.Logger) (*Pipeline, error) {
 	return newPipelineWithIO48k(r, enc, log), nil
 }
 
+// NewPipeline48kFloat32 initializes libopus and reads pre-paced 48 kHz stereo float32le PCM with silence gating.
+func NewPipeline48kFloat32(r io.ReadCloser, log *slog.Logger) (*Pipeline, error) {
+	if log == nil {
+		log = slog.Default()
+	}
+	enc, err := newOpusEncoder()
+	if err != nil {
+		_ = r.Close()
+		return nil, err
+	}
+	return newPipelineWithIO48kFloat32(r, enc, log), nil
+}
+
 func newPipelineWithIO(r io.ReadCloser, enc FrameEncoder, log *slog.Logger) *Pipeline {
-	return newPipelineConfigured(r, enc, log, false, false)
+	return newPipelineConfigured(r, enc, nil, log, pcmMode44kInt16, false, 0)
 }
 
 func newPipelineWithIO48k(r io.ReadCloser, enc FrameEncoder, log *slog.Logger) *Pipeline {
-	return newPipelineConfigured(r, enc, log, true, true)
+	return newPipelineConfigured(r, enc, nil, log, pcmMode48kInt16, true, prebufferFrames)
 }
 
-func newPipelineConfigured(r io.ReadCloser, enc FrameEncoder, log *slog.Logger, direct48k, silenceGate bool) *Pipeline {
+func newPipelineWithIO48kFloat32(r io.ReadCloser, enc Float32FrameEncoder, log *slog.Logger) *Pipeline {
+	return newPipelineConfigured(r, nil, enc, log, pcmMode48kFloat32, true, prebufferFrames)
+}
+
+func newPipelineConfigured(
+	r io.ReadCloser,
+	enc FrameEncoder,
+	floatEnc Float32FrameEncoder,
+	log *slog.Logger,
+	mode pcmMode,
+	silenceGate bool,
+	prebufferTarget int,
+) *Pipeline {
 	if log == nil {
 		log = slog.Default()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Pipeline{
-		reader:      r,
-		encoder:     enc,
-		log:         log,
-		direct48k:   direct48k,
-		silenceGate: silenceGate,
-		framesCh:    make(chan []byte, frameQueueCap),
-		ctx:         ctx,
-		cancel:      cancel,
+		reader:       r,
+		encoder:      enc,
+		floatEncoder: floatEnc,
+		log:          log,
+		mode:         mode,
+		silenceGate:  silenceGate,
+		queue:        newFrameQueue(prebufferTarget),
+		ctx:          ctx,
+		cancel:       cancel,
 	}
 	p.wg.Add(1)
 	go p.readLoop()
 	return p
 }
 
+// DroppedFrames returns the total number of Opus frames dropped due to queue overflow.
+func (p *Pipeline) DroppedFrames() uint64 {
+	return p.droppedFrames.Load()
+}
+
+// Underruns returns the total number of times active playback had no frame ready within the wait window.
+func (p *Pipeline) Underruns() uint64 {
+	return p.underruns.Load()
+}
+
 // NewFrameProvider returns a fresh OpusFrameProvider attached to this pipeline.
 // Any previously issued provider becomes detached from receiving future frames.
 func (p *Pipeline) NewFrameProvider() voice.OpusFrameProvider {
 	gen := p.nextGen.Add(1)
+	p.queue.reset()
 	p.activeGen.Store(gen)
-	p.drainFrames()
 	return &frameProvider{
 		pipeline: p,
 		gen:      gen,
@@ -124,13 +329,29 @@ func (p *Pipeline) NewFrameProvider() voice.OpusFrameProvider {
 	}
 }
 
-// Close stops the audio pipeline, closes its reader, and removes the FIFO if owned.
+// Close stops the audio pipeline, closes its reader and encoder, and removes the FIFO if owned.
 func (p *Pipeline) Close() error {
 	var closeErr error
 	p.closeOnce.Do(func() {
 		p.cancel()
 		closeErr = p.reader.Close()
 		p.wg.Wait()
+
+		closedEnc := false
+		if closer, ok := p.encoder.(io.Closer); ok {
+			closedEnc = true
+			if err := closer.Close(); err != nil && closeErr == nil {
+				closeErr = err
+			}
+		}
+		if !closedEnc {
+			if closer, ok := p.floatEncoder.(io.Closer); ok {
+				if err := closer.Close(); err != nil && closeErr == nil {
+					closeErr = err
+				}
+			}
+		}
+
 		if p.fifoPath != "" {
 			if err := os.Remove(p.fifoPath); err != nil && !os.IsNotExist(err) && closeErr == nil {
 				closeErr = err
@@ -140,42 +361,92 @@ func (p *Pipeline) Close() error {
 	return closeErr
 }
 
-func (p *Pipeline) drainFrames() {
-	for {
-		select {
-		case <-p.framesCh:
-		default:
-			return
+func (p *Pipeline) enqueueFrame(frame []byte) {
+	dropped, queueLen := p.queue.push(frame)
+	if dropped > 0 {
+		total := p.droppedFrames.Add(uint64(dropped))
+		if shouldLogThrottled(&p.lastDropLogNs, warnLogInterval) {
+			p.log.Warn(
+				"audio pipeline frame queue overflow; trimmed stale frames",
+				slog.Int("dropped_now", dropped),
+				slog.Uint64("dropped_total", total),
+				slog.Int("queue_len", queueLen),
+				slog.Int("queue_cap", frameQueueCap),
+			)
 		}
 	}
 }
 
-func (p *Pipeline) enqueueFrame(frame []byte) {
-	select {
-	case p.framesCh <- frame:
-		return
-	default:
+func (p *Pipeline) recordUnderrun() {
+	total := p.underruns.Add(1)
+	if shouldLogThrottled(&p.lastUnderrunLogNs, warnLogInterval) {
+		p.log.Warn(
+			"audio pipeline playback underrun",
+			slog.Uint64("underruns_total", total),
+		)
 	}
+}
 
-	// Queue is full (consumer lagging or temporarily stalled): drop oldest frame to bound latency.
-	select {
-	case <-p.framesCh:
-	default:
+func shouldLogThrottled(lastNs *atomic.Int64, interval time.Duration) bool {
+	now := time.Now().UnixNano()
+	prev := lastNs.Load()
+	if prev != 0 && now-prev < interval.Nanoseconds() {
+		return false
 	}
-	select {
-	case p.framesCh <- frame:
-	default:
-	}
+	return lastNs.CompareAndSwap(prev, now)
 }
 
 func (p *Pipeline) readLoop() {
 	defer p.wg.Done()
+	defer p.queue.markIdle()
 
-	if p.direct48k {
+	switch p.mode {
+	case pcmMode48kFloat32:
+		p.readLoop48kFloat32()
+	case pcmMode48kInt16:
 		p.readLoop48k()
-		return
+	default:
+		p.readLoop44k()
 	}
-	p.readLoop44k()
+}
+
+func (p *Pipeline) readLoop48kFloat32() {
+	pcmBytes := make([]byte, OutputFloat32BytesPer20ms)
+	outPCM := make([]float32, OutputSamplesPer20ms)
+	opusBuf := make([]byte, maxOpusPacketBytes)
+	silentFrames := silenceTailFrames
+	wasIdle := true
+
+	for {
+		if _, err := io.ReadFull(p.reader, pcmBytes); err != nil {
+			if p.isExpectedReadStop(err) {
+				return
+			}
+			p.log.Error("audio pipeline read error", slog.Any("err", err))
+			return
+		}
+
+		decodePCMFloat32(outPCM, pcmBytes)
+		if p.silenceGate {
+			if !isSilentPCMFloat32(outPCM) {
+				silentFrames = 0
+				wasIdle = false
+			} else if silentFrames < silenceTailFrames {
+				silentFrames++
+				wasIdle = false
+			} else {
+				if !wasIdle {
+					p.queue.markIdle()
+					wasIdle = true
+				}
+				continue
+			}
+		}
+
+		if p.activeGen.Load() != 0 {
+			p.encodeAndEnqueueFloat32(outPCM, opusBuf)
+		}
+	}
 }
 
 func (p *Pipeline) readLoop48k() {
@@ -183,6 +454,7 @@ func (p *Pipeline) readLoop48k() {
 	outPCM := make([]int16, OutputSamplesPer20ms)
 	opusBuf := make([]byte, maxOpusPacketBytes)
 	silentFrames := silenceTailFrames
+	wasIdle := true
 
 	for {
 		if _, err := io.ReadFull(p.reader, pcmBytes); err != nil {
@@ -197,9 +469,15 @@ func (p *Pipeline) readLoop48k() {
 		if p.silenceGate {
 			if !isSilentPCM(outPCM) {
 				silentFrames = 0
+				wasIdle = false
 			} else if silentFrames < silenceTailFrames {
 				silentFrames++
+				wasIdle = false
 			} else {
+				if !wasIdle {
+					p.queue.markIdle()
+					wasIdle = true
+				}
 				continue
 			}
 		}
@@ -219,12 +497,7 @@ func (p *Pipeline) readLoop44k() {
 
 	var nextTick time.Time
 	sleepTimer := time.NewTimer(frameDuration)
-	if !sleepTimer.Stop() {
-		select {
-		case <-sleepTimer.C:
-		default:
-		}
-	}
+	sleepTimer.Stop()
 	defer sleepTimer.Stop()
 
 	for {
@@ -284,15 +557,43 @@ func (p *Pipeline) encodeAndEnqueue(outPCM []int16, opusBuf []byte) {
 	}
 }
 
+func (p *Pipeline) encodeAndEnqueueFloat32(outPCM []float32, opusBuf []byte) {
+	n, err := p.floatEncoder.EncodeFloat32(outPCM, opusBuf)
+	if err != nil {
+		p.log.Error("opus encode float32 error", slog.Any("err", err))
+		return
+	}
+	if n > 0 {
+		pkt := make([]byte, n)
+		copy(pkt, opusBuf[:n])
+		p.enqueueFrame(pkt)
+	}
+}
+
 func decodePCM16(dst []int16, src []byte) {
 	for i := range dst {
 		dst[i] = int16(binary.LittleEndian.Uint16(src[i*2:]))
 	}
 }
 
+func decodePCMFloat32(dst []float32, src []byte) {
+	for i := range dst {
+		dst[i] = math.Float32frombits(binary.LittleEndian.Uint32(src[i*4:]))
+	}
+}
+
 func isSilentPCM(samples []int16) bool {
 	for _, s := range samples {
 		if s != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isSilentPCMFloat32(samples []float32) bool {
+	for _, s := range samples {
+		if s > floatSilenceThreshold || s < -floatSilenceThreshold {
 			return false
 		}
 	}
@@ -307,33 +608,105 @@ type frameProvider struct {
 	timer     *time.Timer
 }
 
+// ProvideOpusFrame implements voice.OpusFrameProvider.
 func (fp *frameProvider) ProvideOpusFrame() ([]byte, error) {
+	frame, _, err := fp.provideFrame(true)
+	return frame, err
+}
+
+// ProvideOpusFrameState returns the next encoded Opus frame alongside whether playback
+// is currently active (true = active stream / transient underrun if frame is nil;
+// false = genuinely idle / silence-gated / prebuffering), and any terminal error.
+func (fp *frameProvider) ProvideOpusFrameState() ([]byte, bool, error) {
+	return fp.provideFrame(false)
+}
+
+func (fp *frameProvider) provideFrame(waitWhenIdle bool) ([]byte, bool, error) {
 	select {
 	case <-fp.closed:
-		return nil, io.EOF
+		return nil, false, io.EOF
 	default:
 	}
-
-	if fp.timer == nil {
-		fp.timer = time.NewTimer(providerWaitWindow)
-	} else {
-		if !fp.timer.Stop() {
-			select {
-			case <-fp.timer.C:
-			default:
-			}
-		}
-		fp.timer.Reset(providerWaitWindow)
+	if fp.pipeline.activeGen.Load() != fp.gen {
+		return nil, false, io.EOF
 	}
 
-	select {
-	case <-fp.closed:
-		return nil, io.EOF
-	case frame := <-fp.pipeline.framesCh:
-		return frame, nil
-	case <-fp.timer.C:
-		// Returning nil, nil signals silence to DisGo's audio sender without closing the voice stream.
-		return nil, nil
+	frame, active, prebuffering, prebufRem := fp.pipeline.queue.pop(time.Now())
+	if frame != nil {
+		return frame, true, nil
+	}
+	if !waitWhenIdle && (!active || prebuffering) {
+		return nil, false, nil
+	}
+
+	timeout := providerWaitWindow
+	if active && !prebuffering {
+		timeout = activeWaitWindow
+	} else if prebuffering && prebufRem > 0 && prebufRem < timeout {
+		timeout = prebufRem
+	}
+
+	deadline := time.Now().Add(timeout)
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			frame, active, prebuffering, _ = fp.pipeline.queue.pop(time.Now())
+			if frame != nil {
+				return frame, true, nil
+			}
+			if active && !prebuffering {
+				fp.pipeline.recordUnderrun()
+				return nil, true, nil
+			}
+			return nil, false, nil
+		}
+
+		fp.resetTimer(rem)
+		select {
+		case <-fp.closed:
+			fp.stopTimer()
+			return nil, false, io.EOF
+		case <-fp.pipeline.queue.notify:
+			fp.stopTimer()
+			if fp.pipeline.activeGen.Load() != fp.gen {
+				return nil, false, io.EOF
+			}
+			frame, active, prebuffering, _ = fp.pipeline.queue.pop(time.Now())
+			if frame != nil {
+				return frame, true, nil
+			}
+			if !waitWhenIdle && (!active || prebuffering) {
+				return nil, false, nil
+			}
+		case <-fp.timer.C:
+			if fp.pipeline.activeGen.Load() != fp.gen {
+				return nil, false, io.EOF
+			}
+			frame, active, prebuffering, _ = fp.pipeline.queue.pop(time.Now())
+			if frame != nil {
+				return frame, true, nil
+			}
+			if active && !prebuffering {
+				fp.pipeline.recordUnderrun()
+				return nil, true, nil
+			}
+			return nil, false, nil
+		}
+	}
+}
+
+func (fp *frameProvider) resetTimer(d time.Duration) {
+	if fp.timer == nil {
+		fp.timer = time.NewTimer(d)
+		return
+	}
+	fp.timer.Stop()
+	fp.timer.Reset(d)
+}
+
+func (fp *frameProvider) stopTimer() {
+	if fp.timer != nil {
+		fp.timer.Stop()
 	}
 }
 

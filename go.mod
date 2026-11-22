@@ -8,7 +8,6 @@ require (
 	github.com/disgoorg/snowflake/v2 v2.0.3
 	github.com/thomas-vilte/dave-go v0.5.1
 	golang.org/x/sys v0.47.0
-	gopkg.in/hraban/opus.v2 v2.0.0-20230925203106-0188a62cb302
 )
 
 require (

@@ -459,7 +459,7 @@ func (m *ManagerImpl) StartSession(ctx context.Context, userID, sessionKey strin
 		return nil, err
 	}
 
-	pipeline, err := audio.NewPipeline48k(capture, userLog)
+	pipeline, err := audio.NewPipeline48kFloat32(capture, userLog)
 	if err != nil {
 		_ = capture.Close()
 		return nil, err

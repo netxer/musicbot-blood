@@ -35,7 +35,6 @@ type oauthTokenResponse struct {
 type spotifyProfile struct {
 	ID          string `json:"id"`
 	DisplayName string `json:"display_name"`
-	Product     string `json:"product"`
 }
 
 type oauthClient struct {
@@ -75,7 +74,10 @@ func (c *oauthClient) AuthorizeURL(state string) string {
 	return c.authorizeURL + "?" + q.Encode()
 }
 
-// ExchangeCode exchanges an authorization code for tokens and verifies Spotify Premium status.
+// ExchangeCode exchanges an authorization code for tokens and fetches the user's Spotify profile.
+// Spotify Premium eligibility is not checked here because Spotify's Feb 2026 Development Mode
+// Web API update omits `product` from GET /v1/me; the Web Playback SDK enforces Premium
+// authoritatively at playback time via `account_error`.
 func (c *oauthClient) ExchangeCode(ctx context.Context, code string) (*UserTokens, error) {
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
@@ -93,9 +95,6 @@ func (c *oauthClient) ExchangeCode(ctx context.Context, code string) (*UserToken
 	profile, err := c.fetchProfile(ctx, tokResp.AccessToken)
 	if err != nil {
 		return nil, err
-	}
-	if !strings.EqualFold(strings.TrimSpace(profile.Product), "premium") {
-		return nil, fmt.Errorf("%w (account product=%q)", ErrPremiumRequired, profile.Product)
 	}
 
 	displayName := strings.TrimSpace(profile.DisplayName)
