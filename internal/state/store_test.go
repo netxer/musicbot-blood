@@ -2,7 +2,10 @@ package state
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -406,5 +409,363 @@ func TestStore_PlayQueueFIFOAndManagement(t *testing.T) {
 	g2Count, err := st2.QueueCount(ctx, "g2")
 	if err != nil || g2Count != 1 {
 		t.Fatalf("QueueCount(g2) = (%d, %v), want (1, nil)", g2Count, err)
+	}
+}
+
+func TestStore_LegacySchemaMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Create an old-schema database missing audio_only, ext_*, and play_queue.sort_order.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open error: %v", err)
+	}
+	const oldSchema = `
+CREATE TABLE active_sessions (
+	guild_id      TEXT PRIMARY KEY,
+	channel_id    TEXT NOT NULL,
+	owner_user_id TEXT NOT NULL,
+	volume        INTEGER NOT NULL DEFAULT 80,
+	context_uri   TEXT NOT NULL DEFAULT '',
+	track_uri     TEXT NOT NULL DEFAULT '',
+	position_ms   INTEGER NOT NULL DEFAULT 0,
+	was_playing   INTEGER NOT NULL DEFAULT 0,
+	updated_at    INTEGER NOT NULL
+);
+CREATE TABLE play_queue (
+	id            INTEGER PRIMARY KEY AUTOINCREMENT,
+	guild_id      TEXT NOT NULL,
+	source        TEXT NOT NULL,
+	url           TEXT NOT NULL,
+	title         TEXT NOT NULL DEFAULT '',
+	artist        TEXT NOT NULL DEFAULT '',
+	duration_ms   INTEGER NOT NULL DEFAULT 0,
+	thumbnail_url TEXT NOT NULL DEFAULT '',
+	requested_by  TEXT NOT NULL DEFAULT '',
+	created_at    INTEGER NOT NULL
+);
+INSERT INTO active_sessions (guild_id, channel_id, owner_user_id, volume, context_uri, track_uri, position_ms, was_playing, updated_at)
+VALUES ('g-old', 'ch-old', 'u-old', 75, 'spotify:playlist:old', 'spotify:track:old', 12345, 1, 1760000000);
+INSERT INTO play_queue (guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at)
+VALUES
+	('g-old', 'youtube', 'https://youtu.be/1', 'First', 'A1', 100000, '', 'u1', 1760000001000),
+	('g-old', 'soundcloud', 'https://soundcloud.com/a/2', 'Second', 'A2', 200000, '', 'u2', 1760000002000);`
+	if _, err := rawDB.Exec(oldSchema); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy schema error: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB error: %v", err)
+	}
+
+	// Open with Store.Open() to run idempotent migrations.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated DB error: %v", err)
+	}
+	ctx := context.Background()
+
+	gotSess, err := st.GetSession(ctx, "g-old")
+	if err != nil || gotSess == nil {
+		t.Fatalf("GetSession(g-old) = (%+v, %v)", gotSess, err)
+	}
+	if gotSess.ChannelID != "ch-old" || gotSess.Volume != 75 || gotSess.PositionMs != 12345 || !gotSess.WasPlaying ||
+		gotSess.AudioOnly || gotSess.ExtSource != "" || gotSess.ExtURL != "" || gotSess.ExtPositionMs != 0 ||
+		gotSess.ExtWasPlaying || gotSess.ExtPaused {
+		t.Fatalf("unexpected migrated session: %+v", gotSess)
+	}
+
+	items, err := st.ListQueue(ctx, "g-old")
+	if err != nil || len(items) != 2 || items[0].Title != "First" || items[1].Title != "Second" {
+		t.Fatalf("migrated ListQueue = (%+v, %v)", items, err)
+	}
+
+	// Verify backfilled sort_order allows EnqueueFront to place before legacy rows.
+	if _, err := st.EnqueueFront(ctx, QueueItem{
+		GuildID: "g-old", Source: "youtube", URL: "https://youtu.be/0", Title: "Urgent",
+	}); err != nil {
+		t.Fatalf("EnqueueFront on migrated DB error: %v", err)
+	}
+
+	// Reopen a second time to verify migrations are idempotent and ordering is preserved.
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close error: %v", err)
+	}
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen migrated DB error: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	items2, err := st2.ListQueue(ctx, "g-old")
+	if err != nil || len(items2) != 3 {
+		t.Fatalf("reopened ListQueue len=%d err=%v", len(items2), err)
+	}
+	if items2[0].Title != "Urgent" || items2[1].Title != "First" || items2[2].Title != "Second" {
+		t.Fatalf("unexpected reopened migrated queue order: %+v", items2)
+	}
+}
+
+func TestStore_AudioOnlyAndExternalPlaybackPersistence(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "ext.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open error: %v", err)
+	}
+
+	ctx := context.Background()
+	base := time.Unix(1760000000, 0).UTC()
+
+	// Upsert audio-only session with external playback fields and verify full round-trip.
+	seed := SavedSession{
+		GuildID:         "g-ao",
+		ChannelID:       "ch-ao",
+		OwnerUserID:     "u-ao",
+		Volume:          80,
+		ContextURI:      "spotify:playlist:keep",
+		TrackURI:        "spotify:track:keep",
+		PositionMs:      33000,
+		WasPlaying:      true,
+		AudioOnly:       true,
+		ExtSource:       "youtube",
+		ExtURL:          "https://www.youtube.com/watch?v=abc",
+		ExtTitle:        "Initial YT",
+		ExtArtist:       "Channel X",
+		ExtDurationMs:   240000,
+		ExtThumbnailURL: "https://img.example/thumb.jpg",
+		ExtPositionMs:   15000,
+		ExtWasPlaying:   true,
+		ExtPaused:       false,
+		UpdatedAt:       base,
+	}
+	if err := st.UpsertSession(ctx, seed); err != nil {
+		t.Fatalf("UpsertSession error: %v", err)
+	}
+
+	got, err := st.GetSession(ctx, "g-ao")
+	if err != nil || got == nil {
+		t.Fatalf("GetSession error=%v got=%v", err, got)
+	}
+	if !got.AudioOnly || got.ExtSource != "youtube" || got.ExtURL != seed.ExtURL || got.ExtTitle != "Initial YT" ||
+		got.ExtArtist != "Channel X" || got.ExtDurationMs != 240000 || got.ExtThumbnailURL != seed.ExtThumbnailURL ||
+		got.ExtPositionMs != 15000 || !got.ExtWasPlaying || got.ExtPaused {
+		t.Fatalf("UpsertSession/GetSession round-trip mismatch: %+v", got)
+	}
+
+	listed, err := st.ListSessions(ctx)
+	if err != nil || len(listed) != 1 || !listed[0].AudioOnly || listed[0].ExtTitle != "Initial YT" {
+		t.Fatalf("ListSessions round-trip mismatch: %+v err=%v", listed, err)
+	}
+
+	// UpdateExternalPlayback replaces ext_* without clobbering Spotify fields or AudioOnly.
+	nextItem := &QueueItem{
+		Source:       "soundcloud",
+		URL:          "https://soundcloud.com/artist/track",
+		Title:        "SC Song",
+		Artist:       "SC Artist",
+		DurationMs:   195000,
+		ThumbnailURL: "https://sc.example/cover.png",
+	}
+	if err := st.UpdateExternalPlayback(ctx, "g-ao", nextItem, 44500, true, true); err != nil {
+		t.Fatalf("UpdateExternalPlayback error: %v", err)
+	}
+
+	// UpdateExternalPosition updates only ext_position_ms.
+	if err := st.UpdateExternalPosition(ctx, "g-ao", 67890); err != nil {
+		t.Fatalf("UpdateExternalPosition error: %v", err)
+	}
+
+	// Close & reopen to verify durability.
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close error: %v", err)
+	}
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open error: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	got2, err := st2.GetSession(ctx, "g-ao")
+	if err != nil || got2 == nil {
+		t.Fatalf("reopened GetSession error=%v got=%v", err, got2)
+	}
+	if !got2.AudioOnly || got2.ContextURI != "spotify:playlist:keep" || got2.TrackURI != "spotify:track:keep" ||
+		got2.PositionMs != 33000 || !got2.WasPlaying ||
+		got2.ExtSource != "soundcloud" || got2.ExtURL != nextItem.URL || got2.ExtTitle != "SC Song" ||
+		got2.ExtArtist != "SC Artist" || got2.ExtDurationMs != 195000 || got2.ExtThumbnailURL != nextItem.ThumbnailURL ||
+		got2.ExtPositionMs != 67890 || !got2.ExtWasPlaying || !got2.ExtPaused {
+		t.Fatalf("unexpected external playback state after reopen: %+v", got2)
+	}
+
+	// Negative external position clamps to 0.
+	if err := st2.UpdateExternalPosition(ctx, "g-ao", -100); err != nil {
+		t.Fatalf("UpdateExternalPosition negative error: %v", err)
+	}
+	gotNeg, _ := st2.GetSession(ctx, "g-ao")
+	if gotNeg.ExtPositionMs != 0 {
+		t.Fatalf("expected negative ext_position_ms to clamp to 0, got %d", gotNeg.ExtPositionMs)
+	}
+
+	// Passing nil item clears all ext_* columns while preserving Spotify metadata and AudioOnly.
+	if err := st2.UpdateExternalPlayback(ctx, "g-ao", nil, 99999, true, true); err != nil {
+		t.Fatalf("UpdateExternalPlayback(nil) error: %v", err)
+	}
+	cleared, err := st2.GetSession(ctx, "g-ao")
+	if err != nil || cleared == nil {
+		t.Fatalf("GetSession after clear error=%v got=%v", err, cleared)
+	}
+	if cleared.ExtSource != "" || cleared.ExtURL != "" || cleared.ExtTitle != "" || cleared.ExtArtist != "" ||
+		cleared.ExtDurationMs != 0 || cleared.ExtThumbnailURL != "" || cleared.ExtPositionMs != 0 ||
+		cleared.ExtWasPlaying || cleared.ExtPaused {
+		t.Fatalf("expected all ext_* columns cleared, got: %+v", cleared)
+	}
+	if !cleared.AudioOnly || cleared.TrackURI != "spotify:track:keep" || cleared.PositionMs != 33000 {
+		t.Fatalf("clearing ext_* mutated non-external fields: %+v", cleared)
+	}
+}
+
+func TestStore_EnqueueFrontMoveAndShuffle(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "reorder.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open error: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// Seed guild g1 and unrelated guild g2.
+	for _, title := range []string{"A", "B", "C"} {
+		if _, err := st.Enqueue(ctx, QueueItem{GuildID: "g1", Source: "youtube", URL: "u://" + title, Title: title}); err != nil {
+			t.Fatalf("Enqueue(%s) error: %v", title, err)
+		}
+	}
+	if _, err := st.Enqueue(ctx, QueueItem{GuildID: "g2", Source: "youtube", URL: "u://other", Title: "Other"}); err != nil {
+		t.Fatalf("Enqueue(g2) error: %v", err)
+	}
+
+	// EnqueueFront inserts at position #1 repeatedly.
+	if _, err := st.EnqueueFront(ctx, QueueItem{GuildID: "g1", Source: "youtube", URL: "u://P1", Title: "P1"}); err != nil {
+		t.Fatalf("EnqueueFront(P1) error: %v", err)
+	}
+	if _, err := st.EnqueueFront(ctx, QueueItem{GuildID: "g1", Source: "youtube", URL: "u://P2", Title: "P2"}); err != nil {
+		t.Fatalf("EnqueueFront(P2) error: %v", err)
+	}
+
+	titlesOf := func(items []QueueItem) []string {
+		out := make([]string, len(items))
+		for i, it := range items {
+			out[i] = it.Title
+		}
+		return out
+	}
+
+	// Close & reopen to ensure negative/front sort_order survives migration backfill untouched.
+	_ = st.Close()
+	st, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open error: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	list, err := st.ListQueue(ctx, "g1")
+	if err != nil {
+		t.Fatalf("ListQueue error: %v", err)
+	}
+	want := []string{"P2", "P1", "A", "B", "C"}
+	if !slices.Equal(titlesOf(list), want) {
+		t.Fatalf("after EnqueueFront got %v, want %v", titlesOf(list), want)
+	}
+
+	// MoveQueueItem: backward move (5 -> 2): C moves to pos 2 -> [P2, C, P1, A, B].
+	moved, err := st.MoveQueueItem(ctx, "g1", 5, 2)
+	if err != nil || moved == nil || moved.Title != "C" {
+		t.Fatalf("MoveQueueItem(5, 2) = (%+v, %v)", moved, err)
+	}
+	list, _ = st.ListQueue(ctx, "g1")
+	want = []string{"P2", "C", "P1", "A", "B"}
+	if !slices.Equal(titlesOf(list), want) {
+		t.Fatalf("after Move(5->2) got %v, want %v", titlesOf(list), want)
+	}
+
+	// MoveQueueItem: forward move (1 -> 4): P2 moves to pos 4 -> [C, P1, A, P2, B].
+	moved, err = st.MoveQueueItem(ctx, "g1", 1, 4)
+	if err != nil || moved == nil || moved.Title != "P2" {
+		t.Fatalf("MoveQueueItem(1, 4) = (%+v, %v)", moved, err)
+	}
+	list, _ = st.ListQueue(ctx, "g1")
+	want = []string{"C", "P1", "A", "P2", "B"}
+	if !slices.Equal(titlesOf(list), want) {
+		t.Fatalf("after Move(1->4) got %v, want %v", titlesOf(list), want)
+	}
+
+	// Same position returns the item unchanged.
+	same, err := st.MoveQueueItem(ctx, "g1", 3, 3)
+	if err != nil || same == nil || same.Title != "A" {
+		t.Fatalf("MoveQueueItem(3, 3) = (%+v, %v)", same, err)
+	}
+
+	// Out-of-range moves return (nil, nil).
+	for _, tc := range [][2]int{{0, 1}, {1, 0}, {-1, 2}, {6, 1}, {1, 6}} {
+		oob, err := st.MoveQueueItem(ctx, "g1", tc[0], tc[1])
+		if err != nil || oob != nil {
+			t.Fatalf("MoveQueueItem(%d, %d) = (%+v, %v), want (nil, nil)", tc[0], tc[1], oob, err)
+		}
+	}
+
+	// PopNextQueueItem & RemoveQueueItemAt respect sort_order.
+	popped, err := st.PopNextQueueItem(ctx, "g1")
+	if err != nil || popped == nil || popped.Title != "C" {
+		t.Fatalf("PopNextQueueItem = (%+v, %v), want C", popped, err)
+	}
+	removed, err := st.RemoveQueueItemAt(ctx, "g1", 3) // [P1, A, P2, B] -> pos 3 is P2
+	if err != nil || removed == nil || removed.Title != "P2" {
+		t.Fatalf("RemoveQueueItemAt(3) = (%+v, %v), want P2", removed, err)
+	}
+
+	// Empty guild shuffle returns 0.
+	nEmpty, err := st.ShuffleQueue(ctx, "g-empty")
+	if err != nil || nEmpty != 0 {
+		t.Fatalf("ShuffleQueue(empty) = (%d, %v), want (0, nil)", nEmpty, err)
+	}
+
+	// Single-item guild shuffle returns 1.
+	nOne, err := st.ShuffleQueue(ctx, "g2")
+	if err != nil || nOne != 1 {
+		t.Fatalf("ShuffleQueue(g2) = (%d, %v), want (1, nil)", nOne, err)
+	}
+
+	// Multi-item shuffle preserves exact element set and reorders.
+	const shuffleCount = 20
+	var expectedTitles []string
+	for i := range shuffleCount {
+		title := fmt.Sprintf("Track-%02d", i+1)
+		expectedTitles = append(expectedTitles, title)
+		if _, err := st.Enqueue(ctx, QueueItem{GuildID: "g-shuf", Source: "youtube", URL: "u://" + title, Title: title}); err != nil {
+			t.Fatalf("Enqueue(%s) error: %v", title, err)
+		}
+	}
+	shuffledN, err := st.ShuffleQueue(ctx, "g-shuf")
+	if err != nil || shuffledN != shuffleCount {
+		t.Fatalf("ShuffleQueue(g-shuf) = (%d, %v), want (%d, nil)", shuffledN, err, shuffleCount)
+	}
+
+	afterShuf, err := st.ListQueue(ctx, "g-shuf")
+	if err != nil || len(afterShuf) != shuffleCount {
+		t.Fatalf("ListQueue after shuffle len=%d err=%v", len(afterShuf), err)
+	}
+	gotTitles := titlesOf(afterShuf)
+	if slices.Equal(gotTitles, expectedTitles) {
+		t.Fatalf("expected shuffled queue order to differ from sorted order: %v", gotTitles)
+	}
+	sortedGot := append([]string(nil), gotTitles...)
+	slices.Sort(sortedGot)
+	if !slices.Equal(sortedGot, expectedTitles) {
+		t.Fatalf("shuffle lost or duplicated items: got=%v want=%v", sortedGot, expectedTitles)
+	}
+
+	// Verify g2 remained untouched.
+	g2List, err := st.ListQueue(ctx, "g2")
+	if err != nil || len(g2List) != 1 || g2List[0].Title != "Other" {
+		t.Fatalf("g2 mutated by g1/g-shuf ops: %+v err=%v", g2List, err)
 	}
 }

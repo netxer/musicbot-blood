@@ -46,6 +46,9 @@ func (h *PlaybackHandle) Stop() {
 }
 
 func (h *PlaybackHandle) Done() <-chan struct{} {
+	if h == nil {
+		return nil
+	}
 	return h.done
 }
 
@@ -60,10 +63,23 @@ func NewPulsePlayer(cookiesPath string, log *slog.Logger) *PulsePlayer {
 }
 
 func (p *PulsePlayer) Start(
+	parentCtx context.Context,
+	sinkName string,
+	trackURL string,
+	initialVolume int,
+	onFinish func(naturalEOF bool, err error),
+) (*PlaybackHandle, error) {
+	return p.StartWithOptions(parentCtx, StartOptions{
+		SinkName:          sinkName,
+		TrackURL:          trackURL,
+		InitialVolume:     initialVolume,
+		NormalizeLoudness: true,
+	}, onFinish)
+}
+
+func (p *PulsePlayer) StartWithOptions(
 	_ context.Context,
-	_ string,
-	_ string,
-	_ int,
+	_ StartOptions,
 	_ func(naturalEOF bool, err error),
 ) (*PlaybackHandle, error) {
 	return nil, fmt.Errorf("external PulseAudio playback is only supported in the Linux container")

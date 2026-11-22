@@ -7,17 +7,19 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/disgoorg/snowflake/v2"
 )
 
 const (
-	defaultDeviceName          = "Discord Music Bot"
-	defaultInitialVolume       = 80
-	defaultDataDir             = "/data"
-	defaultOAuthListenAddr     = ":8080"
-	defaultChromeBin           = "google-chrome-stable"
-	defaultChromeDisplay       = ":99"
+	defaultDeviceName      = "Discord Music Bot"
+	defaultInitialVolume   = 80
+	defaultDataDir         = "/data"
+	defaultOAuthListenAddr = ":8080"
+	defaultChromeBin       = "google-chrome-stable"
+	defaultChromeDisplay   = ":99"
+	defaultIdleLeaveTimeout = 2 * time.Minute
 )
 
 // Config holds runtime configuration loaded from environment variables.
@@ -36,6 +38,7 @@ type Config struct {
 	ChromeDisplay          string
 	DataDir                string
 	LogLevel               slog.Level
+	IdleLeaveTimeout       time.Duration
 }
 
 // LoadFromEnv reads and validates configuration from process environment variables.
@@ -119,6 +122,23 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		logLevel = parsed
 	}
 
+	idleLeaveTimeout := defaultIdleLeaveTimeout
+	if raw, ok := lookup("IDLE_LEAVE_TIMEOUT"); ok && strings.TrimSpace(raw) != "" {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "0" {
+			idleLeaveTimeout = 0
+		} else {
+			parsed, err := time.ParseDuration(trimmed)
+			if err != nil {
+				return nil, fmt.Errorf("invalid IDLE_LEAVE_TIMEOUT %q: %w", raw, err)
+			}
+			if parsed < 0 {
+				return nil, fmt.Errorf("IDLE_LEAVE_TIMEOUT must be >= 0 (got %s)", parsed)
+			}
+			idleLeaveTimeout = parsed
+		}
+	}
+
 	return &Config{
 		DiscordToken:           token,
 		GuildIDs:               guildIDs,
@@ -134,6 +154,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		ChromeDisplay:          chromeDisplay,
 		DataDir:                stringOrDefault(lookup, "DATA_DIR", defaultDataDir),
 		LogLevel:               logLevel,
+		IdleLeaveTimeout:       idleLeaveTimeout,
 	}, nil
 }
 

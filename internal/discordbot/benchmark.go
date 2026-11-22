@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"musicbot/internal/audio"
+	"musicbot/internal/media"
 	"musicbot/internal/metrics"
 	"musicbot/internal/spotify"
 	"musicbot/internal/state"
@@ -55,6 +56,7 @@ type BenchmarkStore interface {
 }
 
 type activeTrackBench struct {
+	isExternal         bool
 	trackURI           string
 	trackName          string
 	artists            string
@@ -220,6 +222,11 @@ func (t *songBenchmarkTracker) OnState(st *spotify.Status) {
 		t.mu.Unlock()
 		return
 	}
+	// Do not let Spotify state notifications clobber an active YouTube/SoundCloud benchmark.
+	if t.current != nil && t.current.isExternal {
+		t.mu.Unlock()
+		return
+	}
 
 	if st.Stopped || st.Track == nil || st.Track.URI == "" {
 		row, gateTrips, shouldPersist := t.finishCurrentLocked(now, "", "stopped")
@@ -268,7 +275,7 @@ func (t *songBenchmarkTracker) OnPositionTick(tick spotify.PositionTick) {
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed || t.current == nil || t.current.trackURI != tick.TrackURI {
+	if t.closed || t.current == nil || t.current.isExternal || t.current.trackURI != tick.TrackURI {
 		return
 	}
 	if tick.DurationMs > 0 {
@@ -276,6 +283,220 @@ func (t *songBenchmarkTracker) OnPositionTick(tick spotify.PositionTick) {
 	}
 	isPlaying := !tick.Paused && !tick.Loading
 	advanceProgressLocked(t.current, now, tick.PositionMs, isPlaying, tick.Paused)
+}
+
+// OnExternalStart begins benchmarking a YouTube or SoundCloud track.
+// Any active Spotify or prior external track benchmark is flushed cleanly first.
+func (t *songBenchmarkTracker) OnExternalStart(item state.QueueItem, startPosMs int64, paused bool) {
+	if item.URL == "" {
+		return
+	}
+	if startPosMs < 0 {
+		startPosMs = 0
+	}
+	now := t.nowFn()
+
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
+
+	var completedRow state.SongBenchmark
+	var gateTrips uint64
+	var shouldPersist bool
+	if t.current != nil {
+		completedRow, gateTrips, shouldPersist = t.finishCurrentLocked(now, "", "skipped")
+	}
+
+	t.startExternalTrackLocked(item, startPosMs, now, paused)
+	t.mu.Unlock()
+
+	if shouldPersist {
+		t.emitBenchmark(completedRow, gateTrips, false)
+	}
+}
+
+// OnExternalProgress records a periodic position heartbeat for the active YouTube/SoundCloud track.
+func (t *songBenchmarkTracker) OnExternalProgress(trackURL string, posMs int64) {
+	if trackURL == "" {
+		return
+	}
+	if posMs < 0 {
+		posMs = 0
+	}
+	now := t.nowFn()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || t.current == nil || !t.current.isExternal || t.current.trackURI != trackURL {
+		return
+	}
+	if !t.current.playing {
+		return
+	}
+	advanceProgressLocked(t.current, now, posMs, true, false)
+}
+
+// OnExternalPause records a pause on the active YouTube/SoundCloud track so paused wall time
+// is excluded from playback drift.
+func (t *songBenchmarkTracker) OnExternalPause(trackURL string, posMs int64) {
+	if trackURL == "" {
+		return
+	}
+	if posMs < 0 {
+		posMs = 0
+	}
+	now := t.nowFn()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || t.current == nil || !t.current.isExternal || t.current.trackURI != trackURL {
+		return
+	}
+	advanceProgressLocked(t.current, now, posMs, false, true)
+}
+
+// OnExternalResume records resuming a paused YouTube/SoundCloud track without starting a duplicate row.
+func (t *songBenchmarkTracker) OnExternalResume(trackURL string, posMs int64) {
+	if trackURL == "" {
+		return
+	}
+	if posMs < 0 {
+		posMs = 0
+	}
+	now := t.nowFn()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || t.current == nil || !t.current.isExternal || t.current.trackURI != trackURL {
+		return
+	}
+	advanceProgressLocked(t.current, now, posMs, true, false)
+}
+
+// OnExternalSeek records a user seek on the active YouTube/SoundCloud track without injecting fake drift
+// or creating a duplicate benchmark row.
+func (t *songBenchmarkTracker) OnExternalSeek(trackURL string, prevPosMs, newPosMs int64, isPlaying bool) {
+	if trackURL == "" {
+		return
+	}
+	if prevPosMs < 0 {
+		prevPosMs = 0
+	}
+	if newPosMs < 0 {
+		newPosMs = 0
+	}
+	now := t.nowFn()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || t.current == nil || !t.current.isExternal || t.current.trackURI != trackURL {
+		return
+	}
+	cur := t.current
+	if cur.playing && !cur.lastWallAt.IsZero() {
+		wallDeltaMs := now.Sub(cur.lastWallAt).Milliseconds()
+		if wallDeltaMs < 0 {
+			wallDeltaMs = 0
+		}
+		mediaDeltaMs := prevPosMs - cur.lastSpotifyPosMs
+		if !isSeekTransition(wallDeltaMs, mediaDeltaMs) && mediaDeltaMs > 0 {
+			cur.accumWallMs += wallDeltaMs
+			cur.accumSpotifyMs += mediaDeltaMs
+		} else if wallDeltaMs > 0 && prevPosMs <= cur.lastSpotifyPosMs {
+			// Handle did not emit a new PCM position before stop; keep wall & media balanced.
+			cur.accumWallMs += wallDeltaMs
+			cur.accumSpotifyMs += wallDeltaMs
+		}
+	}
+	cur.seekCount++
+	cur.lastSpotifyPosMs = newPosMs
+	cur.playing = isPlaying
+	cur.wasPaused = !isPlaying
+	if isPlaying {
+		cur.lastWallAt = now
+	} else {
+		cur.lastWallAt = time.Time{}
+	}
+}
+
+// OnExternalDraining locks in active playback wall/media time at stream EOF so prebuffer tail-drain
+// wait does not introduce artificial speed drift while final Opus frames finish sending.
+func (t *songBenchmarkTracker) OnExternalDraining(trackURL string, eofPosMs int64) {
+	if trackURL == "" {
+		return
+	}
+	if eofPosMs < 0 {
+		eofPosMs = 0
+	}
+	now := t.nowFn()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || t.current == nil || !t.current.isExternal || t.current.trackURI != trackURL {
+		return
+	}
+	cur := t.current
+	if cur.playing && !cur.lastWallAt.IsZero() {
+		wallDeltaMs := now.Sub(cur.lastWallAt).Milliseconds()
+		if wallDeltaMs < 0 {
+			wallDeltaMs = 0
+		}
+		cur.accumWallMs += wallDeltaMs
+		if eofPosMs > cur.lastSpotifyPosMs {
+			cur.accumSpotifyMs += eofPosMs - cur.lastSpotifyPosMs
+			cur.lastSpotifyPosMs = eofPosMs
+		} else {
+			cur.accumSpotifyMs += wallDeltaMs
+			cur.lastSpotifyPosMs += wallDeltaMs
+		}
+	}
+	cur.playing = false
+	cur.lastWallAt = time.Time{}
+}
+
+// OnExternalEnd finalizes and persists the active YouTube/SoundCloud benchmark row.
+func (t *songBenchmarkTracker) OnExternalEnd(trackURL string, finalPosMs int64, reason string) {
+	if trackURL == "" {
+		return
+	}
+	if finalPosMs < 0 {
+		finalPosMs = 0
+	}
+	if reason == "" {
+		reason = "stopped"
+	}
+	now := t.nowFn()
+
+	t.mu.Lock()
+	if t.closed || t.current == nil || !t.current.isExternal || t.current.trackURI != trackURL {
+		t.mu.Unlock()
+		return
+	}
+	cur := t.current
+	if cur.playing && !cur.lastWallAt.IsZero() {
+		wallDeltaMs := now.Sub(cur.lastWallAt).Milliseconds()
+		if wallDeltaMs < 0 {
+			wallDeltaMs = 0
+		}
+		cur.accumWallMs += wallDeltaMs
+		if finalPosMs > cur.lastSpotifyPosMs {
+			cur.accumSpotifyMs += finalPosMs - cur.lastSpotifyPosMs
+			cur.lastSpotifyPosMs = finalPosMs
+		} else {
+			cur.accumSpotifyMs += wallDeltaMs
+			cur.lastSpotifyPosMs += wallDeltaMs
+		}
+		cur.playing = false
+		cur.lastWallAt = time.Time{}
+	}
+	row, gateTrips, shouldPersist := t.finishCurrentLocked(now, reason, reason)
+	t.mu.Unlock()
+
+	if shouldPersist {
+		t.emitBenchmark(row, gateTrips, false)
+	}
 }
 
 func (t *songBenchmarkTracker) Close(reason string) {
@@ -343,6 +564,70 @@ func (t *songBenchmarkTracker) startTrackLocked(st *spotify.Status, now time.Tim
 		baseFramesSent:       ss.FramesSent,
 		baseUnderrunSkips:    ss.UnderrunSkips,
 	}
+}
+
+func (t *songBenchmarkTracker) startExternalTrackLocked(item state.QueueItem, startPosMs int64, now time.Time, paused bool) {
+	if t.audioSrc != nil {
+		t.audioSrc.ResetAudioIntervalStats()
+	}
+	if sender := t.getSender(); sender != nil {
+		sender.ResetIntervalStats()
+	}
+
+	var as audio.Stats
+	if t.audioSrc != nil {
+		as = t.audioSrc.AudioStats()
+	}
+	var ss senderStats
+	if sender := t.getSender(); sender != nil {
+		ss = sender.Stats()
+	}
+
+	if t.cpuReader != nil {
+		if sample, ok := t.cpuReader(); ok {
+			t.prevCPU = sample
+			t.hasPrevCPU = true
+		}
+	}
+
+	isPlaying := !paused
+	var lastWallAt time.Time
+	if isPlaying {
+		lastWallAt = now
+	}
+	title := strings.TrimSpace(item.Title)
+	if title == "" {
+		title = item.URL
+	}
+	t.current = &activeTrackBench{
+		isExternal:           true,
+		trackURI:             item.URL,
+		trackName:            title,
+		artists:              externalBenchmarkArtist(item),
+		expectedDurationMs:   item.DurationMs,
+		startedAt:            now,
+		playing:              isPlaying,
+		wasPaused:            paused,
+		lastWallAt:           lastWallAt,
+		lastSpotifyPosMs:     startPosMs,
+		baseFramesEncoded:    as.FramesEncoded,
+		baseFramesDropped:    as.FramesDropped,
+		baseUnderruns:        as.Underruns,
+		baseSilenceGateTrips: as.SilenceGateTrips,
+		baseFramesSent:       ss.FramesSent,
+		baseUnderrunSkips:    ss.UnderrunSkips,
+	}
+}
+
+func externalBenchmarkArtist(item state.QueueItem) string {
+	if artist := strings.TrimSpace(item.Artist); artist != "" {
+		return artist
+	}
+	label := media.Source(item.Source).Label()
+	if label == "" {
+		return "External"
+	}
+	return strings.ToUpper(label[:1]) + label[1:]
 }
 
 func advanceProgressLocked(cur *activeTrackBench, now time.Time, spotifyPosMs int64, isPlaying, isPaused bool) {

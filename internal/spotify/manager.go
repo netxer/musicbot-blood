@@ -1170,6 +1170,10 @@ func (s *websdkSession) PulseSinkName() string {
 	return s.sinkName
 }
 
+func (s *websdkSession) IsAudioOnly() bool {
+	return false
+}
+
 // PauseSpotifyOnly pauses Spotify playback without resetting the shared audio pipeline buffer
 // (safe to call while YouTube/SoundCloud is actively streaming into the same sink).
 func (s *websdkSession) PauseSpotifyOnly(ctx context.Context) error {

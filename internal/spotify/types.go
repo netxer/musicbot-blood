@@ -75,6 +75,12 @@ type Manager interface {
 	Close() error
 }
 
+// AudioOnlyManager is an optional Manager extension that starts a Spotify-free audio session
+// (PulseAudio null sink + parec + Opus pipeline only) for YouTube/SoundCloud playback without linking Spotify.
+type AudioOnlyManager interface {
+	StartAudioOnlySession(ctx context.Context, sessionKey string) (Session, error)
+}
+
 // AuthPrompt holds pending Spotify Device Authorization pairing details.
 type AuthPrompt struct {
 	URL       string

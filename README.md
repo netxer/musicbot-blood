@@ -1,19 +1,26 @@
-# Discord Spotify Connect Music Bot (Go)
+# Discord Music Bot (Go)
 
-A Go Discord bot where each Discord user links their own Spotify Premium account via `/link`, turning the bot into an on-demand **Spotify Connect** device powered by the official **Spotify Web Playback SDK** (headless `google-chrome-stable` with Widevine CDM on `Xvfb` + isolated per-session `PulseAudio` sinks) that streams real-time **Opus** audio with Discord **DAVE** end-to-end voice encryption (`disgo` + `dave-go`).
+A Go Discord music bot supporting **Spotify Connect** (via the official **Spotify Web Playback SDK** with headless `google-chrome-stable` + Widevine CDM on `Xvfb`), **YouTube**, and **SoundCloud** playback over isolated per-server `PulseAudio` sinks, streaming real-time **Opus** audio with Discord **DAVE** end-to-end voice encryption (`disgo` + `dave-go`).
 
 ## Features
 
-- **Per-user Spotify OAuth2 (`/link` & `/unlink`)**: Each user gets a private OAuth2 authorization link to connect their personal Spotify Premium account; tokens are stored per user under `/data/users/<discord_user_id>/oauth.json` and automatically refreshed.
-- **Official Web Playback SDK + Widevine DRM**: Uses Google Chrome's bundled Widevine CDM rather than legacy `go-librespot` eSDK v1 raw AES keys, so newly created and non-grandfathered Spotify Premium accounts work normally.
-- **On-demand isolated sessions**: Each server's `/join` spawns an isolated PulseAudio null sink (`48 kHz` stereo `float32le`) + Chrome player session and tears down Chrome and the PulseAudio sink cleanly on `/leave` or auto-leave.
-- **Restart & update resume (SQLite)**: Active voice channels, host users, volume, and live Spotify playback state (`context_uri`, `track_uri`, `position_ms`) are persisted to `/data/musicbot.db`. After a container restart or update, the bot automatically rejoins occupied voice channels and resumes playback where it left off.
-- **Simultaneous multi-server playback**: Server A can stream User A's Spotify while Server B independently streams User B's Spotify at the same time.
-- **Silence gating & Opus framing**: `parec` feeds `48 kHz` PCM directly into `libopus` with automatic silence gating so Discord's speaking indicator turns off when playback pauses or stops.
+- **Spotify Connect (Web Playback SDK + Widevine DRM)**: Each Discord user can link their own Spotify Premium account via `/link` (OAuth2 tokens are stored per user under `/data/users/<discord_user_id>/oauth.json` and automatically refreshed). Uses Google Chrome's bundled Widevine CDM rather than legacy `go-librespot` eSDK v1 raw AES keys, so newly created and non-grandfathered Spotify Premium accounts work normally.
+- **YouTube & SoundCloud playback (`yt-dlp` + `deno` + `ffmpeg`)**: Queue YouTube links, plain-text YouTube search queries, SoundCloud tracks, or playlists/sets (expanded up to **50 tracks**). Streams include **`-14 LUFS`** loudness normalization (`loudnorm`), cached direct stream URL fast-start (with pre-warming and automatic `yt-dlp | ffmpeg` fallback), and optional `/data/cookies.txt` support for age-restricted or login-gated YouTube videos.
+- **Spotify-free `/join`**: `/join` works even if you have not linked a Spotify account — the bot joins in lightweight YouTube/SoundCloud-only mode (isolated PulseAudio sink + Opus pipeline, no Chrome process or Spotify OAuth token required).
+- **Unified SQLite queue & Spotify handoff**: Active sessions and the per-server FIFO playback queue are persisted in `/data/musicbot.db`. Queued YouTube/SoundCloud tracks automatically pause Spotify and mute Chrome's PulseAudio input during playback, then cleanly resume Spotify once the queue finishes. Supports play-next insertion (`play_next:true`), `/move`, `/remove`, `/shuffle`, and `/clear`.
+- **Restart & update position resume**: Active voice channels, host users, volume, queue state, and live playback positions for **both** Spotify (`context_uri`, `track_uri`, `position_ms`) and YouTube/SoundCloud tracks are saved to SQLite. After a container restart or update, the bot automatically rejoins occupied voice channels and resumes right where playback left off.
+- **Audio quality & jitter resilience**:
+  - End-to-end `48 kHz` stereo `float32le` PulseAudio (`soxr-hq` resampling) into `libopus` (fullband, complexity 10, music signal tuning).
+  - **1-second audio prebuffer** (`50 × 20 ms` frames) with phase-locked RTP pacing to absorb network/decode jitter.
+  - **Automatic Discord voice channel bitrate syncing** (dynamically tracks the channel's bitrate limit and updates on channel edits) plus `/quality` live bitrate switching mid-song (`64–510 kbps`).
+  - **Constrained VBR (CVBR)** and **Opus In-Band FEC** for resilient packet-loss recovery.
+  - **Linux kernel BPF voice UDP filter** (`SO_ATTACH_FILTER`) that passes Discord IP discovery packets while discarding unneeded incoming voice RTP/RTCP traffic in the kernel, paired with `512 KiB` socket buffers and DSCP EF QoS marking.
+  - Automatic silence gating and per-song playback telemetry via `/benchmarks`.
+- **Simultaneous multi-server playback**: Each server gets its own isolated PulseAudio null sink and playback session — Server A and Server B can stream independently at the same time.
 - **Access control & auto-leave**:
-  - Optional `GUILD_IDS` (or `GUILD_ID`) for guild allowlisting + instant guild command registration, or leave empty for global commands.
+  - Optional `GUILD_IDS` (or `GUILD_ID`) for guild allowlisting + instant guild slash command registration, or leave empty for global commands.
   - Optional `ALLOWED_USER_IDS` / `ALLOWED_ROLE_IDS` ACLs.
-  - Auto-leaves each server's voice channel and closes that server's Spotify session after a 30-second grace period if everyone else leaves.
+  - Auto-leaves a server's voice channel and tears down its session cleanly after a 30-second grace period if everyone else leaves, or after `IDLE_LEAVE_TIMEOUT` (default `2m`; set `0` to disable) when no music is playing (including while paused).
 
 ## Setup
 
@@ -32,6 +39,8 @@ A Go Discord bot where each Discord user links their own Spotify Premium account
 3. Under **User Management**, add up to **5 Spotify Premium accounts** allowed to link (Spotify Development Mode cap).
 4. Copy the **Client ID** and **Client Secret**.
 
+> Note: Individual Discord users do **not** need to run `/link` if they only want YouTube and SoundCloud playback — `/join` automatically starts in YouTube/SoundCloud-only mode when no Spotify account is linked.
+
 ### 3. Configure `.env`
 
 Copy `.env.example` to `.env`:
@@ -44,29 +53,67 @@ Set `DISCORD_TOKEN`, `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, and `SPOTIFY_
 
 ### 4. Build and Run with Docker (`linux/amd64`)
 
+Build locally with Docker Compose:
+
 ```bash
 docker compose up -d --build
 ```
 
-### 5. Link Your Spotify Account and Play
+#### Prebuilt Images & CI/CD (GHCR)
 
-1. In Discord, run **`/link`** — the bot sends a private (ephemeral) Spotify authorization link visible only to you.
-2. Open the link and approve with your Spotify Premium account.
-   - If you are running on the same host with `http://127.0.0.1:8080/callback`, linking completes automatically in the browser.
-   - If you open the link from another device on `127.0.0.1`, copy the redirected URL (`http://127.0.0.1:8080/callback?code=...&state=...`) from the browser's address bar and run **`/link callback_url:<url>`**.
-3. Join a voice channel and run **`/join`**, then pick **Discord Music Bot** (or your `SPOTIFY_DEVICE_NAME`) in Spotify's **Devices Available**.
+GitHub Actions (`.github/workflows/ci-cd.yml`) runs `go vet ./...` and `go test -race -count=1 ./...` on pushes and pull requests to `main`, and automatically builds and publishes `linux/amd64` container images to GitHub Container Registry:
+
+```bash
+docker pull ghcr.io/netxer/musicbot:latest
+```
+
+Images are published with `latest`, `main`, semver (`v*`), and `sha-*` tags.
+
+#### Optional: YouTube Cookies (`/data/cookies.txt`)
+
+To play age-restricted or login-gated YouTube tracks, place a Netscape-format `cookies.txt` file in the persistent `/data` volume at `/data/cookies.txt`:
+
+```bash
+docker cp cookies.txt spotify-discord-musicbot:/data/cookies.txt
+```
+
+When present, both track resolution and streaming automatically pass `--cookies /data/cookies.txt` to `yt-dlp`.
+
+### 5. Join a Voice Channel and Play
+
+- **YouTube / SoundCloud (no Spotify link required)**:
+  1. Join a voice channel and run **`/join`**.
+  2. Queue songs, playlists, or search queries with **`/que <song>`** (e.g., a YouTube link, SoundCloud track/set, or search terms).
+- **Spotify Connect (optional)**:
+  1. In Discord, run **`/link`** — the bot sends a private (ephemeral) Spotify authorization link visible only to you.
+  2. Open the link and approve with your Spotify Premium account.
+     - If you are running on the same host with `http://127.0.0.1:8080/callback`, linking completes automatically in the browser.
+     - If you open the link from another device on `127.0.0.1`, copy the redirected URL (`http://127.0.0.1:8080/callback?code=...&state=...`) from the browser's address bar and run **`/link callback_url:<url>`**.
+  3. Join a voice channel and run **`/join`**, then pick **Discord Music Bot** (or your `SPOTIFY_DEVICE_NAME`) in Spotify's **Devices Available**, or queue Spotify links via **`/que`**.
 
 ## Slash Commands
+
+`/status` and `/queue` also include **interactive playback control buttons** (such as Previous, Pause/Resume, Skip, Shuffle, and Refresh) for quick one-click control directly inside Discord.
 
 | Command | Description |
 |---|---|
 | `/link [callback_url]` | Generate a private Spotify OAuth link (or finish linking with a pasted `callback_url`) |
 | `/unlink` | Disconnect and delete your saved Spotify credentials |
-| `/join [force]` | Join your voice channel using your linked Spotify account (`force:true` switches host or moves your stream from another server) |
-| `/leave` | Leave this server's voice channel and disconnect Spotify |
-| `/que <song>` | Add a Spotify track or episode link/URI to the playback queue (starts playing immediately if idle) |
-| `/next` | Skip to the next song |
+| `/join [force]` | Join your voice channel (uses your linked Spotify account if connected, or starts in YouTube/SoundCloud-only mode; `force:true` switches host or moves your stream from another server) |
+| `/leave` | Leave this server's voice channel and tear down the active playback session |
+| `/que <song> [play_next]` | Add a Spotify link/URI, YouTube link/playlist/search query, or SoundCloud track/set (playlists expanded up to 50 tracks) to the queue; set `play_next:true` to insert at the front |
+| `/queue` | View the currently playing song and upcoming queue (with interactive control buttons) |
+| `/remove <position>` | Remove a song from the queue by its 1-based position number from `/queue` |
+| `/move <from> <to>` | Reorder a queued song from one 1-based position to another |
+| `/shuffle` | Randomly shuffle all upcoming songs in this server's queue |
+| `/clear` | Clear all upcoming songs from this server's queue |
+| `/pause` | Pause the currently playing Spotify, YouTube, or SoundCloud track |
+| `/resume` | Resume a paused Spotify, YouTube, or SoundCloud track |
+| `/seek <position>` | Seek within the current track (e.g., `1:30` or seconds) |
+| `/next` | Skip to the next song in the queue (or next Spotify track) |
 | `/previous` | Go back to the previous song |
-| `/volume <percent>` | Set Spotify playback volume (`0–100`) for this server |
-| `/status` | Show this server's active voice/Spotify playback status and your personal link status |
+| `/volume <percent>` | Set playback volume (`0–100`) for this server (applies live to both Spotify and YouTube/SoundCloud) |
+| `/quality [level]` | View or switch the Opus encoder bitrate preset live mid-song (`max` 510 kbps, `ultra` 384 kbps, `very_high` 256 kbps, `high` 128 kbps, `standard` 96 kbps, `low` 64 kbps) |
+| `/status` | Show this server's active voice/playback status, audio quality, and your personal Spotify link status (with interactive control buttons) |
+| `/benchmarks [count]` | Show recent per-song playback duration, drift, jitter/send gaps, underruns, and CPU benchmarks (`1–10`, default `5`) |
 | `/invite` | Show the Discord OAuth2 link to add the bot to another server |

@@ -7,6 +7,7 @@ chmod 700 "$XDG_RUNTIME_DIR"
 
 export DISPLAY="${CHROME_DISPLAY:-:99}"
 export PULSE_SERVER="unix:${XDG_RUNTIME_DIR}/pulse/native"
+unset DBUS_SESSION_BUS_ADDRESS
 
 WIDEVINE_SO="/opt/google/chrome/WidevineCdm/_platform_specific/linux_x64/libwidevinecdm.so"
 if [ ! -f "$WIDEVINE_SO" ]; then
@@ -55,33 +56,41 @@ for _ in $(seq 1 30); do
   sleep 0.1
 done
 
-rm -rf "${XDG_RUNTIME_DIR}/pulse" "${HOME:-/home/bot}/.config/pulse" 2>/dev/null || true
-mkdir -p "${HOME:-/home/bot}/.config/pulse"
-cat > "${HOME:-/home/bot}/.config/pulse/daemon.conf" <<'EOF'
+PULSE_CONFIG_DIR="${HOME:-/home/bot}/.config/pulse"
+rm -rf "${XDG_RUNTIME_DIR}/pulse" "$PULSE_CONFIG_DIR" 2>/dev/null || true
+mkdir -p "$PULSE_CONFIG_DIR"
+
+cat > "${PULSE_CONFIG_DIR}/daemon.conf" <<'EOF'
 default-sample-format = float32le
 default-sample-rate = 48000
 alternate-sample-rate = 44100
 default-fragments = 4
 default-fragment-size-msec = 25
 resample-method = soxr-hq
-high-priority = yes
+high-priority = no
 realtime-scheduling = no
 enable-shm = no
 enable-memfd = no
 EOF
 
-pulseaudio -n \
+cat > "${PULSE_CONFIG_DIR}/client.conf" <<'EOF'
+autospawn = no
+enable-shm = no
+enable-memfd = no
+EOF
+
+env -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS pulseaudio -n \
   --daemonize=no \
   --exit-idle-time=-1 \
   --disallow-exit \
   --resample-method=soxr-hq \
   --realtime=no \
-  --high-priority=yes \
-  --load="module-native-protocol-unix auth-anonymous=1" \
+  --high-priority=no \
+  --load="module-native-protocol-unix auth-anonymous=1 auth-cookie-enabled=0" \
   --load="module-null-sink sink_name=default_null rate=48000 channels=2 format=float32le" \
   --load="module-always-sink" \
   --log-target=stderr \
-  --log-level=warning &
+  --log-level=error &
 pa_pid=$!
 
 pa_ready=0

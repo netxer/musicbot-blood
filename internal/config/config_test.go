@@ -3,6 +3,7 @@ package config
 import (
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/disgoorg/snowflake/v2"
 )
@@ -60,6 +61,9 @@ func TestLoadFromLookup_Defaults(t *testing.T) {
 	}
 	if cfg.LogLevel != slog.LevelInfo {
 		t.Fatalf("LogLevel = %v", cfg.LogLevel)
+	}
+	if cfg.IdleLeaveTimeout != 2*time.Minute {
+		t.Fatalf("IdleLeaveTimeout = %v, want 2m", cfg.IdleLeaveTimeout)
 	}
 }
 
@@ -187,11 +191,42 @@ func TestLoadFromLookup_ValidationErrors(t *testing.T) {
 		{"volume negative", withEnv("SPOTIFY_INITIAL_VOLUME", "-1")},
 		{"volume over 100", withEnv("SPOTIFY_INITIAL_VOLUME", "101")},
 		{"bad log level", withEnv("LOG_LEVEL", "verbose")},
+		{"idle timeout negative", withEnv("IDLE_LEAVE_TIMEOUT", "-1m")},
+		{"idle timeout negative seconds", withEnv("IDLE_LEAVE_TIMEOUT", "-5s")},
+		{"idle timeout invalid", withEnv("IDLE_LEAVE_TIMEOUT", "not-a-duration")},
+		{"idle timeout missing unit", withEnv("IDLE_LEAVE_TIMEOUT", "120")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := LoadFromLookup(mapLookup(tc.env)); err == nil {
 				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestLoadFromLookup_IdleLeaveTimeout(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want time.Duration
+	}{
+		{"custom minutes", "5m", 5 * time.Minute},
+		{"custom seconds", "90s", 90 * time.Second},
+		{"disabled zero", "0", 0},
+		{"disabled zero seconds", "0s", 0},
+		{"trimmed whitespace", " 3m30s ", 3*time.Minute + 30*time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := baseValidEnv()
+			env["IDLE_LEAVE_TIMEOUT"] = tc.raw
+			cfg, err := LoadFromLookup(mapLookup(env))
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tc.raw, err)
+			}
+			if cfg.IdleLeaveTimeout != tc.want {
+				t.Fatalf("IdleLeaveTimeout = %v, want %v", cfg.IdleLeaveTimeout, tc.want)
 			}
 		})
 	}

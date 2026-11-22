@@ -391,3 +391,85 @@ func TestClassifyBenchmarkAnomaly_AudioGap(t *testing.T) {
 		t.Fatalf("classifyBenchmarkAnomaly(paused) = %q, want empty", got)
 	}
 }
+
+func TestSongBenchmarkTracker_ExternalTrackLifecycleAndSpotifyIsolation(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "bench_ext.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Unix(1760050000, 0).UTC()
+	audioStats := &fakeAudioStats{}
+	sndStats := &fakeSenderStats{}
+
+	tracker := newSongBenchmarkTrackerWithDeps(
+		"guild-ext",
+		slog.New(slog.DiscardHandler),
+		st,
+		audioStats,
+		func() senderStatsSource { return sndStats },
+		func() time.Time { return now },
+		nil,
+		0,
+	)
+
+	audioStats.set(audio.Stats{FramesEncoded: 50, MinQueueLen: 45, MaxQueueLen: 50, HasQueueStats: true, MaxReadGapMs: 22})
+	sndStats.set(senderStats{FramesSent: 50, MinSendGapMs: 19, MaxSendGapMs: 21})
+
+	item := state.QueueItem{
+		GuildID:    "guild-ext",
+		Source:     "youtube",
+		URL:        "https://www.youtube.com/watch?v=ext123",
+		Title:      "YT LoFi Stream",
+		Artist:     "", // should fall back to "YouTube"
+		DurationMs: 90000,
+	}
+	tracker.OnExternalStart(item, 0, false)
+
+	// Stray Spotify state/ticks while YT is playing must NOT clobber or finalize the external benchmark!
+	now = now.Add(5 * time.Second)
+	tracker.OnState(newTrackStatus("", "", nil, 0, 0, false, false, true))
+	tracker.OnPositionTick(spotify.PositionTick{TrackURI: "spotify:track:stray", PositionMs: 1000, DurationMs: 180000})
+
+	// Progress to 30s, pause for 60s, resume, seek to 60s, play 30s, drain 1s, end!
+	now = now.Add(25 * time.Second)
+	tracker.OnExternalProgress(item.URL, 30000)
+	tracker.OnExternalPause(item.URL, 30000)
+
+	now = now.Add(60 * time.Second)
+	tracker.OnExternalResume(item.URL, 30000)
+
+	now = now.Add(10 * time.Second)
+	tracker.OnExternalSeek(item.URL, 40000, 60000, true)
+
+	now = now.Add(30 * time.Second)
+	tracker.OnExternalDraining(item.URL, 90000)
+
+	// 1.05s tail drain should not add wall drift!
+	now = now.Add(1050 * time.Millisecond)
+	audioStats.set(audio.Stats{FramesEncoded: 3550, MinQueueLen: 44, MaxQueueLen: 50, HasQueueStats: true, MaxReadGapMs: 24})
+	sndStats.set(senderStats{FramesSent: 3550, MinSendGapMs: 18, MaxSendGapMs: 22})
+	tracker.OnExternalEnd(item.URL, 90000, "completed")
+	// Duplicate OnExternalEnd must be a no-op.
+	tracker.OnExternalEnd(item.URL, 90000, "completed")
+	tracker.Close("done")
+
+	rows, err := st.ListSongBenchmarks(context.Background(), "guild-ext", 10)
+	if err != nil {
+		t.Fatalf("ListSongBenchmarks: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("got %d rows, want 1: %+v", len(rows), rows)
+	}
+	b := rows[0]
+	if b.TrackURI != item.URL || b.TrackName != item.Title || b.Artists != "YouTube" {
+		t.Fatalf("external benchmark metadata mismatch: %+v", b)
+	}
+	if b.ActualWallMs != 70000 || b.PlayedSpotifyMs != 70000 || b.DriftMs != 0 || b.PauseCount != 1 || b.SeekCount != 1 || b.EndReason != "completed" || b.Anomaly != "" {
+		t.Fatalf("external benchmark timing mismatch: %+v", b)
+	}
+	if b.FramesEncoded != 3500 || b.FramesSent != 3500 {
+		t.Fatalf("external benchmark frame counts mismatch: %+v", b)
+	}
+}

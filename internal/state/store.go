@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -14,15 +16,25 @@ import (
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS active_sessions (
-	guild_id      TEXT PRIMARY KEY,
-	channel_id    TEXT NOT NULL,
-	owner_user_id TEXT NOT NULL,
-	volume        INTEGER NOT NULL DEFAULT 80,
-	context_uri   TEXT NOT NULL DEFAULT '',
-	track_uri     TEXT NOT NULL DEFAULT '',
-	position_ms   INTEGER NOT NULL DEFAULT 0,
-	was_playing   INTEGER NOT NULL DEFAULT 0,
-	updated_at    INTEGER NOT NULL
+	guild_id          TEXT PRIMARY KEY,
+	channel_id        TEXT NOT NULL,
+	owner_user_id     TEXT NOT NULL,
+	volume            INTEGER NOT NULL DEFAULT 80,
+	context_uri       TEXT NOT NULL DEFAULT '',
+	track_uri         TEXT NOT NULL DEFAULT '',
+	position_ms       INTEGER NOT NULL DEFAULT 0,
+	was_playing       INTEGER NOT NULL DEFAULT 0,
+	audio_only        INTEGER NOT NULL DEFAULT 0,
+	ext_source        TEXT NOT NULL DEFAULT '',
+	ext_url           TEXT NOT NULL DEFAULT '',
+	ext_title         TEXT NOT NULL DEFAULT '',
+	ext_artist        TEXT NOT NULL DEFAULT '',
+	ext_duration_ms   INTEGER NOT NULL DEFAULT 0,
+	ext_thumbnail_url TEXT NOT NULL DEFAULT '',
+	ext_position_ms   INTEGER NOT NULL DEFAULT 0,
+	ext_was_playing   INTEGER NOT NULL DEFAULT 0,
+	ext_paused        INTEGER NOT NULL DEFAULT 0,
+	updated_at        INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS song_benchmarks (
@@ -70,11 +82,31 @@ CREATE TABLE IF NOT EXISTS play_queue (
 	duration_ms   INTEGER NOT NULL DEFAULT 0,
 	thumbnail_url TEXT NOT NULL DEFAULT '',
 	requested_by  TEXT NOT NULL DEFAULT '',
-	created_at    INTEGER NOT NULL
+	created_at    INTEGER NOT NULL,
+	sort_order    INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_play_queue_guild_id
 ON play_queue (guild_id, id ASC);`
+
+var addColumnMigrations = []string{
+	`ALTER TABLE active_sessions ADD COLUMN audio_only INTEGER NOT NULL DEFAULT 0;`,
+	`ALTER TABLE active_sessions ADD COLUMN ext_source TEXT NOT NULL DEFAULT '';`,
+	`ALTER TABLE active_sessions ADD COLUMN ext_url TEXT NOT NULL DEFAULT '';`,
+	`ALTER TABLE active_sessions ADD COLUMN ext_title TEXT NOT NULL DEFAULT '';`,
+	`ALTER TABLE active_sessions ADD COLUMN ext_artist TEXT NOT NULL DEFAULT '';`,
+	`ALTER TABLE active_sessions ADD COLUMN ext_duration_ms INTEGER NOT NULL DEFAULT 0;`,
+	`ALTER TABLE active_sessions ADD COLUMN ext_thumbnail_url TEXT NOT NULL DEFAULT '';`,
+	`ALTER TABLE active_sessions ADD COLUMN ext_position_ms INTEGER NOT NULL DEFAULT 0;`,
+	`ALTER TABLE active_sessions ADD COLUMN ext_was_playing INTEGER NOT NULL DEFAULT 0;`,
+	`ALTER TABLE active_sessions ADD COLUMN ext_paused INTEGER NOT NULL DEFAULT 0;`,
+	`ALTER TABLE play_queue ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;`,
+}
+
+var postMigrationStmts = []string{
+	`UPDATE play_queue SET sort_order = id * 1000 WHERE sort_order = 0;`,
+	`CREATE INDEX IF NOT EXISTS idx_play_queue_guild_sort ON play_queue (guild_id, sort_order ASC, id ASC);`,
+}
 
 // QueueItem represents one track waiting in a server's unified playback queue (Spotify, YouTube, or SoundCloud).
 type QueueItem struct {
@@ -123,18 +155,32 @@ type SongBenchmark struct {
 	EndedAt            time.Time
 }
 
-// SavedSession represents one server's persisted voice channel and Spotify playback state.
+// SavedSession represents one server's persisted voice channel and playback state.
 type SavedSession struct {
-	GuildID     string
-	ChannelID   string
-	OwnerUserID string
-	Volume      int
-	ContextURI  string
-	TrackURI    string
-	PositionMs  int64
-	WasPlaying  bool
-	UpdatedAt   time.Time
+	GuildID         string
+	ChannelID       string
+	OwnerUserID     string
+	Volume          int
+	ContextURI      string
+	TrackURI        string
+	PositionMs      int64
+	WasPlaying      bool
+	AudioOnly       bool
+	ExtSource       string
+	ExtURL          string
+	ExtTitle        string
+	ExtArtist       string
+	ExtDurationMs   int64
+	ExtThumbnailURL string
+	ExtPositionMs   int64
+	ExtWasPlaying   bool
+	ExtPaused       bool
+	UpdatedAt       time.Time
 }
+
+const savedSessionColumns = `guild_id, channel_id, owner_user_id, volume, context_uri, track_uri, position_ms, was_playing,
+	audio_only, ext_source, ext_url, ext_title, ext_artist, ext_duration_ms, ext_thumbnail_url, ext_position_ms, ext_was_playing, ext_paused,
+	updated_at`
 
 // Store persists active Discord voice + Spotify sessions in SQLite.
 type Store struct {
@@ -168,7 +214,35 @@ func Open(dbPath string) (*Store, error) {
 		}
 	}
 
+	for _, stmt := range addColumnMigrations {
+		if _, err := db.ExecContext(ctx, stmt); err != nil && !isDuplicateColumnErr(err) {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrate sqlite %q (%s): %w", dbPath, stmt, err)
+		}
+	}
+
+	for _, stmt := range postMigrationStmts {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("post-migrate sqlite %q (%s): %w", dbPath, stmt, err)
+		}
+	}
+
 	return &Store{db: db}, nil
+}
+
+func isDuplicateColumnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "duplicate column name")
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // UpsertSession inserts or updates a server's active voice and playback state.
@@ -177,24 +251,30 @@ func (s *Store) UpsertSession(ctx context.Context, sess SavedSession) error {
 	if updatedAt.IsZero() {
 		updatedAt = time.Now()
 	}
-	wasPlaying := 0
-	if sess.WasPlaying {
-		wasPlaying = 1
-	}
 
 	const q = `
 INSERT INTO active_sessions (
-	guild_id, channel_id, owner_user_id, volume, context_uri, track_uri, position_ms, was_playing, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	` + savedSessionColumns + `
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(guild_id) DO UPDATE SET
-	channel_id    = excluded.channel_id,
-	owner_user_id = excluded.owner_user_id,
-	volume        = excluded.volume,
-	context_uri   = excluded.context_uri,
-	track_uri     = excluded.track_uri,
-	position_ms   = excluded.position_ms,
-	was_playing   = excluded.was_playing,
-	updated_at    = excluded.updated_at;`
+	channel_id        = excluded.channel_id,
+	owner_user_id     = excluded.owner_user_id,
+	volume            = excluded.volume,
+	context_uri       = excluded.context_uri,
+	track_uri         = excluded.track_uri,
+	position_ms       = excluded.position_ms,
+	was_playing       = excluded.was_playing,
+	audio_only        = excluded.audio_only,
+	ext_source        = excluded.ext_source,
+	ext_url           = excluded.ext_url,
+	ext_title         = excluded.ext_title,
+	ext_artist        = excluded.ext_artist,
+	ext_duration_ms   = excluded.ext_duration_ms,
+	ext_thumbnail_url = excluded.ext_thumbnail_url,
+	ext_position_ms   = excluded.ext_position_ms,
+	ext_was_playing   = excluded.ext_was_playing,
+	ext_paused        = excluded.ext_paused,
+	updated_at        = excluded.updated_at;`
 
 	_, err := s.db.ExecContext(
 		ctx,
@@ -206,7 +286,17 @@ ON CONFLICT(guild_id) DO UPDATE SET
 		sess.ContextURI,
 		sess.TrackURI,
 		sess.PositionMs,
-		wasPlaying,
+		boolToInt(sess.WasPlaying),
+		boolToInt(sess.AudioOnly),
+		sess.ExtSource,
+		sess.ExtURL,
+		sess.ExtTitle,
+		sess.ExtArtist,
+		sess.ExtDurationMs,
+		sess.ExtThumbnailURL,
+		sess.ExtPositionMs,
+		boolToInt(sess.ExtWasPlaying),
+		boolToInt(sess.ExtPaused),
 		updatedAt.Unix(),
 	)
 	if err != nil {
@@ -218,7 +308,7 @@ ON CONFLICT(guild_id) DO UPDATE SET
 // GetSession returns the persisted session for guildID, or (nil, nil) if none exists.
 func (s *Store) GetSession(ctx context.Context, guildID string) (*SavedSession, error) {
 	const q = `
-SELECT guild_id, channel_id, owner_user_id, volume, context_uri, track_uri, position_ms, was_playing, updated_at
+SELECT ` + savedSessionColumns + `
 FROM active_sessions
 WHERE guild_id = ?;`
 
@@ -236,7 +326,7 @@ WHERE guild_id = ?;`
 // ListSessions returns all persisted server sessions ordered newest-first.
 func (s *Store) ListSessions(ctx context.Context) ([]SavedSession, error) {
 	const q = `
-SELECT guild_id, channel_id, owner_user_id, volume, context_uri, track_uri, position_ms, was_playing, updated_at
+SELECT ` + savedSessionColumns + `
 FROM active_sessions
 ORDER BY updated_at DESC;`
 
@@ -311,6 +401,74 @@ func (s *Store) UpdatePosition(ctx context.Context, guildID string, positionMs i
 	const q = `UPDATE active_sessions SET position_ms = ?, updated_at = ? WHERE guild_id = ?;`
 	if _, err := s.db.ExecContext(ctx, q, positionMs, time.Now().Unix(), guildID); err != nil {
 		return fmt.Errorf("update position %s: %w", guildID, err)
+	}
+	return nil
+}
+
+// UpdateExternalPlayback persists active YouTube/SoundCloud playback metadata and position for guildID.
+// Passing item == nil clears all ext_* columns.
+func (s *Store) UpdateExternalPlayback(
+	ctx context.Context,
+	guildID string,
+	item *QueueItem,
+	positionMs int64,
+	wasPlaying, paused bool,
+) error {
+	const q = `
+UPDATE active_sessions
+SET ext_source = ?, ext_url = ?, ext_title = ?, ext_artist = ?, ext_duration_ms = ?,
+    ext_thumbnail_url = ?, ext_position_ms = ?, ext_was_playing = ?, ext_paused = ?, updated_at = ?
+WHERE guild_id = ?;`
+
+	var (
+		source, url, title, artist, thumb string
+		durationMs                        int64
+		posMs                             int64
+		wasPlayingInt, pausedInt          int
+	)
+	if item != nil {
+		if positionMs < 0 {
+			positionMs = 0
+		}
+		source = item.Source
+		url = item.URL
+		title = item.Title
+		artist = item.Artist
+		durationMs = item.DurationMs
+		thumb = item.ThumbnailURL
+		posMs = positionMs
+		wasPlayingInt = boolToInt(wasPlaying)
+		pausedInt = boolToInt(paused)
+	}
+
+	if _, err := s.db.ExecContext(
+		ctx,
+		q,
+		source,
+		url,
+		title,
+		artist,
+		durationMs,
+		thumb,
+		posMs,
+		wasPlayingInt,
+		pausedInt,
+		time.Now().Unix(),
+		guildID,
+	); err != nil {
+		return fmt.Errorf("update external playback %s: %w", guildID, err)
+	}
+	return nil
+}
+
+// UpdateExternalPosition updates only ext_position_ms and updated_at for an active guild session.
+func (s *Store) UpdateExternalPosition(ctx context.Context, guildID string, positionMs int64) error {
+	if positionMs < 0 {
+		positionMs = 0
+	}
+	const q = `UPDATE active_sessions SET ext_position_ms = ?, updated_at = ? WHERE guild_id = ?;`
+	if _, err := s.db.ExecContext(ctx, q, positionMs, time.Now().Unix(), guildID); err != nil {
+		return fmt.Errorf("update external position %s: %w", guildID, err)
 	}
 	return nil
 }
@@ -462,18 +620,37 @@ LIMIT ?;`
 	return out, nil
 }
 
-// Enqueue appends a track to guildID's FIFO playback queue and returns the persisted item with ID populated.
+// Enqueue appends a track to guildID's playback queue and returns the persisted item with ID populated.
 func (s *Store) Enqueue(ctx context.Context, item QueueItem) (QueueItem, error) {
 	createdAt := item.CreatedAt
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return QueueItem{}, fmt.Errorf("begin enqueue tx %s: %w", item.GuildID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var maxSort sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(sort_order) FROM play_queue WHERE guild_id = ?;`, item.GuildID).Scan(&maxSort); err != nil {
+		return QueueItem{}, fmt.Errorf("enqueue max sort_order %s: %w", item.GuildID, err)
+	}
+	sortOrder := int64(1000)
+	if maxSort.Valid {
+		sortOrder = maxSort.Int64 + 1000
+		if sortOrder == 0 {
+			sortOrder = 1000
+		}
+	}
+
 	const q = `
 INSERT INTO play_queue (
-	guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`
+	guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at, sort_order
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
 
-	res, err := s.db.ExecContext(
+	res, err := tx.ExecContext(
 		ctx,
 		q,
 		item.GuildID,
@@ -485,6 +662,7 @@ INSERT INTO play_queue (
 		item.ThumbnailURL,
 		item.RequestedBy,
 		createdAt.UnixMilli(),
+		sortOrder,
 	)
 	if err != nil {
 		return QueueItem{}, fmt.Errorf("enqueue item %s: %w", item.GuildID, err)
@@ -493,18 +671,80 @@ INSERT INTO play_queue (
 	if err != nil {
 		return QueueItem{}, fmt.Errorf("enqueue last insert id %s: %w", item.GuildID, err)
 	}
+	if err := tx.Commit(); err != nil {
+		return QueueItem{}, fmt.Errorf("commit enqueue tx %s: %w", item.GuildID, err)
+	}
 	item.ID = id
 	item.CreatedAt = createdAt
 	return item, nil
 }
 
-// ListQueue returns all queued tracks for guildID in FIFO order (oldest first).
+// EnqueueFront inserts a track at position #1 of guildID's playback queue (for play_next).
+func (s *Store) EnqueueFront(ctx context.Context, item QueueItem) (QueueItem, error) {
+	createdAt := item.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return QueueItem{}, fmt.Errorf("begin enqueue front tx %s: %w", item.GuildID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var minSort sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MIN(sort_order) FROM play_queue WHERE guild_id = ?;`, item.GuildID).Scan(&minSort); err != nil {
+		return QueueItem{}, fmt.Errorf("enqueue front min sort_order %s: %w", item.GuildID, err)
+	}
+	sortOrder := int64(1000)
+	if minSort.Valid {
+		sortOrder = minSort.Int64 - 1000
+		if sortOrder == 0 {
+			sortOrder = -1000
+		}
+	}
+
+	const q = `
+INSERT INTO play_queue (
+	guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at, sort_order
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
+
+	res, err := tx.ExecContext(
+		ctx,
+		q,
+		item.GuildID,
+		item.Source,
+		item.URL,
+		item.Title,
+		item.Artist,
+		item.DurationMs,
+		item.ThumbnailURL,
+		item.RequestedBy,
+		createdAt.UnixMilli(),
+		sortOrder,
+	)
+	if err != nil {
+		return QueueItem{}, fmt.Errorf("enqueue front item %s: %w", item.GuildID, err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return QueueItem{}, fmt.Errorf("enqueue front last insert id %s: %w", item.GuildID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return QueueItem{}, fmt.Errorf("commit enqueue front tx %s: %w", item.GuildID, err)
+	}
+	item.ID = id
+	item.CreatedAt = createdAt
+	return item, nil
+}
+
+// ListQueue returns all queued tracks for guildID ordered by queue position (sort_order ASC, id ASC).
 func (s *Store) ListQueue(ctx context.Context, guildID string) ([]QueueItem, error) {
 	const q = `
 SELECT id, guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at
 FROM play_queue
 WHERE guild_id = ?
-ORDER BY id ASC;`
+ORDER BY sort_order ASC, id ASC;`
 
 	rows, err := s.db.QueryContext(ctx, q, guildID)
 	if err != nil {
@@ -536,7 +776,7 @@ func (s *Store) QueueCount(ctx context.Context, guildID string) (int, error) {
 	return count, nil
 }
 
-// PopNextQueueItem atomically removes and returns the oldest queued item for guildID, or (nil, nil) if empty.
+// PopNextQueueItem atomically removes and returns the first queued item for guildID, or (nil, nil) if empty.
 func (s *Store) PopNextQueueItem(ctx context.Context, guildID string) (*QueueItem, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -548,7 +788,7 @@ func (s *Store) PopNextQueueItem(ctx context.Context, guildID string) (*QueueIte
 SELECT id, guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at
 FROM play_queue
 WHERE guild_id = ?
-ORDER BY id ASC
+ORDER BY sort_order ASC, id ASC
 LIMIT 1;`
 
 	item, err := scanQueueItem(tx.QueryRowContext(ctx, selectQ, guildID))
@@ -583,7 +823,7 @@ func (s *Store) RemoveQueueItemAt(ctx context.Context, guildID string, position 
 SELECT id, guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at
 FROM play_queue
 WHERE guild_id = ?
-ORDER BY id ASC
+ORDER BY sort_order ASC, id ASC
 LIMIT 1 OFFSET ?;`
 
 	item, err := scanQueueItem(tx.QueryRowContext(ctx, selectQ, guildID, position-1))
@@ -601,6 +841,126 @@ LIMIT 1 OFFSET ?;`
 		return nil, fmt.Errorf("commit remove queue tx %s: %w", guildID, err)
 	}
 	return &item, nil
+}
+
+// MoveQueueItem moves the 1-based fromPos item to 1-based toPos inside guildID's queue and re-normalizes sort_order.
+// Returns (nil, nil) if fromPos or toPos is out of range.
+func (s *Store) MoveQueueItem(ctx context.Context, guildID string, fromPos, toPos int) (*QueueItem, error) {
+	if fromPos < 1 || toPos < 1 {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin move queue tx %s: %w", guildID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const selectQ = `
+SELECT id, guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at
+FROM play_queue
+WHERE guild_id = ?
+ORDER BY sort_order ASC, id ASC;`
+
+	rows, err := tx.QueryContext(ctx, selectQ, guildID)
+	if err != nil {
+		return nil, fmt.Errorf("list queue for move %s: %w", guildID, err)
+	}
+	var items []QueueItem
+	for rows.Next() {
+		it, err := scanQueueItem(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scan queue item for move: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("iterate queue for move %s: %w", guildID, err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close queue rows for move %s: %w", guildID, err)
+	}
+
+	if fromPos > len(items) || toPos > len(items) {
+		return nil, nil
+	}
+
+	fromIdx := fromPos - 1
+	toIdx := toPos - 1
+	moved := items[fromIdx]
+	if fromIdx != toIdx {
+		reordered := make([]QueueItem, 0, len(items))
+		for i, it := range items {
+			if i != fromIdx {
+				reordered = append(reordered, it)
+			}
+		}
+		reordered = append(reordered, QueueItem{})
+		copy(reordered[toIdx+1:], reordered[toIdx:])
+		reordered[toIdx] = moved
+
+		for i, it := range reordered {
+			sortOrder := int64(i+1) * 1000
+			if _, err := tx.ExecContext(ctx, `UPDATE play_queue SET sort_order = ? WHERE id = ?;`, sortOrder, it.ID); err != nil {
+				return nil, fmt.Errorf("update moved queue item %d: %w", it.ID, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit move queue tx %s: %w", guildID, err)
+		}
+	}
+	return &moved, nil
+}
+
+// ShuffleQueue randomly shuffles sort_order of all queued items for guildID inside a transaction and returns the count shuffled.
+func (s *Store) ShuffleQueue(ctx context.Context, guildID string) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin shuffle queue tx %s: %w", guildID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM play_queue WHERE guild_id = ? ORDER BY sort_order ASC, id ASC;`, guildID)
+	if err != nil {
+		return 0, fmt.Errorf("select queue ids for shuffle %s: %w", guildID, err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("scan queue id for shuffle: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, fmt.Errorf("iterate queue ids for shuffle %s: %w", guildID, err)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("close queue rows for shuffle %s: %w", guildID, err)
+	}
+
+	n := len(ids)
+	if n == 0 {
+		return 0, nil
+	}
+	if n > 1 {
+		rand.Shuffle(n, func(i, j int) {
+			ids[i], ids[j] = ids[j], ids[i]
+		})
+	}
+	for i, id := range ids {
+		sortOrder := int64(i+1) * 1000
+		if _, err := tx.ExecContext(ctx, `UPDATE play_queue SET sort_order = ? WHERE id = ?;`, sortOrder, id); err != nil {
+			return 0, fmt.Errorf("update shuffled queue item %d: %w", id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit shuffle queue tx %s: %w", guildID, err)
+	}
+	return n, nil
 }
 
 // ClearQueue removes all queued tracks for guildID and returns the number of removed items.
@@ -629,9 +989,14 @@ type rowScanner interface {
 }
 
 func scanSavedSession(scanner rowScanner) (SavedSession, error) {
-	var sess SavedSession
-	var wasPlayingInt int
-	var updatedUnix int64
+	var (
+		sess             SavedSession
+		wasPlayingInt    int
+		audioOnlyInt     int
+		extWasPlayingInt int
+		extPausedInt     int
+		updatedUnix      int64
+	)
 	err := scanner.Scan(
 		&sess.GuildID,
 		&sess.ChannelID,
@@ -641,12 +1006,25 @@ func scanSavedSession(scanner rowScanner) (SavedSession, error) {
 		&sess.TrackURI,
 		&sess.PositionMs,
 		&wasPlayingInt,
+		&audioOnlyInt,
+		&sess.ExtSource,
+		&sess.ExtURL,
+		&sess.ExtTitle,
+		&sess.ExtArtist,
+		&sess.ExtDurationMs,
+		&sess.ExtThumbnailURL,
+		&sess.ExtPositionMs,
+		&extWasPlayingInt,
+		&extPausedInt,
 		&updatedUnix,
 	)
 	if err != nil {
 		return SavedSession{}, err
 	}
 	sess.WasPlaying = wasPlayingInt != 0
+	sess.AudioOnly = audioOnlyInt != 0
+	sess.ExtWasPlaying = extWasPlayingInt != 0
+	sess.ExtPaused = extPausedInt != 0
 	sess.UpdatedAt = time.Unix(updatedUnix, 0).UTC()
 	return sess, nil
 }

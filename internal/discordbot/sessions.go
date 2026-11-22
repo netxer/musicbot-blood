@@ -1,6 +1,7 @@
 package discordbot
 
 import (
+	"context"
 	"sync"
 
 	"github.com/disgoorg/disgo/voice"
@@ -9,15 +10,28 @@ import (
 	"musicbot/internal/spotify"
 )
 
+type idleMonitor struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (m *idleMonitor) Stop() {
+	if m != nil && m.cancel != nil {
+		m.cancel()
+	}
+}
+
 type guildSession struct {
 	guildID     snowflake.ID
 	channelID   snowflake.ID
 	ownerUserID snowflake.ID
+	audioOnly   bool
 	conn        voice.Conn
 	provider    voice.OpusFrameProvider
 	spSession   spotify.Session
 	benchmark   *songBenchmarkTracker
 	queue       *queueCoordinator
+	idle        *idleMonitor
 }
 
 type sessionRegistry struct {
@@ -54,16 +68,18 @@ func (r *sessionRegistry) GetByUser(userID snowflake.ID) (guildSession, bool) {
 func (r *sessionRegistry) Set(s guildSession) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if old, ok := r.byGuild[s.guildID]; ok && old.ownerUserID != s.ownerUserID {
+	if old, ok := r.byGuild[s.guildID]; ok && (old.ownerUserID != s.ownerUserID || s.audioOnly) {
 		if mappedGuild, exists := r.byUser[old.ownerUserID]; exists && mappedGuild == s.guildID {
 			delete(r.byUser, old.ownerUserID)
 		}
 	}
-	if oldGuild, ok := r.byUser[s.ownerUserID]; ok && oldGuild != s.guildID {
-		delete(r.byGuild, oldGuild)
+	if !s.audioOnly {
+		if oldGuild, ok := r.byUser[s.ownerUserID]; ok && oldGuild != s.guildID {
+			delete(r.byGuild, oldGuild)
+		}
+		r.byUser[s.ownerUserID] = s.guildID
 	}
 	r.byGuild[s.guildID] = s
-	r.byUser[s.ownerUserID] = s.guildID
 }
 
 func (r *sessionRegistry) UpdateChannel(guildID, channelID snowflake.ID) bool {

@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"math"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -64,6 +63,9 @@ func (h *PlaybackHandle) Stop() {
 
 // Done returns a channel closed when playback stops or finishes.
 func (h *PlaybackHandle) Done() <-chan struct{} {
+	if h == nil {
+		return nil
+	}
 	return h.done
 }
 
@@ -90,7 +92,42 @@ func NewPulsePlayer(cookiesPath string, log *slog.Logger) *PulsePlayer {
 	}
 }
 
-// Start begins streaming trackURL into sinkName at initialVolume (0-100%).
+func (p *PulsePlayer) ytDlpBin() string {
+	if p != nil && strings.TrimSpace(p.YtDlpBin) != "" {
+		return p.YtDlpBin
+	}
+	return "yt-dlp"
+}
+
+func (p *PulsePlayer) ffmpegBin() string {
+	if p != nil && strings.TrimSpace(p.FFmpegBin) != "" {
+		return p.FFmpegBin
+	}
+	return "ffmpeg"
+}
+
+func (p *PulsePlayer) pacatBin() string {
+	if p != nil && strings.TrimSpace(p.PacatBin) != "" {
+		return p.PacatBin
+	}
+	return "pacat"
+}
+
+func (p *PulsePlayer) cookiesPath() string {
+	if p == nil {
+		return ""
+	}
+	return p.CookiesPath
+}
+
+func (p *PulsePlayer) logger() *slog.Logger {
+	if p != nil && p.Log != nil {
+		return p.Log
+	}
+	return slog.Default()
+}
+
+// Start begins streaming trackURL into sinkName at initialVolume (0-100%) with loudness normalization enabled.
 // onFinish is invoked when the stream completes naturally or errors (not when Stop() is called).
 func (p *PulsePlayer) Start(
 	parentCtx context.Context,
@@ -99,10 +136,33 @@ func (p *PulsePlayer) Start(
 	initialVolume int,
 	onFinish func(naturalEOF bool, err error),
 ) (*PlaybackHandle, error) {
-	if strings.TrimSpace(sinkName) == "" {
+	return p.StartWithOptions(parentCtx, StartOptions{
+		SinkName:          sinkName,
+		TrackURL:          trackURL,
+		InitialVolume:     initialVolume,
+		NormalizeLoudness: true,
+	}, onFinish)
+}
+
+// StartWithOptions begins streaming audio into opts.SinkName.
+// When opts.StreamURL is provided, it tries direct ffmpeg HTTP(S) streaming first and transparently
+// falls back inside the same goroutine to yt-dlp | ffmpeg if zero audio bytes were produced.
+func (p *PulsePlayer) StartWithOptions(
+	parentCtx context.Context,
+	opts StartOptions,
+	onFinish func(naturalEOF bool, err error),
+) (*PlaybackHandle, error) {
+	opts.SinkName = strings.TrimSpace(opts.SinkName)
+	opts.TrackURL = strings.TrimSpace(opts.TrackURL)
+	opts.StreamURL = strings.TrimSpace(opts.StreamURL)
+	if opts.StartPosMs < 0 {
+		opts.StartPosMs = 0
+	}
+
+	if opts.SinkName == "" {
 		return nil, fmt.Errorf("missing PulseAudio sink name")
 	}
-	if strings.TrimSpace(trackURL) == "" {
+	if opts.TrackURL == "" && opts.StreamURL == "" {
 		return nil, fmt.Errorf("missing track URL")
 	}
 
@@ -112,45 +172,11 @@ func (p *PulsePlayer) Start(
 		done:      make(chan struct{}),
 		startedAt: time.Now(),
 	}
-	handle.SetVolume(initialVolume)
-
-	ytArgs := make([]string, 0, 10)
-	if p.CookiesPath != "" {
-		if info, err := os.Stat(p.CookiesPath); err == nil && !info.IsDir() {
-			ytArgs = append(ytArgs, "--cookies", p.CookiesPath)
-		}
-	}
-	ytArgs = append(ytArgs,
-		"--no-playlist",
-		"--no-warnings",
-		"-f", "bestaudio/best",
-		"-o", "-",
-		trackURL,
-	)
-
-	ytCmd := exec.Command(p.YtDlpBin, ytArgs...)
-	ytCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var ytStderr bytes.Buffer
-	ytCmd.Stderr = &ytStderr
-
-	ffCmd := exec.Command(
-		p.FFmpegBin,
-		"-hide_banner",
-		"-loglevel", "error",
-		"-i", "pipe:0",
-		"-vn", "-sn", "-dn",
-		"-f", "f32le",
-		"-acodec", "pcm_f32le",
-		"-ar", "48000",
-		"-ac", "2",
-		"pipe:1",
-	)
-	ffCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var ffStderr bytes.Buffer
-	ffCmd.Stderr = &ffStderr
+	handle.SetVolume(opts.InitialVolume)
+	handle.posMs.Store(calcPositionMs(opts.StartPosMs, 0))
 
 	paCmd := exec.Command(
-		p.PacatBin,
+		p.pacatBin(),
 		"--playback",
 		"--raw",
 		"--format=float32le",
@@ -158,110 +184,175 @@ func (p *PulsePlayer) Start(
 		"--channels=2",
 		"--latency-msec=120",
 		"--process-time-msec=20",
-		"--device="+sinkName,
+		"--device="+opts.SinkName,
 		"--client-name=musicbot-ext",
 	)
 	paCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var paStderr bytes.Buffer
 	paCmd.Stderr = &paStderr
 
-	ytOut, err := ytCmd.StdoutPipe()
-	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("yt-dlp stdout pipe: %w", err)
-	}
-	ffCmd.Stdin = ytOut
-
-	ffOut, err := ffCmd.StdoutPipe()
-	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("ffmpeg stdout pipe: %w", err)
-	}
-
 	paIn, err := paCmd.StdinPipe()
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("pacat stdin pipe: %w", err)
 	}
-
 	if err := paCmd.Start(); err != nil {
 		cancel()
 		return nil, fmt.Errorf("start pacat: %w", err)
 	}
-	if err := ffCmd.Start(); err != nil {
-		killProcessGroup(paCmd)
-		_ = paCmd.Wait()
-		cancel()
-		return nil, fmt.Errorf("start ffmpeg: %w", err)
-	}
-	if err := ytCmd.Start(); err != nil {
-		killProcessGroup(ffCmd)
-		killProcessGroup(paCmd)
-		_ = ffCmd.Wait()
-		_ = paCmd.Wait()
-		cancel()
-		return nil, fmt.Errorf("start yt-dlp: %w", err)
+
+	useDirect := opts.StreamURL != ""
+	var (
+		ytCmd    *exec.Cmd
+		ytOut    io.ReadCloser
+		ytStderr bytes.Buffer
+		ffCmd    *exec.Cmd
+		ffOut    io.ReadCloser
+		ffStderr bytes.Buffer
+	)
+
+	if useDirect {
+		ffCmd = exec.Command(p.ffmpegBin(), buildDirectFFmpegArgs(opts)...)
+		ffCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		ffCmd.Stderr = &ffStderr
+
+		ffOut, err = ffCmd.StdoutPipe()
+		if err != nil {
+			_ = paIn.Close()
+			killProcessGroup(paCmd)
+			_ = paCmd.Wait()
+			cancel()
+			return nil, fmt.Errorf("ffmpeg stdout pipe: %w", err)
+		}
+		if err := ffCmd.Start(); err != nil {
+			_ = paIn.Close()
+			killProcessGroup(paCmd)
+			_ = paCmd.Wait()
+			cancel()
+			return nil, fmt.Errorf("start ffmpeg: %w", err)
+		}
+	} else {
+		ytCmd, ytOut, ffCmd, ffOut, err = p.startPipeStage(opts, &ytStderr, &ffStderr)
+		if err != nil {
+			_ = paIn.Close()
+			killProcessGroup(paCmd)
+			_ = paCmd.Wait()
+			cancel()
+			return nil, err
+		}
 	}
 
 	go func() {
 		defer close(handle.done)
 		defer cancel()
 
-		stopWatcherDone := make(chan struct{})
+		paWatcherDone := make(chan struct{})
+		paWatcherExited := make(chan struct{})
 		go func() {
+			defer close(paWatcherExited)
 			select {
 			case <-ctx.Done():
 				_ = paIn.Close()
-				killProcessGroup(ytCmd)
-				killProcessGroup(ffCmd)
 				killProcessGroup(paCmd)
-			case <-stopWatcherDone:
+			case <-paWatcherDone:
 			}
 		}()
 
-		buf := make([]byte, PCMFrameBytes48kFloat32)
-		var (
-			copyErr    error
-			bytesTotal int64
-		)
-		for {
-			n, rerr := io.ReadFull(ffOut, buf)
-			if n > 0 {
-				// Keep sample-aligned (4-byte float32 stereo pairs = 8 bytes).
-				aligned := n - (n % 8)
-				if aligned > 0 {
-					gain := math.Float32frombits(handle.volBits.Load())
-					scaleFloat32PCMInPlace(buf[:aligned], gain)
-					if _, werr := paIn.Write(buf[:aligned]); werr != nil {
-						copyErr = werr
-						break
+		pumpPCM := func(r io.ReadCloser) (int64, error) {
+			buf := make([]byte, PCMFrameBytes48kFloat32)
+			var (
+				copyErr    error
+				bytesTotal int64
+			)
+			for {
+				n, rerr := io.ReadFull(r, buf)
+				if n > 0 {
+					// Keep sample-aligned (4-byte float32 stereo pairs = 8 bytes).
+					aligned := n - (n % 8)
+					if aligned > 0 {
+						gain := math.Float32frombits(handle.volBits.Load())
+						scaleFloat32PCMInPlace(buf[:aligned], gain)
+						if _, werr := paIn.Write(buf[:aligned]); werr != nil {
+							copyErr = werr
+							break
+						}
+						bytesTotal += int64(aligned)
+						handle.posMs.Store(calcPositionMs(opts.StartPosMs, bytesTotal))
 					}
-					bytesTotal += int64(aligned)
-					handle.posMs.Store((bytesTotal * 1000) / (48000 * 2 * 4))
+				}
+				if rerr != nil {
+					if rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+						copyErr = rerr
+					}
+					break
 				}
 			}
-			if rerr != nil {
-				if rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
-					copyErr = rerr
+			_ = r.Close()
+			return bytesTotal, copyErr
+		}
+
+		var (
+			bytesTotal int64
+			copyErr    error
+			ytErr      error
+			ffErr      error
+			stageErr   error
+		)
+
+		if useDirect {
+			stopFFWatch := watchAndKill(ctx, ffCmd)
+			bytesTotal, copyErr = pumpPCM(ffOut)
+			ffErr = ffCmd.Wait()
+			stopFFWatch()
+
+			// Transparently fall back to yt-dlp | ffmpeg if direct HTTP streaming yielded zero bytes
+			// (e.g. expired stream URL or HTTP 403) and playback was not stopped.
+			if bytesTotal == 0 && !handle.stopped.Load() && ctx.Err() == nil && opts.TrackURL != "" {
+				p.logger().Warn(
+					"direct stream produced no audio; falling back to yt-dlp pipeline",
+					"track_url", opts.TrackURL,
+					"ffmpeg_err", ffErr,
+					"ffmpeg_stderr", firstLine(ffStderr.String()),
+				)
+				copyErr = nil
+				ffErr = nil
+				ytStderr.Reset()
+				ffStderr.Reset()
+
+				fbYtCmd, fbYtOut, fbFfCmd, fbFfOut, err := p.startPipeStage(opts, &ytStderr, &ffStderr)
+				if err != nil {
+					stageErr = err
+				} else {
+					stopFBWatch := watchAndKill(ctx, fbYtCmd, fbFfCmd)
+					bytesTotal, copyErr = pumpPCM(fbFfOut)
+					ffErr = fbFfCmd.Wait()
+					_ = fbYtOut.Close()
+					ytErr = fbYtCmd.Wait()
+					stopFBWatch()
 				}
-				break
 			}
+		} else {
+			stopPipeWatch := watchAndKill(ctx, ytCmd, ffCmd)
+			bytesTotal, copyErr = pumpPCM(ffOut)
+			ffErr = ffCmd.Wait()
+			_ = ytOut.Close()
+			ytErr = ytCmd.Wait()
+			stopPipeWatch()
 		}
 
 		_ = paIn.Close()
-		_ = ffOut.Close()
-
-		ytErr := ytCmd.Wait()
-		ffErr := ffCmd.Wait()
 		paErr := paCmd.Wait()
-		close(stopWatcherDone)
+		close(paWatcherDone)
+		<-paWatcherExited
 
 		if handle.stopped.Load() || ctx.Err() != nil {
 			return
 		}
 
 		var playErr error
-		if bytesTotal == 0 {
+		if stageErr != nil {
+			playErr = stageErr
+		} else if bytesTotal == 0 {
 			switch {
 			case ytErr != nil:
 				playErr = fmt.Errorf("yt-dlp failed: %w (%s)", ytErr, firstLine(ytStderr.String()))
@@ -284,6 +375,65 @@ func (p *PulsePlayer) Start(
 	}()
 
 	return handle, nil
+}
+
+func (p *PulsePlayer) startPipeStage(
+	opts StartOptions,
+	ytStderr *bytes.Buffer,
+	ffStderr *bytes.Buffer,
+) (*exec.Cmd, io.ReadCloser, *exec.Cmd, io.ReadCloser, error) {
+	ytCmd := exec.Command(p.ytDlpBin(), buildYtDlpStreamArgs(p.cookiesPath(), opts.TrackURL)...)
+	ytCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	ytCmd.Stderr = ytStderr
+
+	ffCmd := exec.Command(p.ffmpegBin(), buildPipeFFmpegArgs(opts)...)
+	ffCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	ffCmd.Stderr = ffStderr
+
+	ytOut, err := ytCmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("yt-dlp stdout pipe: %w", err)
+	}
+	ffCmd.Stdin = ytOut
+
+	ffOut, err := ffCmd.StdoutPipe()
+	if err != nil {
+		_ = ytOut.Close()
+		return nil, nil, nil, nil, fmt.Errorf("ffmpeg stdout pipe: %w", err)
+	}
+
+	if err := ffCmd.Start(); err != nil {
+		_ = ytOut.Close()
+		_ = ffOut.Close()
+		return nil, nil, nil, nil, fmt.Errorf("start ffmpeg: %w", err)
+	}
+	if err := ytCmd.Start(); err != nil {
+		killProcessGroup(ffCmd)
+		_ = ffCmd.Wait()
+		_ = ytOut.Close()
+		return nil, nil, nil, nil, fmt.Errorf("start yt-dlp: %w", err)
+	}
+
+	return ytCmd, ytOut, ffCmd, ffOut, nil
+}
+
+func watchAndKill(ctx context.Context, cmds ...*exec.Cmd) func() {
+	done := make(chan struct{})
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		select {
+		case <-ctx.Done():
+			for _, cmd := range cmds {
+				killProcessGroup(cmd)
+			}
+		case <-done:
+		}
+	}()
+	return func() {
+		close(done)
+		<-exited
+	}
 }
 
 func killProcessGroup(cmd *exec.Cmd) {

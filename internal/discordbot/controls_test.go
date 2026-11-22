@@ -1,0 +1,420 @@
+package discordbot
+
+import (
+	"context"
+	"log/slog"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
+
+	"musicbot/internal/config"
+	"musicbot/internal/media"
+	"musicbot/internal/spotify"
+	"musicbot/internal/state"
+)
+
+func TestParseSeekPosition(t *testing.T) {
+	valid := []struct {
+		raw  string
+		want int64
+	}{
+		{"0", 0},
+		{"45", 45_000},
+		{"90", 90_000},
+		{"  125  ", 125_000},
+		{"0:00", 0},
+		{"0:05", 5_000},
+		{"1:30", 90_000},
+		{"12:05", 725_000},
+		{"0:00:00", 0},
+		{"1:02:03", 3_723_000},
+		{"2:30:45", 9_045_000},
+	}
+	for _, tc := range valid {
+		got, err := parseSeekPosition(tc.raw)
+		if err != nil {
+			t.Fatalf("parseSeekPosition(%q) unexpected error: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("parseSeekPosition(%q) = %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"-10",
+		"+10",
+		"-1:30",
+		"1:-30",
+		"1:60",
+		"1:60:00",
+		"1:00:60",
+		"1:2:3:4",
+		"abc",
+		"1:",
+		":30",
+		"1.5",
+		"1 : 30",
+		"999999",
+		"25:00:00",
+	}
+	for _, raw := range invalid {
+		if got, err := parseSeekPosition(raw); err == nil {
+			t.Fatalf("parseSeekPosition(%q) = %d, want error", raw, got)
+		}
+	}
+}
+
+func TestControlButtonIDRoutingAndPauseResumeRendering(t *testing.T) {
+	validCases := []struct {
+		id     string
+		view   string
+		action string
+	}{
+		{"mb:ctrl:status:prev", ctrlViewStatus, ctrlActionPrev},
+		{"mb:ctrl:status:toggle", ctrlViewStatus, ctrlActionToggle},
+		{"mb:ctrl:status:next", ctrlViewStatus, ctrlActionNext},
+		{"mb:ctrl:status:refresh", ctrlViewStatus, ctrlActionRefresh},
+		{"mb:ctrl:queue:prev", ctrlViewQueue, ctrlActionPrev},
+		{"mb:ctrl:queue:toggle", ctrlViewQueue, ctrlActionToggle},
+		{"mb:ctrl:queue:next", ctrlViewQueue, ctrlActionNext},
+		{"mb:ctrl:queue:shuffle", ctrlViewQueue, ctrlActionShuffle},
+		{"mb:ctrl:queue:refresh", ctrlViewQueue, ctrlActionRefresh},
+	}
+	for _, tc := range validCases {
+		v, a, ok := parseControlButtonID(tc.id)
+		if !ok || v != tc.view || a != tc.action {
+			t.Fatalf("parseControlButtonID(%q) = (%q, %q, %v), want (%q, %q, true)", tc.id, v, a, ok, tc.view, tc.action)
+		}
+	}
+
+	invalidIDs := []string{
+		"",
+		"other:ctrl:status:prev",
+		"mb:ctrl:status:shuffle", // shuffle is only on queue
+		"mb:ctrl:status:unknown",
+		"mb:ctrl:unknown:prev",
+		"mb:ctrl:status",
+		"mb:ctrl:status:prev:extra",
+	}
+	for _, id := range invalidIDs {
+		if v, a, ok := parseControlButtonID(id); ok {
+			t.Fatalf("parseControlButtonID(%q) = (%q, %q, true), want false", id, v, a)
+		}
+	}
+
+	// Verify /status row buttons reflect live playing vs paused state.
+	statusPlaying := buildStatusControlRow(false)
+	if len(statusPlaying.Components) != 4 {
+		t.Fatalf("status row button count = %d, want 4", len(statusPlaying.Components))
+	}
+	togglePlaying := statusPlaying.Components[1].(discord.ButtonComponent)
+	if togglePlaying.Label != "Pause" || togglePlaying.Style != discord.ButtonStylePrimary || togglePlaying.CustomID != "mb:ctrl:status:toggle" {
+		t.Fatalf("status playing toggle button = %+v", togglePlaying)
+	}
+
+	statusPaused := buildStatusControlRow(true)
+	togglePaused := statusPaused.Components[1].(discord.ButtonComponent)
+	if togglePaused.Label != "Resume" || togglePaused.Style != discord.ButtonStyleSuccess || togglePaused.CustomID != "mb:ctrl:status:toggle" {
+		t.Fatalf("status paused toggle button = %+v", togglePaused)
+	}
+
+	// Verify /queue row has 5 buttons including Shuffle and reflects paused state.
+	queuePaused := buildQueueControlRow(true)
+	if len(queuePaused.Components) != 5 {
+		t.Fatalf("queue row button count = %d, want 5", len(queuePaused.Components))
+	}
+	qToggle := queuePaused.Components[1].(discord.ButtonComponent)
+	qShuffle := queuePaused.Components[3].(discord.ButtonComponent)
+	if qToggle.Label != "Resume" || qToggle.CustomID != "mb:ctrl:queue:toggle" {
+		t.Fatalf("queue paused toggle button = %+v", qToggle)
+	}
+	if qShuffle.Label != "Shuffle" || qShuffle.CustomID != "mb:ctrl:queue:shuffle" {
+		t.Fatalf("queue shuffle button = %+v", qShuffle)
+	}
+}
+
+func TestBuildStatusAndQueueMessages_WithLiveButtonsAndControlExecution(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "ui.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	guildID := snowflake.ID(5001)
+	chanID := snowflake.ID(5002)
+	userID := snowflake.ID(5003)
+
+	sp := &queueFakeSpotify{
+		fakeSession: fakeSession{
+			status: &spotify.Status{
+				Connected:   false,
+				Stopped:     true,
+				DeviceName:  "YouTube / SoundCloud Mode",
+				Volume:      75,
+				VolumeSteps: 100,
+			},
+		},
+		sinkName:  "mb_ui",
+		audioOnly: true,
+	}
+	res := &fakeMediaResolver{
+		results: map[string]*media.ResolvedTrack{
+			"https://www.youtube.com/watch?v=ui1": {
+				Source:     media.SourceYouTube,
+				URL:        "https://www.youtube.com/watch?v=ui1",
+				Title:      "UI Song 1",
+				Artist:     "Artist 1",
+				DurationMs: 180000,
+			},
+			"https://www.youtube.com/watch?v=ui2": {
+				Source:     media.SourceYouTube,
+				URL:        "https://www.youtube.com/watch?v=ui2",
+				Title:      "UI Song 2",
+				Artist:     "Artist 2",
+				DurationMs: 150000,
+			},
+			"https://www.youtube.com/watch?v=ui3": {
+				Source:     media.SourceYouTube,
+				URL:        "https://www.youtube.com/watch?v=ui3",
+				Title:      "UI Song 3",
+				Artist:     "Artist 3",
+				DurationMs: 140000,
+			},
+		},
+	}
+	player := &fakeExtPlayer{}
+	qc := newQueueCoordinator(guildID.String(), 75, st, sp, res, player, slog.New(slog.DiscardHandler))
+	qc.tailDrainWait = 0
+	defer qc.Close()
+
+	b := &Bot{
+		cfg:      &config.Config{SpotifyDeviceName: "Discord Music Bot", SpotifyInitialVolume: 80},
+		access:   NewAccessControl(nil, nil, nil),
+		spotify:  &fakeSpotifyManager{},
+		store:    st,
+		log:      slog.New(slog.DiscardHandler),
+		sessions: newSessionRegistry(),
+	}
+
+	ctx := context.Background()
+
+	// Idle guild -> /status has no playback buttons.
+	idleEmbed, idleComps, err := b.buildStatusMessage(ctx, guildID, userID)
+	if err != nil {
+		t.Fatalf("buildStatusMessage (idle): %v", err)
+	}
+	if len(idleComps) != 0 || idleEmbed.Title != "Music Bot Status" {
+		t.Fatalf("expected idle status with 0 components, got comps=%d title=%q", len(idleComps), idleEmbed.Title)
+	}
+
+	// Register active audio-only guild session & enqueue 3 tracks.
+	sess := guildSession{
+		guildID:     guildID,
+		channelID:   chanID,
+		ownerUserID: userID,
+		audioOnly:   true,
+		spSession:   sp,
+		queue:       qc,
+	}
+	b.sessions.Set(sess)
+
+	_, _ = qc.Enqueue(ctx, "https://www.youtube.com/watch?v=ui1", userID.String(), false)
+	_, _ = qc.Enqueue(ctx, "https://www.youtube.com/watch?v=ui2", userID.String(), false)
+	_, _ = qc.Enqueue(ctx, "https://www.youtube.com/watch?v=ui3", userID.String(), false)
+
+	// Playing state -> Pause button on both /status and /queue.
+	statusEmbed, statusComps, err := b.buildStatusMessage(ctx, guildID, userID)
+	if err != nil || len(statusComps) != 1 {
+		t.Fatalf("buildStatusMessage (playing): err=%v comps=%d", err, len(statusComps))
+	}
+	if !strings.Contains(statusEmbed.Description, "UI Song 1") {
+		t.Fatalf("status description missing track: %q", statusEmbed.Description)
+	}
+	row := statusComps[0].(discord.ActionRowComponent)
+	if btn := row.Components[1].(discord.ButtonComponent); btn.Label != "Pause" {
+		t.Fatalf("expected Pause button while playing, got %q", btn.Label)
+	}
+
+	// Click toggle -> pauses playback -> button flips to Resume!
+	if err := b.executeControlAction(ctx, sess, ctrlActionToggle); err != nil {
+		t.Fatalf("executeControlAction(toggle -> pause): %v", err)
+	}
+	qEmbed, qComps, err := b.buildQueueMessage(ctx, guildID)
+	if err != nil || len(qComps) != 1 {
+		t.Fatalf("buildQueueMessage (paused): err=%v comps=%d", err, len(qComps))
+	}
+	if !strings.Contains(qEmbed.Description, "Paused") {
+		t.Fatalf("queue embed missing Paused indicator: %q", qEmbed.Description)
+	}
+	qRow := qComps[0].(discord.ActionRowComponent)
+	if btn := qRow.Components[1].(discord.ButtonComponent); btn.Label != "Resume" {
+		t.Fatalf("expected Resume button while paused, got %q", btn.Label)
+	}
+
+	// Click toggle again -> resumes playback -> button flips back to Pause!
+	if err := b.executeControlAction(ctx, sess, ctrlActionToggle); err != nil {
+		t.Fatalf("executeControlAction(toggle -> resume): %v", err)
+	}
+	if isSessionPaused(ctx, sess) {
+		t.Fatal("expected session to be playing after second toggle")
+	}
+
+	// Click shuffle on 2 upcoming songs -> succeeds!
+	if err := b.executeControlAction(ctx, sess, ctrlActionShuffle); err != nil {
+		t.Fatalf("executeControlAction(shuffle): %v", err)
+	}
+
+	// Click next -> advances to next queued song!
+	if err := b.executeControlAction(ctx, sess, ctrlActionNext); err != nil {
+		t.Fatalf("executeControlAction(next): %v", err)
+	}
+	if ext := qc.ExternalStatus(); ext == nil || ext.Item.Title == "UI Song 1" {
+		t.Fatalf("expected Skip control action to advance past UI Song 1, got %+v", ext)
+	}
+}
+
+func TestSlashCommands_All20CommandsRegistered(t *testing.T) {
+	cmds := slashCommands()
+	if len(cmds) != 20 {
+		t.Fatalf("len(slashCommands()) = %d, want 20", len(cmds))
+	}
+	want := map[string]bool{
+		"link": true, "unlink": true, "join": true, "leave": true,
+		"que": true, "queue": true, "remove": true, "move": true,
+		"shuffle": true, "clear": true, "pause": true, "resume": true,
+		"seek": true, "next": true, "previous": true, "volume": true,
+		"quality": true, "status": true, "benchmarks": true, "invite": true,
+	}
+	got := make(map[string]discord.SlashCommandCreate, len(cmds))
+	for _, c := range cmds {
+		sc, ok := c.(discord.SlashCommandCreate)
+		if !ok {
+			t.Fatalf("unexpected non-slash command type: %T", c)
+		}
+		got[sc.Name] = sc
+	}
+	for name := range want {
+		if _, ok := got[name]; !ok {
+			t.Fatalf("missing required slash command /%s", name)
+		}
+	}
+
+	// Verify /que has song + play_next options.
+	queOpts := map[string]bool{}
+	for _, opt := range got["que"].Options {
+		queOpts[opt.OptionName()] = true
+	}
+	if !queOpts["song"] || !queOpts["play_next"] {
+		t.Fatalf("/que options = %v, want song and play_next", queOpts)
+	}
+
+	// Verify /move has from and to with MinValue=1.
+	if len(got["move"].Options) != 2 {
+		t.Fatalf("/move option count = %d, want 2", len(got["move"].Options))
+	}
+	for _, opt := range got["move"].Options {
+		intOpt, ok := opt.(discord.ApplicationCommandOptionInt)
+		if !ok || intOpt.MinValue == nil || *intOpt.MinValue != 1 {
+			t.Fatalf("/move option %q should be Int with MinValue=1: %+v", opt.OptionName(), opt)
+		}
+	}
+
+	// Verify /seek has required position string option.
+	if len(got["seek"].Options) != 1 || got["seek"].Options[0].OptionName() != "position" {
+		t.Fatalf("/seek options = %+v, want [position]", got["seek"].Options)
+	}
+}
+
+func TestFormatDurationMsAndQueueAddMessages(t *testing.T) {
+	if got := formatDurationMs(90_000); got != "1:30" {
+		t.Fatalf("formatDurationMs(90s) = %q, want 1:30", got)
+	}
+	if got := formatDurationMs(3_723_000); got != "1:02:03" {
+		t.Fatalf("formatDurationMs(1h2m3s) = %q, want 1:02:03", got)
+	}
+
+	single := formatQueueAddMessage(&QueueAddResult{
+		Item:          state.QueueItem{Source: "youtube", Title: "LoFi", Artist: "ChilledCow", DurationMs: 120000},
+		TrackCount:    1,
+		PlayNext:      true,
+		QueuePosition: 1,
+	})
+	if !strings.Contains(single, "play next") || !strings.Contains(single, "#1") {
+		t.Fatalf("unexpected play_next single message: %q", single)
+	}
+
+	pl := formatQueueAddMessage(&QueueAddResult{
+		Item:       state.QueueItem{Source: "youtube", Title: "Track 1", DurationMs: 180000},
+		TrackCount: 50,
+		IsPlaylist: true,
+		Truncated:  true,
+		StartedNow: true,
+	})
+	if !strings.Contains(pl, "50") || !strings.Contains(pl, "capped at 50") || !strings.Contains(pl, "49") {
+		t.Fatalf("unexpected truncated playlist message: %q", pl)
+	}
+}
+
+func TestOnComponentInteraction_EnforcesGuildAndMemberACL(t *testing.T) {
+	allowedGuild := snowflake.ID(100)
+	disallowedGuild := snowflake.ID(200)
+	allowedUser := snowflake.ID(300)
+	blockedUser := snowflake.ID(400)
+
+	b := &Bot{
+		access: NewAccessControl(
+			[]snowflake.ID{allowedGuild},
+			map[snowflake.ID]struct{}{allowedUser: {}},
+			nil,
+		),
+		log:      slog.New(slog.DiscardHandler),
+		sessions: newSessionRegistry(),
+	}
+
+	newButtonEvent := func(gid snowflake.ID, uid snowflake.ID, customID string, captured *string) *events.ComponentInteractionCreate {
+		var ci discord.ComponentInteraction
+		raw := `{"type":3,"id":"1","application_id":"2","token":"tok","version":1,"guild_id":"` + gid.String() + `","member":{"user":{"id":"` + uid.String() + `","username":"tester"},"roles":[]},"data":{"component_type":2,"custom_id":"` + customID + `"}}`
+		if err := ci.UnmarshalJSON([]byte(raw)); err != nil {
+			t.Fatalf("UnmarshalJSON ComponentInteraction: %v", err)
+		}
+		return &events.ComponentInteractionCreate{
+			ComponentInteraction: ci,
+			Respond: func(respType discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+				if respType == discord.InteractionResponseTypeCreateMessage {
+					if mc, ok := data.(discord.MessageCreate); ok {
+						*captured = mc.Content
+					}
+				}
+				return nil
+			},
+		}
+	}
+
+	// Disallowed guild is rejected ephemerally.
+	var reply string
+	b.onComponentInteraction(newButtonEvent(disallowedGuild, allowedUser, "mb:ctrl:status:toggle", &reply))
+	if !strings.Contains(reply, "not enabled for this server") {
+		t.Fatalf("disallowed guild reply = %q", reply)
+	}
+
+	// Unauthorized member in allowed guild is rejected ephemerally.
+	reply = ""
+	b.onComponentInteraction(newButtonEvent(allowedGuild, blockedUser, "mb:ctrl:queue:shuffle", &reply))
+	if !strings.Contains(reply, "not authorized") {
+		t.Fatalf("unauthorized user reply = %q", reply)
+	}
+
+	// Unrecognized custom ID is ignored silently.
+	reply = ""
+	b.onComponentInteraction(newButtonEvent(disallowedGuild, blockedUser, "other:button", &reply))
+	if reply != "" {
+		t.Fatalf("expected unknown button ID to be ignored, got reply %q", reply)
+	}
+}
