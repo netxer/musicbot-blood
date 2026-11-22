@@ -5,12 +5,14 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"musicbot/internal/config"
 	"musicbot/internal/discordbot"
 	"musicbot/internal/spotify"
+	"musicbot/internal/state"
 )
 
 func main() {
@@ -29,6 +31,17 @@ func run() int {
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	stateStore, err := state.Open(filepath.Join(cfg.DataDir, "musicbot.db"))
+	if err != nil {
+		log.Error("failed to open SQLite session store", slog.Any("err", err))
+		return 1
+	}
+	defer func() {
+		if err := stateStore.Close(); err != nil {
+			log.Warn("SQLite session store close error", slog.Any("err", err))
+		}
+	}()
+
 	spManager, err := spotify.NewManager(cfg, log)
 	if err != nil {
 		log.Error("failed to initialize Spotify manager", slog.Any("err", err))
@@ -40,7 +53,7 @@ func run() int {
 		}
 	}()
 
-	discordBot, err := discordbot.New(cfg, spManager, log)
+	discordBot, err := discordbot.New(cfg, spManager, stateStore, log)
 	if err != nil {
 		log.Error("failed to initialize Discord bot", slog.Any("err", err))
 		return 1

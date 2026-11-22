@@ -212,6 +212,8 @@
             };
           }
 
+          const contextUri = (state.context && state.context.uri) ? state.context.uri : '';
+
           send({
             type: 'state_changed',
             stopped: false,
@@ -219,6 +221,7 @@
             loading: Boolean(state.loading),
             position_ms: Number(state.position) || 0,
             duration_ms: Number(state.duration) || 0,
+            context_uri: contextUri,
             volume: typeof vol === 'number' ? vol : null,
             track
           });

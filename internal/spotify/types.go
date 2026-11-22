@@ -28,6 +28,8 @@ type Controller interface {
 	Next(ctx context.Context) error
 	Previous(ctx context.Context) error
 	Queue(ctx context.Context, rawInput string) (*QueueResult, error)
+	ResumePlayback(ctx context.Context, contextURI, trackURI string, positionMs int64) error
+	OnStateChange(fn func(*Status))
 	SetVolume(ctx context.Context, percent int) error
 	DeviceName() string
 }
@@ -80,6 +82,7 @@ type AuthPrompt struct {
 
 // TrackInfo describes the currently loaded Spotify track or episode.
 type TrackInfo struct {
+	URI           string
 	Name          string
 	Artists       []string
 	Album         string
@@ -98,6 +101,7 @@ type Status struct {
 	Buffering   bool
 	Volume      uint32
 	VolumeSteps uint32
+	ContextURI  string
 	LastError   string
 	Track       *TrackInfo
 }

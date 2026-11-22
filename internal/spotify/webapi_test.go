@@ -209,3 +209,62 @@ func TestPlayerAPIClient_FetchDisplayTitle(t *testing.T) {
 		t.Fatalf("FetchDisplayTitle oEmbed fallback got (%q, %v)", title, artists)
 	}
 }
+
+func TestPlayerAPIClient_ResumePlayback(t *testing.T) {
+	var requests []playRequestPayload
+	rejectContext := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/me/player/play" || r.Method != http.MethodPut {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var payload playRequestPayload
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		requests = append(requests, payload)
+		if rejectContext && payload.ContextURI != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"status":400,"message":"Invalid context"}}`)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	c := newPlayerAPIClient(srv.Client())
+	c.apiBaseURL = srv.URL
+	ctx := context.Background()
+
+	// 1. Context + track + position_ms.
+	if err := c.ResumePlayback(ctx, "tok", "dev-1", "spotify:playlist:pl1", "spotify:track:t1", 45000); err != nil {
+		t.Fatalf("ResumePlayback with context error: %v", err)
+	}
+	if len(requests) != 1 || requests[0].ContextURI != "spotify:playlist:pl1" ||
+		requests[0].Offset == nil || requests[0].Offset.URI != "spotify:track:t1" ||
+		requests[0].PositionMs != 45000 {
+		t.Fatalf("unexpected context resume payload: %+v", requests)
+	}
+
+	// 2. Fallback from HTTP 400 on synthetic context to track-only uris + position_ms.
+	requests = nil
+	rejectContext = true
+	if err := c.ResumePlayback(ctx, "tok", "dev-1", "spotify:station:mix", "spotify:track:t2", 12000); err != nil {
+		t.Fatalf("ResumePlayback context fallback error: %v", err)
+	}
+	if len(requests) != 2 || len(requests[1].URIs) != 1 || requests[1].URIs[0] != "spotify:track:t2" || requests[1].PositionMs != 12000 {
+		t.Fatalf("expected fallback to track uris with position_ms, got %+v", requests)
+	}
+
+	// 3. Track-only without context.
+	requests = nil
+	rejectContext = false
+	if err := c.ResumePlayback(ctx, "tok", "dev-1", "", "spotify:track:t3", 30000); err != nil {
+		t.Fatalf("ResumePlayback track-only error: %v", err)
+	}
+	if len(requests) != 1 || len(requests[0].URIs) != 1 || requests[0].URIs[0] != "spotify:track:t3" || requests[0].PositionMs != 30000 {
+		t.Fatalf("unexpected track-only payload: %+v", requests)
+	}
+}

@@ -180,19 +180,80 @@ func (c *playerAPIClient) AddToQueue(ctx context.Context, accessToken, deviceID,
 }
 
 func (c *playerAPIClient) StartPlayback(ctx context.Context, accessToken, deviceID, uri string) error {
+	return c.ResumePlayback(ctx, accessToken, deviceID, "", uri, 0)
+}
+
+type playOffset struct {
+	URI string `json:"uri"`
+}
+
+type playRequestPayload struct {
+	ContextURI string      `json:"context_uri,omitempty"`
+	Offset     *playOffset `json:"offset,omitempty"`
+	URIs       []string    `json:"uris,omitempty"`
+	PositionMs int64       `json:"position_ms,omitempty"`
+}
+
+// ResumePlayback resumes Spotify playback from a context/track/position on deviceID,
+// falling back to track-only URIs if Spotify rejects a synthetic context URI.
+func (c *playerAPIClient) ResumePlayback(
+	ctx context.Context,
+	accessToken, deviceID, contextURI, trackURI string,
+	positionMs int64,
+) error {
+	if positionMs < 0 {
+		positionMs = 0
+	}
 	endpoint := c.apiBaseURL + "/v1/me/player/play"
 	if deviceID != "" {
 		endpoint += "?device_id=" + url.QueryEscape(deviceID)
 	}
-	body, err := json.Marshal(struct {
-		URIs []string `json:"uris"`
-	}{
-		URIs: []string{uri},
-	})
-	if err != nil {
-		return fmt.Errorf("marshal play request: %w", err)
+
+	sendPayload := func(payload playRequestPayload) error {
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("marshal play request: %w", err)
+		}
+		return c.doActionRequest(ctx, http.MethodPut, endpoint, accessToken, bytes.NewReader(body))
 	}
-	return c.doActionRequest(ctx, http.MethodPut, endpoint, accessToken, bytes.NewReader(body))
+
+	switch {
+	case contextURI != "" && trackURI != "":
+		err := sendPayload(playRequestPayload{
+			ContextURI: contextURI,
+			Offset:     &playOffset{URI: trackURI},
+			PositionMs: positionMs,
+		})
+		var stErr *apiStatusError
+		if errors.As(err, &stErr) && (stErr.StatusCode == http.StatusBadRequest || stErr.StatusCode == http.StatusForbidden) {
+			return sendPayload(playRequestPayload{
+				URIs:       []string{trackURI},
+				PositionMs: positionMs,
+			})
+		}
+		return err
+	case trackURI != "":
+		return sendPayload(playRequestPayload{
+			URIs:       []string{trackURI},
+			PositionMs: positionMs,
+		})
+	case contextURI != "":
+		return sendPayload(playRequestPayload{
+			ContextURI: contextURI,
+			PositionMs: positionMs,
+		})
+	default:
+		return nil
+	}
+}
+
+type apiStatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *apiStatusError) Error() string {
+	return e.Message
 }
 
 func (c *playerAPIClient) doActionRequest(ctx context.Context, method, endpoint, accessToken string, body io.Reader) error {
@@ -245,9 +306,15 @@ func mapSpotifyAPIError(statusCode int, body []byte) error {
 		msg = strings.TrimSpace(string(body))
 	}
 	if msg == "" {
-		return fmt.Errorf("spotify API returned HTTP %d", statusCode)
+		return &apiStatusError{
+			StatusCode: statusCode,
+			Message:    fmt.Sprintf("spotify API returned HTTP %d", statusCode),
+		}
 	}
-	return fmt.Errorf("spotify API HTTP %d: %s", statusCode, msg)
+	return &apiStatusError{
+		StatusCode: statusCode,
+		Message:    fmt.Sprintf("spotify API HTTP %d: %s", statusCode, msg),
+	}
 }
 
 // FetchDisplayTitle resolves track/episode title and artist names best-effort for Discord feedback.

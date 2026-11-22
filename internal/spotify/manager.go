@@ -693,10 +693,12 @@ type websdkSession struct {
 	paused         bool
 	buffering      bool
 	volume         float64
+	contextURI     string
 	lastError      string
 	track          *TrackInfo
 	basePosMs      int64
 	stateUpdatedAt time.Time
+	onStateChange  func(*Status)
 }
 
 type wsInboundMsg struct {
@@ -714,6 +716,7 @@ type wsInboundMsg struct {
 	Loading    bool     `json:"loading"`
 	PositionMs int64    `json:"position_ms"`
 	DurationMs int      `json:"duration_ms"`
+	ContextURI string   `json:"context_uri"`
 	Volume     *float64 `json:"volume"`
 	Track      *struct {
 		Name     string   `json:"name"`
@@ -856,40 +859,50 @@ func (s *websdkSession) respondTokenRequest(ctx context.Context, conn *websocket
 
 func (s *websdkSession) applyPlayerState(msg *wsInboundMsg) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if msg.Stopped {
 		s.stopped = true
 		s.paused = false
 		s.buffering = false
+		s.contextURI = ""
 		s.track = nil
 		s.basePosMs = 0
 		s.stateUpdatedAt = time.Now()
-		return
-	}
-
-	s.stopped = false
-	s.paused = msg.Paused
-	s.buffering = msg.Loading
-	s.basePosMs = msg.PositionMs
-	s.stateUpdatedAt = time.Now()
-	if !msg.Paused && !msg.Loading {
-		s.lastError = ""
-	}
-	if msg.Volume != nil && !math.IsNaN(*msg.Volume) {
-		s.volume = clampFloat(*msg.Volume, 0, 1)
-	}
-	if msg.Track != nil {
-		s.track = &TrackInfo{
-			Name:          msg.Track.Name,
-			Artists:       append([]string(nil), msg.Track.Artists...),
-			Album:         msg.Track.Album,
-			AlbumCoverURL: msg.Track.CoverURL,
-			PositionMs:    msg.PositionMs,
-			DurationMs:    msg.DurationMs,
-		}
 	} else {
-		s.track = nil
+		s.stopped = false
+		s.paused = msg.Paused
+		s.buffering = msg.Loading
+		s.contextURI = msg.ContextURI
+		s.basePosMs = msg.PositionMs
+		s.stateUpdatedAt = time.Now()
+		if !msg.Paused && !msg.Loading {
+			s.lastError = ""
+		}
+		if msg.Volume != nil && !math.IsNaN(*msg.Volume) {
+			s.volume = clampFloat(*msg.Volume, 0, 1)
+		}
+		if msg.Track != nil {
+			s.track = &TrackInfo{
+				URI:           msg.Track.URI,
+				Name:          msg.Track.Name,
+				Artists:       append([]string(nil), msg.Track.Artists...),
+				Album:         msg.Track.Album,
+				AlbumCoverURL: msg.Track.CoverURL,
+				PositionMs:    msg.PositionMs,
+				DurationMs:    msg.DurationMs,
+			}
+		} else {
+			s.track = nil
+		}
+	}
+	cb := s.onStateChange
+	var snap *Status
+	if cb != nil {
+		snap = s.snapshotStatusLocked()
+	}
+	s.mu.Unlock()
+
+	if cb != nil {
+		go cb(snap)
 	}
 }
 
@@ -962,7 +975,10 @@ func (s *websdkSession) sendCommand(ctx context.Context, action string, extra ma
 func (s *websdkSession) Status(_ context.Context) (*Status, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.snapshotStatusLocked(), nil
+}
 
+func (s *websdkSession) snapshotStatusLocked() *Status {
 	out := &Status{
 		Connected:   s.connected,
 		Username:    s.username,
@@ -972,6 +988,7 @@ func (s *websdkSession) Status(_ context.Context) (*Status, error) {
 		Buffering:   s.buffering,
 		Volume:      uint32(math.Round(s.volume * 100)),
 		VolumeSteps: 100,
+		ContextURI:  s.contextURI,
 		LastError:   s.lastError,
 	}
 	if s.track != nil {
@@ -990,7 +1007,13 @@ func (s *websdkSession) Status(_ context.Context) (*Status, error) {
 		cp.PositionMs = pos
 		out.Track = &cp
 	}
-	return out, nil
+	return out
+}
+
+func (s *websdkSession) OnStateChange(fn func(*Status)) {
+	s.mu.Lock()
+	s.onStateChange = fn
+	s.mu.Unlock()
 }
 
 func (s *websdkSession) AuthPrompt() *AuthPrompt {
@@ -1013,6 +1036,25 @@ func (s *websdkSession) Previous(ctx context.Context) error {
 	return s.sendCommand(ctx, "previous", nil)
 }
 
+func (s *websdkSession) doWithTokenRetry(ctx context.Context, fn func(token string) error) (string, error) {
+	token, err := s.tokens.AccessToken(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	err = fn(token)
+	if errors.Is(err, ErrAuthExpired) {
+		s.tokens.Invalidate()
+		freshTok, refreshErr := s.tokens.AccessToken(ctx)
+		if refreshErr != nil {
+			return "", refreshErr
+		}
+		token = freshTok
+		err = fn(token)
+	}
+	return token, err
+}
+
 func (s *websdkSession) Queue(ctx context.Context, rawInput string) (*QueueResult, error) {
 	resolved, err := resolveShortSpotifyURL(ctx, s.manager.playerAPI.httpClient, rawInput)
 	if err != nil {
@@ -1032,33 +1074,21 @@ func (s *websdkSession) Queue(ctx context.Context, rawInput string) (*QueueResul
 		return nil, fmt.Errorf("spotify session is closed")
 	}
 
-	token, err := s.tokens.AccessToken(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	api := s.manager.playerAPI
-	queueOrStart := func(tok string) (bool, error) {
+	var startedDirect bool
+	token, err := s.doWithTokenRetry(ctx, func(tok string) error {
 		if stopped {
-			return true, api.StartPlayback(ctx, tok, deviceID, uri)
+			startedDirect = true
+			return api.StartPlayback(ctx, tok, deviceID, uri)
 		}
-		err := api.AddToQueue(ctx, tok, deviceID, uri)
-		if errors.Is(err, errNoActiveDevice) {
-			return true, api.StartPlayback(ctx, tok, deviceID, uri)
+		callErr := api.AddToQueue(ctx, tok, deviceID, uri)
+		if errors.Is(callErr, errNoActiveDevice) {
+			startedDirect = true
+			return api.StartPlayback(ctx, tok, deviceID, uri)
 		}
-		return false, err
-	}
-
-	startedDirect, err := queueOrStart(token)
-	if errors.Is(err, ErrAuthExpired) {
-		s.tokens.Invalidate()
-		if freshTok, refreshErr := s.tokens.AccessToken(ctx); refreshErr == nil {
-			token = freshTok
-			startedDirect, err = queueOrStart(token)
-		} else {
-			err = refreshErr
-		}
-	}
+		startedDirect = false
+		return callErr
+	})
 	if err != nil {
 		if errors.Is(err, errNoActiveDevice) {
 			return nil, fmt.Errorf("Spotify device %q is not active yet; try again in a moment", s.deviceName)
@@ -1076,6 +1106,50 @@ func (s *websdkSession) Queue(ctx context.Context, rawInput string) (*QueueResul
 		Artists:       artists,
 		StartedDirect: startedDirect,
 	}, nil
+}
+
+func (s *websdkSession) ResumePlayback(ctx context.Context, contextURI, trackURI string, positionMs int64) error {
+	if contextURI == "" && trackURI == "" {
+		return nil
+	}
+
+	s.mu.Lock()
+	closed := s.closed
+	deviceID := s.deviceID
+	s.mu.Unlock()
+	if closed {
+		return fmt.Errorf("spotify session is closed")
+	}
+
+	api := s.manager.playerAPI
+	backoffs := []time.Duration{
+		500 * time.Millisecond,
+		1000 * time.Millisecond,
+		1500 * time.Millisecond,
+		2000 * time.Millisecond,
+	}
+
+	var err error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		_, err = s.doWithTokenRetry(ctx, func(tok string) error {
+			return api.ResumePlayback(ctx, tok, deviceID, contextURI, trackURI, positionMs)
+		})
+		if !errors.Is(err, errNoActiveDevice) || attempt == len(backoffs) {
+			break
+		}
+
+		timer := time.NewTimer(backoffs[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if errors.Is(err, errNoActiveDevice) {
+		return fmt.Errorf("Spotify device %q is not active yet; try again in a moment", s.deviceName)
+	}
+	return err
 }
 
 func (s *websdkSession) SetVolume(ctx context.Context, percent int) error {

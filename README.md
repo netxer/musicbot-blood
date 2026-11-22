@@ -6,7 +6,8 @@ A Go Discord bot where each Discord user links their own Spotify Premium account
 
 - **Per-user Spotify OAuth2 (`/link` & `/unlink`)**: Each user gets a private OAuth2 authorization link to connect their personal Spotify Premium account; tokens are stored per user under `/data/users/<discord_user_id>/oauth.json` and automatically refreshed.
 - **Official Web Playback SDK + Widevine DRM**: Uses Google Chrome's bundled Widevine CDM rather than legacy `go-librespot` eSDK v1 raw AES keys, so newly created and non-grandfathered Spotify Premium accounts work normally.
-- **On-demand isolated sessions**: Each server's `/join` spawns an isolated PulseAudio null sink (`48 kHz` stereo `s16le`) + Chrome player session and tears down Chrome and the PulseAudio sink cleanly on `/leave` or auto-leave.
+- **On-demand isolated sessions**: Each server's `/join` spawns an isolated PulseAudio null sink (`48 kHz` stereo `float32le`) + Chrome player session and tears down Chrome and the PulseAudio sink cleanly on `/leave` or auto-leave.
+- **Restart & update resume (SQLite)**: Active voice channels, host users, volume, and live Spotify playback state (`context_uri`, `track_uri`, `position_ms`) are persisted to `/data/musicbot.db`. After a container restart or update, the bot automatically rejoins occupied voice channels and resumes playback where it left off.
 - **Simultaneous multi-server playback**: Server A can stream User A's Spotify while Server B independently streams User B's Spotify at the same time.
 - **Silence gating & Opus framing**: `parec` feeds `48 kHz` PCM directly into `libopus` with automatic silence gating so Discord's speaking indicator turns off when playback pauses or stops.
 - **Access control & auto-leave**:
