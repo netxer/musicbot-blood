@@ -876,3 +876,58 @@ func TestPipeline_SetBitrateAndQualityPresets(t *testing.T) {
 		t.Fatal("expected error for above-max bitrate 600000")
 	}
 }
+
+func TestPipeline_ResetBufferReArmsPrebuffer(t *testing.T) {
+	pr, pw := io.Pipe()
+	enc := &mockFloat32Encoder{}
+	p := newPipelineWithIO48kFloat32(pr, enc, slog.New(slog.DiscardHandler))
+	defer func() { _ = p.Close() }()
+	defer func() { _ = pw.Close() }()
+
+	provider := p.NewFrameProvider()
+	defer provider.Close()
+	sp := provider.(statefulProvider)
+
+	// Fill prebufferFrames for track 1.
+	for i := range prebufferFrames {
+		if _, err := pw.Write(buildTestFloat32Block48k(float32(i+1) * 0.01)); err != nil {
+			t.Fatalf("write track 1 frame %d: %v", i, err)
+		}
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if enc.encodeCount.Load() >= prebufferFrames {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Clear buffer for new song request and verify old track frames are discarded and prebuffer is re-armed.
+	p.ResetBuffer()
+	f, active, err := sp.ProvideOpusFrameState()
+	if err != nil || active || len(f) != 0 {
+		t.Fatalf("after ResetBuffer: got len=%d active=%v err=%v, want empty/prebuffering", len(f), active, err)
+	}
+
+	// Push prebufferFrames for track 2 and verify first popped frame belongs to track 2.
+	for i := range prebufferFrames {
+		if _, err := pw.Write(buildTestFloat32Block48k(0.5 + float32(i)*0.005)); err != nil {
+			t.Fatalf("write track 2 frame %d: %v", i, err)
+		}
+	}
+	deadline = time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if enc.encodeCount.Load() >= 2*prebufferFrames {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	f, active, err = sp.ProvideOpusFrameState()
+	if err != nil || !active || len(f) != 6 {
+		t.Fatalf("track 2 first frame: got len=%d active=%v err=%v", len(f), active, err)
+	}
+	if got := math.Float32frombits(binary.LittleEndian.Uint32(f[0:4])); got != 0.5 {
+		t.Fatalf("track 2 first sample = %v, want 0.5", got)
+	}
+}

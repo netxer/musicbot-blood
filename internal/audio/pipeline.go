@@ -481,6 +481,11 @@ func (p *Pipeline) ResetIntervalStats() {
 	p.queue.resetQueueStats()
 }
 
+// ResetBuffer clears any queued Opus frames and re-arms the 1-second prebuffer.
+func (p *Pipeline) ResetBuffer() {
+	p.queue.reset()
+}
+
 // NewFrameProvider returns a fresh OpusFrameProvider attached to this pipeline.
 // Any previously issued provider becomes detached from receiving future frames.
 func (p *Pipeline) NewFrameProvider() voice.OpusFrameProvider {
