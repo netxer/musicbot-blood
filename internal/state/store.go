@@ -87,7 +87,31 @@ CREATE TABLE IF NOT EXISTS play_queue (
 );
 
 CREATE INDEX IF NOT EXISTS idx_play_queue_guild_id
-ON play_queue (guild_id, id ASC);`
+ON play_queue (guild_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS last_playback (
+	guild_id          TEXT PRIMARY KEY,
+	owner_user_id     TEXT NOT NULL DEFAULT '',
+	volume            INTEGER NOT NULL DEFAULT 80,
+	audio_only        INTEGER NOT NULL DEFAULT 0,
+	context_uri       TEXT NOT NULL DEFAULT '',
+	track_uri         TEXT NOT NULL DEFAULT '',
+	track_title       TEXT NOT NULL DEFAULT '',
+	track_artist      TEXT NOT NULL DEFAULT '',
+	position_ms       INTEGER NOT NULL DEFAULT 0,
+	ext_source        TEXT NOT NULL DEFAULT '',
+	ext_url           TEXT NOT NULL DEFAULT '',
+	ext_title         TEXT NOT NULL DEFAULT '',
+	ext_artist        TEXT NOT NULL DEFAULT '',
+	ext_duration_ms   INTEGER NOT NULL DEFAULT 0,
+	ext_thumbnail_url TEXT NOT NULL DEFAULT '',
+	ext_position_ms   INTEGER NOT NULL DEFAULT 0,
+	left_at           INTEGER NOT NULL,
+	expires_at        INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_last_playback_expires
+ON last_playback (expires_at ASC);`
 
 var addColumnMigrations = []string{
 	`ALTER TABLE active_sessions ADD COLUMN audio_only INTEGER NOT NULL DEFAULT 0;`,
@@ -178,6 +202,40 @@ type SavedSession struct {
 	UpdatedAt       time.Time
 }
 
+// LastPlaybackTTL is how long the bot remembers the last track played before leaving for /rejoin.
+const LastPlaybackTTL = 24 * time.Hour
+
+// LastPlayback records the last active track/position when the bot left a guild's voice channel,
+// retained for 24 hours so /rejoin can resume where playback left off.
+type LastPlayback struct {
+	GuildID         string
+	OwnerUserID     string
+	Volume          int
+	AudioOnly       bool
+	ContextURI      string
+	TrackURI        string
+	TrackTitle      string
+	TrackArtist     string
+	PositionMs      int64
+	ExtSource       string
+	ExtURL          string
+	ExtTitle        string
+	ExtArtist       string
+	ExtDurationMs   int64
+	ExtThumbnailURL string
+	ExtPositionMs   int64
+	LeftAt          time.Time
+	ExpiresAt       time.Time
+}
+
+// HasTrack reports whether this snapshot contains a resumable Spotify or YouTube/SoundCloud track.
+func (l LastPlayback) HasTrack() bool {
+	return l.ExtURL != "" || l.TrackURI != "" || l.ContextURI != ""
+}
+
+const lastPlaybackColumns = `guild_id, owner_user_id, volume, audio_only, context_uri, track_uri, track_title, track_artist, position_ms,
+	ext_source, ext_url, ext_title, ext_artist, ext_duration_ms, ext_thumbnail_url, ext_position_ms, left_at, expires_at`
+
 const savedSessionColumns = `guild_id, channel_id, owner_user_id, volume, context_uri, track_uri, position_ms, was_playing,
 	audio_only, ext_source, ext_url, ext_title, ext_artist, ext_duration_ms, ext_thumbnail_url, ext_position_ms, ext_was_playing, ext_paused,
 	updated_at`
@@ -228,7 +286,9 @@ func Open(dbPath string) (*Store, error) {
 		}
 	}
 
-	return &Store{db: db}, nil
+	st := &Store{db: db}
+	_, _ = st.PruneExpiredLastPlayback(ctx, time.Now().UTC())
+	return st, nil
 }
 
 func isDuplicateColumnErr(err error) bool {
@@ -973,6 +1033,119 @@ func (s *Store) ClearQueue(ctx context.Context, guildID string) (int64, error) {
 	return n, nil
 }
 
+// SaveLastPlayback persists a guild's last active track/position for /rejoin (default 24h TTL)
+// and opportunistically deletes any expired rows.
+func (s *Store) SaveLastPlayback(ctx context.Context, rec LastPlayback) error {
+	now := time.Now().UTC()
+	leftAt := rec.LeftAt.UTC()
+	if leftAt.IsZero() {
+		leftAt = now
+	}
+	expiresAt := rec.ExpiresAt.UTC()
+	if expiresAt.IsZero() {
+		expiresAt = leftAt.Add(LastPlaybackTTL)
+	}
+	if rec.PositionMs < 0 {
+		rec.PositionMs = 0
+	}
+	if rec.ExtPositionMs < 0 {
+		rec.ExtPositionMs = 0
+	}
+
+	const q = `
+INSERT INTO last_playback (
+	` + lastPlaybackColumns + `
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(guild_id) DO UPDATE SET
+	owner_user_id     = excluded.owner_user_id,
+	volume            = excluded.volume,
+	audio_only        = excluded.audio_only,
+	context_uri       = excluded.context_uri,
+	track_uri         = excluded.track_uri,
+	track_title       = excluded.track_title,
+	track_artist      = excluded.track_artist,
+	position_ms       = excluded.position_ms,
+	ext_source        = excluded.ext_source,
+	ext_url           = excluded.ext_url,
+	ext_title         = excluded.ext_title,
+	ext_artist        = excluded.ext_artist,
+	ext_duration_ms   = excluded.ext_duration_ms,
+	ext_thumbnail_url = excluded.ext_thumbnail_url,
+	ext_position_ms   = excluded.ext_position_ms,
+	left_at           = excluded.left_at,
+	expires_at        = excluded.expires_at;`
+
+	if _, err := s.db.ExecContext(
+		ctx,
+		q,
+		rec.GuildID,
+		rec.OwnerUserID,
+		rec.Volume,
+		boolToInt(rec.AudioOnly),
+		rec.ContextURI,
+		rec.TrackURI,
+		rec.TrackTitle,
+		rec.TrackArtist,
+		rec.PositionMs,
+		rec.ExtSource,
+		rec.ExtURL,
+		rec.ExtTitle,
+		rec.ExtArtist,
+		rec.ExtDurationMs,
+		rec.ExtThumbnailURL,
+		rec.ExtPositionMs,
+		leftAt.Unix(),
+		expiresAt.Unix(),
+	); err != nil {
+		return fmt.Errorf("save last playback %s: %w", rec.GuildID, err)
+	}
+	_, _ = s.PruneExpiredLastPlayback(ctx, now)
+	return nil
+}
+
+// GetLastPlayback returns the non-expired last playback snapshot for guildID.
+// If the stored record has passed its 24h expiration, it is deleted and (nil, nil) is returned.
+func (s *Store) GetLastPlayback(ctx context.Context, guildID string) (*LastPlayback, error) {
+	const q = `
+SELECT ` + lastPlaybackColumns + `
+FROM last_playback
+WHERE guild_id = ?;`
+
+	rec, err := scanLastPlayback(s.db.QueryRowContext(ctx, q, guildID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get last playback %s: %w", guildID, err)
+	}
+	if !time.Now().UTC().Before(rec.ExpiresAt) {
+		_ = s.DeleteLastPlayback(ctx, guildID)
+		return nil, nil
+	}
+	return &rec, nil
+}
+
+// DeleteLastPlayback deletes the stored last playback snapshot for guildID.
+func (s *Store) DeleteLastPlayback(ctx context.Context, guildID string) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM last_playback WHERE guild_id = ?;`, guildID); err != nil {
+		return fmt.Errorf("delete last playback %s: %w", guildID, err)
+	}
+	return nil
+}
+
+// PruneExpiredLastPlayback deletes all last_playback records whose expires_at <= now.
+func (s *Store) PruneExpiredLastPlayback(ctx context.Context, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM last_playback WHERE expires_at <= ?;`, now.Unix())
+	if err != nil {
+		return 0, fmt.Errorf("prune expired last playback: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // Close checkpoints the WAL and closes the underlying SQLite database.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
@@ -1049,4 +1222,40 @@ func scanQueueItem(scanner rowScanner) (QueueItem, error) {
 	}
 	item.CreatedAt = time.UnixMilli(createdMilli).UTC()
 	return item, nil
+}
+
+func scanLastPlayback(scanner rowScanner) (LastPlayback, error) {
+	var (
+		rec          LastPlayback
+		audioOnlyInt int
+		leftUnix     int64
+		expiresUnix  int64
+	)
+	err := scanner.Scan(
+		&rec.GuildID,
+		&rec.OwnerUserID,
+		&rec.Volume,
+		&audioOnlyInt,
+		&rec.ContextURI,
+		&rec.TrackURI,
+		&rec.TrackTitle,
+		&rec.TrackArtist,
+		&rec.PositionMs,
+		&rec.ExtSource,
+		&rec.ExtURL,
+		&rec.ExtTitle,
+		&rec.ExtArtist,
+		&rec.ExtDurationMs,
+		&rec.ExtThumbnailURL,
+		&rec.ExtPositionMs,
+		&leftUnix,
+		&expiresUnix,
+	)
+	if err != nil {
+		return LastPlayback{}, err
+	}
+	rec.AudioOnly = audioOnlyInt != 0
+	rec.LeftAt = time.Unix(leftUnix, 0).UTC()
+	rec.ExpiresAt = time.Unix(expiresUnix, 0).UTC()
+	return rec, nil
 }

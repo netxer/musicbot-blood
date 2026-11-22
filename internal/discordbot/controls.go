@@ -16,6 +16,7 @@ import (
 	"musicbot/internal/audio"
 	"musicbot/internal/media"
 	"musicbot/internal/spotify"
+	"musicbot/internal/state"
 )
 
 const (
@@ -27,11 +28,16 @@ const (
 	ctrlActionNext    = "next"
 	ctrlActionShuffle = "shuffle"
 	ctrlActionRefresh = "refresh"
+	ctrlActionVolDown = "voldown"
+	ctrlActionVolUp   = "volup"
+	ctrlActionLeave   = "leave"
 
 	maxSeekSeconds = 24 * 3600 // 24 hours upper bound against integer overflow
 
 	spotifyControlSyncTimeout      = 2 * time.Second
 	spotifyControlSyncPollInterval = 75 * time.Millisecond
+	statusMenuVolumeStep           = 10
+	statusMenuUpNextPreviewLimit   = 5
 )
 
 // parseSeekPosition parses a user-supplied playback position in SS, MM:SS, or HH:MM:SS format
@@ -119,10 +125,10 @@ func parseControlButtonID(customID string) (view, action string, ok bool) {
 		return "", "", false
 	}
 	switch action {
-	case ctrlActionPrev, ctrlActionToggle, ctrlActionNext, ctrlActionRefresh:
+	case ctrlActionPrev, ctrlActionToggle, ctrlActionNext, ctrlActionShuffle, ctrlActionRefresh:
 		return view, action, true
-	case ctrlActionShuffle:
-		if view == ctrlViewQueue {
+	case ctrlActionVolDown, ctrlActionVolUp, ctrlActionLeave:
+		if view == ctrlViewStatus {
 			return view, action, true
 		}
 		return "", "", false
@@ -145,6 +151,15 @@ func buildStatusControlRow(paused bool) discord.ActionRowComponent {
 		buildPauseResumeButton(ctrlViewStatus, paused),
 		discord.NewSecondaryButton("Next", makeControlButtonID(ctrlViewStatus, ctrlActionNext)),
 		discord.NewSecondaryButton("Refresh", makeControlButtonID(ctrlViewStatus, ctrlActionRefresh)),
+	)
+}
+
+func buildStatusMenuActionRow() discord.ActionRowComponent {
+	return discord.NewActionRow(
+		discord.NewSecondaryButton("Vol -", makeControlButtonID(ctrlViewStatus, ctrlActionVolDown)),
+		discord.NewSecondaryButton("Vol +", makeControlButtonID(ctrlViewStatus, ctrlActionVolUp)),
+		discord.NewSecondaryButton("Shuffle", makeControlButtonID(ctrlViewStatus, ctrlActionShuffle)),
+		discord.NewDangerButton("Leave", makeControlButtonID(ctrlViewStatus, ctrlActionLeave)),
 	)
 }
 
@@ -238,6 +253,10 @@ func (b *Bot) handleControlButton(
 		embed, components, renderErr = b.buildQueueMessage(renderCtx, guildID)
 	}
 
+	if view == ctrlViewStatus && e.Message.ID != 0 && e.Message.ChannelID != 0 {
+		b.setStatusMenu(guildID, e.Message.ChannelID, e.Message.ID, userID)
+	}
+
 	if renderErr != nil {
 		if actionErr == nil {
 			actionErr = renderErr
@@ -251,6 +270,9 @@ func (b *Bot) handleControlButton(
 			Components: &components,
 		}); err != nil {
 			b.log.Warn("failed to update interactive control message", slog.String("view", view), slog.Any("err", err))
+		}
+		if view == ctrlViewQueue && action != ctrlActionRefresh && actionErr == nil {
+			b.refreshStatusMenuAsync(guildID)
 		}
 	}
 
@@ -320,12 +342,60 @@ func (b *Bot) executeControlAction(ctx context.Context, sess guildSession, actio
 		}
 		return nil
 
+	case ctrlActionVolDown:
+		return b.adjustSessionVolume(ctx, sess, -statusMenuVolumeStep)
+
+	case ctrlActionVolUp:
+		return b.adjustSessionVolume(ctx, sess, statusMenuVolumeStep)
+
+	case ctrlActionLeave:
+		b.leaveGuildSession(sess.guildID, "user clicked Leave in main menu")
+		return nil
+
 	case ctrlActionRefresh:
 		return nil
 
 	default:
 		return fmt.Errorf("unknown control action %q", action)
 	}
+}
+
+func (b *Bot) adjustSessionVolume(ctx context.Context, sess guildSession, delta int) error {
+	cur := b.cfg.SpotifyInitialVolume
+	if sess.queue != nil {
+		if ext := sess.queue.ExternalStatus(); ext != nil {
+			cur = ext.Volume
+		} else if sess.spSession != nil {
+			if st, err := sess.spSession.Status(ctx); err == nil && st != nil {
+				cur = volumePercentFromStatus(st, cur)
+			}
+		}
+	} else if sess.spSession != nil {
+		if st, err := sess.spSession.Status(ctx); err == nil && st != nil {
+			cur = volumePercentFromStatus(st, cur)
+		}
+	}
+
+	next := cur + delta
+	if next < 0 {
+		next = 0
+	} else if next > 100 {
+		next = 100
+	}
+
+	if sess.queue != nil {
+		sess.queue.SetVolume(next)
+	}
+	if sess.spSession != nil {
+		if err := sess.spSession.SetVolume(ctx, next); err != nil {
+			if sess.queue != nil && sess.queue.IsPlayingExternal() {
+				return nil
+			}
+			return err
+		}
+		b.persistSessionSnapshot(sess.guildID, sess.spSession, next)
+	}
+	return nil
 }
 
 func isSessionPaused(ctx context.Context, sess guildSession) bool {
@@ -461,13 +531,22 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 
 	sess, hasSess := b.sessions.GetByGuild(guildID)
 	if !hasSess {
+		idleFields := []discord.EmbedField{
+			{Name: "Server Session", Value: "Idle — run `/join` or `/rejoin` in a voice channel", Inline: &inlineTrue},
+			{Name: "Your Spotify", Value: linkText, Inline: &inlineTrue},
+		}
+		if lpStore, ok := b.store.(LastPlaybackStore); ok && lpStore != nil {
+			if last, lpErr := lpStore.GetLastPlayback(ctx, guildID.String()); lpErr == nil && last != nil && last.HasTrack() {
+				idleFields = append(idleFields, discord.EmbedField{
+					Name:  "Last Played (24h)",
+					Value: fmt.Sprintf("%s · Run `/rejoin` to resume", formatLastPlaybackDisplay(last)),
+				})
+			}
+		}
 		embed := discord.Embed{
-			Title: "Music Bot Status",
-			Color: spotifyGreenColor,
-			Fields: []discord.EmbedField{
-				{Name: "Server Session", Value: "Idle — run `/join` in a voice channel", Inline: &inlineTrue},
-				{Name: "Your Spotify", Value: linkText, Inline: &inlineTrue},
-			},
+			Title:  "Music Bot — Main Menu",
+			Color:  spotifyGreenColor,
+			Fields: idleFields,
 		}
 		return embed, nil, nil
 	}
@@ -551,11 +630,13 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 			Inline: &inlineTrue,
 		})
 	}
+	var upcoming []state.QueueItem
 	if qs, ok := b.store.(QueueStore); ok && qs != nil {
-		if qCount, qErr := qs.QueueCount(ctx, guildID.String()); qErr == nil && qCount > 0 {
+		if items, qErr := qs.ListQueue(ctx, guildID.String()); qErr == nil && len(items) > 0 {
+			upcoming = items
 			fields = append(fields, discord.EmbedField{
 				Name:   "Queue",
-				Value:  fmt.Sprintf("%d song(s) (`/queue`)", qCount),
+				Value:  fmt.Sprintf("%d song(s) (`/queue`)", len(items)),
 				Inline: &inlineTrue,
 			})
 		}
@@ -572,12 +653,18 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 			Inline: &inlineTrue,
 		})
 	}
+	if len(upcoming) > 0 {
+		fields = append(fields, discord.EmbedField{
+			Name:  fmt.Sprintf("Up Next (%d)", len(upcoming)),
+			Value: formatStatusUpNextPreview(upcoming),
+		})
+	}
 	if st != nil && st.LastError != "" && extNP == nil && !isAudioOnly {
 		fields = append(fields, discord.EmbedField{Name: "Playback Notice", Value: st.LastError})
 	}
 
 	embed := discord.Embed{
-		Title:  "Music Bot Status",
+		Title:  "Music Bot — Main Menu",
 		Color:  spotifyGreenColor,
 		Fields: fields,
 	}
@@ -622,8 +709,146 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 		}
 	}
 
-	components := []discord.LayoutComponent{buildStatusControlRow(isPaused)}
+	components := []discord.LayoutComponent{
+		buildStatusControlRow(isPaused),
+		buildStatusMenuActionRow(),
+	}
 	return embed, components, nil
+}
+
+func formatStatusUpNextPreview(upcoming []state.QueueItem) string {
+	var sb strings.Builder
+	limit := min(len(upcoming), statusMenuUpNextPreviewLimit)
+	for i := 0; i < limit; i++ {
+		item := upcoming[i]
+		srcLabel := media.Source(item.Source).Label()
+		line := fmt.Sprintf("%d. `[%s]` %s\n", i+1, srcLabel, formatQueueItemDisplay(&item))
+		if sb.Len()+len(line) > 950 {
+			limit = i
+			break
+		}
+		sb.WriteString(line)
+	}
+	if remaining := len(upcoming) - limit; remaining > 0 {
+		sb.WriteString(fmt.Sprintf("*…and %d more (`/queue`)*", remaining))
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func formatLastPlaybackDisplay(last *state.LastPlayback) string {
+	if last == nil {
+		return "track"
+	}
+	if last.ExtURL != "" {
+		title := strings.TrimSpace(last.ExtTitle)
+		if title == "" {
+			title = last.ExtURL
+		}
+		src := media.Source(last.ExtSource).Label()
+		pos := ""
+		if last.ExtPositionMs > 0 {
+			pos = fmt.Sprintf(" at `%s`", formatDurationMs(last.ExtPositionMs))
+		}
+		if artist := strings.TrimSpace(last.ExtArtist); artist != "" {
+			return fmt.Sprintf("**%s** — %s (%s%s)", title, artist, src, pos)
+		}
+		return fmt.Sprintf("**%s** (%s%s)", title, src, pos)
+	}
+	title := strings.TrimSpace(last.TrackTitle)
+	if title == "" {
+		title = last.TrackURI
+		if title == "" {
+			title = last.ContextURI
+		}
+	}
+	pos := ""
+	if last.PositionMs > 0 {
+		pos = fmt.Sprintf(" at `%s`", formatDurationMs(last.PositionMs))
+	}
+	if artist := strings.TrimSpace(last.TrackArtist); artist != "" {
+		return fmt.Sprintf("**%s** — %s (Spotify%s)", title, artist, pos)
+	}
+	return fmt.Sprintf("**%s** (Spotify%s)", title, pos)
+}
+
+func (b *Bot) setStatusMenu(guildID, channelID, messageID, userID snowflake.ID) {
+	if guildID == 0 || channelID == 0 || messageID == 0 {
+		return
+	}
+	b.statusMenuMu.Lock()
+	if b.statusMenus == nil {
+		b.statusMenus = make(map[snowflake.ID]statusMenuRef)
+	}
+	b.statusMenus[guildID] = statusMenuRef{
+		channelID: channelID,
+		messageID: messageID,
+		userID:    userID,
+	}
+	b.statusMenuMu.Unlock()
+}
+
+func (b *Bot) refreshStatusMenuAsync(guildID snowflake.ID) {
+	if guildID == 0 || b.shuttingDown.Load() {
+		return
+	}
+	b.statusMenuMu.Lock()
+	_, ok := b.statusMenus[guildID]
+	b.statusMenuMu.Unlock()
+	if !ok {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
+		defer cancel()
+		b.refreshStatusMenu(ctx, guildID)
+	}()
+}
+
+func (b *Bot) refreshStatusMenu(ctx context.Context, guildID snowflake.ID) {
+	b.statusMenuMu.Lock()
+	ref, ok := b.statusMenus[guildID]
+	b.statusMenuMu.Unlock()
+	if !ok || ref.channelID == 0 || ref.messageID == 0 {
+		return
+	}
+
+	embed, components, err := b.buildStatusMessage(ctx, guildID, ref.userID)
+	if err != nil {
+		if b.log != nil {
+			b.log.Debug("failed building status menu update", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+		}
+		return
+	}
+	if components == nil {
+		components = []discord.LayoutComponent{}
+	}
+	update := discord.MessageUpdate{
+		Embeds:     &[]discord.Embed{embed},
+		Components: &components,
+	}
+
+	if b.statusMenuUpdater != nil {
+		if err := b.statusMenuUpdater(ref.channelID, ref.messageID, update); err != nil && b.log != nil {
+			b.log.Debug("failed updating live status menu via updater", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+		}
+		return
+	}
+	if b.client == nil || b.client.Rest == nil {
+		return
+	}
+	if _, err := b.client.Rest.UpdateMessage(ref.channelID, ref.messageID, update); err != nil {
+		if b.log != nil {
+			b.log.Debug("failed updating live status menu message", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+		}
+		// Forget deleted/inaccessible menu messages so we stop retrying them.
+		if strings.Contains(err.Error(), "10008") || strings.Contains(strings.ToLower(err.Error()), "unknown message") {
+			b.statusMenuMu.Lock()
+			if cur, exists := b.statusMenus[guildID]; exists && cur.messageID == ref.messageID {
+				delete(b.statusMenus, guildID)
+			}
+			b.statusMenuMu.Unlock()
+		}
+	}
 }
 
 func (b *Bot) buildQueueMessage(ctx context.Context, guildID snowflake.ID) (discord.Embed, []discord.LayoutComponent, error) {

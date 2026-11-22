@@ -11,6 +11,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
 
 	"musicbot/internal/config"
@@ -81,7 +82,11 @@ func TestControlButtonIDRoutingAndPauseResumeRendering(t *testing.T) {
 		{"mb:ctrl:status:prev", ctrlViewStatus, ctrlActionPrev},
 		{"mb:ctrl:status:toggle", ctrlViewStatus, ctrlActionToggle},
 		{"mb:ctrl:status:next", ctrlViewStatus, ctrlActionNext},
+		{"mb:ctrl:status:shuffle", ctrlViewStatus, ctrlActionShuffle},
 		{"mb:ctrl:status:refresh", ctrlViewStatus, ctrlActionRefresh},
+		{"mb:ctrl:status:voldown", ctrlViewStatus, ctrlActionVolDown},
+		{"mb:ctrl:status:volup", ctrlViewStatus, ctrlActionVolUp},
+		{"mb:ctrl:status:leave", ctrlViewStatus, ctrlActionLeave},
 		{"mb:ctrl:queue:prev", ctrlViewQueue, ctrlActionPrev},
 		{"mb:ctrl:queue:toggle", ctrlViewQueue, ctrlActionToggle},
 		{"mb:ctrl:queue:next", ctrlViewQueue, ctrlActionNext},
@@ -98,7 +103,8 @@ func TestControlButtonIDRoutingAndPauseResumeRendering(t *testing.T) {
 	invalidIDs := []string{
 		"",
 		"other:ctrl:status:prev",
-		"mb:ctrl:status:shuffle", // shuffle is only on queue
+		"mb:ctrl:queue:voldown", // volume & leave are main-menu (status) only
+		"mb:ctrl:queue:leave",
 		"mb:ctrl:status:unknown",
 		"mb:ctrl:unknown:prev",
 		"mb:ctrl:status",
@@ -219,7 +225,7 @@ func TestBuildStatusAndQueueMessages_WithLiveButtonsAndControlExecution(t *testi
 	if err != nil {
 		t.Fatalf("buildStatusMessage (idle): %v", err)
 	}
-	if len(idleComps) != 0 || idleEmbed.Title != "Music Bot Status" {
+	if len(idleComps) != 0 || idleEmbed.Title != "Music Bot — Main Menu" {
 		t.Fatalf("expected idle status with 0 components, got comps=%d title=%q", len(idleComps), idleEmbed.Title)
 	}
 
@@ -238,13 +244,23 @@ func TestBuildStatusAndQueueMessages_WithLiveButtonsAndControlExecution(t *testi
 	_, _ = qc.Enqueue(ctx, "https://www.youtube.com/watch?v=ui2", userID.String(), false)
 	_, _ = qc.Enqueue(ctx, "https://www.youtube.com/watch?v=ui3", userID.String(), false)
 
-	// Playing state -> Pause button on both /status and /queue.
+	// Playing state -> Main Menu has 2 action rows (playback + volume/shuffle/leave) and Up Next preview.
 	statusEmbed, statusComps, err := b.buildStatusMessage(ctx, guildID, userID)
-	if err != nil || len(statusComps) != 1 {
+	if err != nil || len(statusComps) != 2 {
 		t.Fatalf("buildStatusMessage (playing): err=%v comps=%d", err, len(statusComps))
 	}
 	if !strings.Contains(statusEmbed.Description, "UI Song 1") {
 		t.Fatalf("status description missing track: %q", statusEmbed.Description)
+	}
+	hasUpNext := false
+	for _, f := range statusEmbed.Fields {
+		if strings.HasPrefix(f.Name, "Up Next") && strings.Contains(f.Value, "UI Song 2") {
+			hasUpNext = true
+			break
+		}
+	}
+	if !hasUpNext {
+		t.Fatalf("expected Main Menu embed to include Up Next preview with UI Song 2, fields=%+v", statusEmbed.Fields)
 	}
 	row := statusComps[0].(discord.ActionRowComponent)
 	if btn := row.Components[1].(discord.ButtonComponent); btn.Label != "Pause" {
@@ -289,13 +305,13 @@ func TestBuildStatusAndQueueMessages_WithLiveButtonsAndControlExecution(t *testi
 	}
 }
 
-func TestSlashCommands_All20CommandsRegistered(t *testing.T) {
+func TestSlashCommands_All21CommandsRegistered(t *testing.T) {
 	cmds := slashCommands()
-	if len(cmds) != 20 {
-		t.Fatalf("len(slashCommands()) = %d, want 20", len(cmds))
+	if len(cmds) != 21 {
+		t.Fatalf("len(slashCommands()) = %d, want 21", len(cmds))
 	}
 	want := map[string]bool{
-		"link": true, "unlink": true, "join": true, "leave": true,
+		"link": true, "unlink": true, "join": true, "rejoin": true, "leave": true,
 		"que": true, "queue": true, "remove": true, "move": true,
 		"shuffle": true, "clear": true, "pause": true, "resume": true,
 		"seek": true, "next": true, "previous": true, "volume": true,
@@ -561,5 +577,287 @@ func TestWaitForSpotifyControlSync_WaitsForAsyncTrackAndStateChange(t *testing.T
 	waitForSpotifyControlSync(togCtx, fake, ctrlActionToggle, beforeToggle, 10*time.Millisecond)
 	if !isSessionPaused(ctx, sess) {
 		t.Fatal("expected paused state after toggle sync")
+	}
+}
+
+func TestLiveStatusMenu_AutoUpdatesOnQueVolumeAndLeave(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "live_menu.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	guildID := snowflake.ID(7101)
+	voiceChanID := snowflake.ID(7102)
+	textChanID := snowflake.ID(7103)
+	msgID := snowflake.ID(7104)
+	userID := snowflake.ID(7105)
+
+	sp := &queueFakeSpotify{
+		fakeSession: fakeSession{
+			status: &spotify.Status{Connected: false, Stopped: true, Volume: 70, VolumeSteps: 100},
+		},
+		sinkName:  "mb_menu",
+		audioOnly: true,
+	}
+	res := &fakeMediaResolver{
+		results: map[string]*media.ResolvedTrack{
+			"https://www.youtube.com/watch?v=m1": {
+				Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=m1",
+				Title: "Menu Song 1", Artist: "Band A", DurationMs: 180000,
+			},
+			"https://www.youtube.com/watch?v=m2": {
+				Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=m2",
+				Title: "Menu Song 2", Artist: "Band B", DurationMs: 210000,
+			},
+		},
+	}
+	player := &fakeExtPlayer{}
+
+	updates := make(chan discord.MessageUpdate, 16)
+	b := &Bot{
+		cfg:             &config.Config{SpotifyDeviceName: "Discord Music Bot", SpotifyInitialVolume: 70},
+		access:          NewAccessControl(nil, nil, nil),
+		spotify:         &fakeSpotifyManager{},
+		store:           st,
+		resolver:        res,
+		extPlayer:       player,
+		log:             slog.New(slog.DiscardHandler),
+		sessions:        newSessionRegistry(),
+		leaveTimers:     make(map[snowflake.ID]*time.Timer),
+		leaveTimerGen:   make(map[snowflake.ID]uint64),
+		statusMenus:     make(map[snowflake.ID]statusMenuRef),
+		lastMenuSpotKey: make(map[snowflake.ID]string),
+		statusMenuUpdater: func(chID, mID snowflake.ID, upd discord.MessageUpdate) error {
+			if chID == textChanID && mID == msgID {
+				updates <- upd
+			}
+			return nil
+		},
+	}
+
+	qc := b.newGuildQueueCoordinator(guildID, 70, sp, nil)
+	qc.tailDrainWait = 0
+	defer qc.Close()
+
+	sess := guildSession{
+		guildID:     guildID,
+		channelID:   voiceChanID,
+		ownerUserID: userID,
+		audioOnly:   true,
+		spSession:   sp,
+		queue:       qc,
+	}
+	b.sessions.Set(sess)
+	b.setStatusMenu(guildID, textChanID, msgID, userID)
+
+	ctx := context.Background()
+	// Enqueue first song -> starts playing & triggers live Main Menu update.
+	if _, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=m1", userID.String(), false); err != nil {
+		t.Fatalf("Enqueue m1: %v", err)
+	}
+	select {
+	case upd := <-updates:
+		if upd.Embeds == nil || len(*upd.Embeds) != 1 || !strings.Contains((*upd.Embeds)[0].Description, "Menu Song 1") {
+			t.Fatalf("expected live menu update with Menu Song 1, got %+v", upd.Embeds)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for live status menu update after track start")
+	}
+
+	// Enqueue second song + refresh -> Main Menu shows Menu Song 2 in Up Next!
+	if _, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=m2", userID.String(), false); err != nil {
+		t.Fatalf("Enqueue m2: %v", err)
+	}
+	b.refreshStatusMenu(ctx, guildID)
+	select {
+	case upd := <-updates:
+		emb := (*upd.Embeds)[0]
+		foundUpNext := false
+		for _, f := range emb.Fields {
+			if strings.HasPrefix(f.Name, "Up Next") && strings.Contains(f.Value, "Menu Song 2") {
+				foundUpNext = true
+				break
+			}
+		}
+		if !foundUpNext {
+			t.Fatalf("expected live status menu to show Menu Song 2 in Up Next, fields=%+v", emb.Fields)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for live status menu update after /que")
+	}
+
+	// Vol + button increases volume by 10% (70 -> 80).
+	if err := b.executeControlAction(ctx, sess, ctrlActionVolUp); err != nil {
+		t.Fatalf("executeControlAction(volup): %v", err)
+	}
+	if ext := qc.ExternalStatus(); ext == nil || ext.Volume != 80 {
+		t.Fatalf("expected volume 80 after Vol +, got %+v", ext)
+	}
+
+	// Leave button tears down session, saves LastPlayback, and updates Main Menu to Idle with /rejoin hint.
+	if err := b.executeControlAction(ctx, sess, ctrlActionLeave); err != nil {
+		t.Fatalf("executeControlAction(leave): %v", err)
+	}
+	if _, active := b.sessions.GetByGuild(guildID); active {
+		t.Fatal("expected session removed after Leave button")
+	}
+	last, err := st.GetLastPlayback(ctx, guildID.String())
+	if err != nil || last == nil || last.ExtURL != "https://www.youtube.com/watch?v=m1" {
+		t.Fatalf("expected LastPlayback saved on Leave with m1, got (%+v, %v)", last, err)
+	}
+	select {
+	case upd := <-updates:
+		emb := (*upd.Embeds)[0]
+		if upd.Components != nil && len(*upd.Components) != 0 {
+			t.Fatalf("expected idle Main Menu to clear buttons, got %d rows", len(*upd.Components))
+		}
+		hasRejoinHint := false
+		for _, f := range emb.Fields {
+			if f.Name == "Last Played (24h)" && strings.Contains(f.Value, "Menu Song 1") {
+				hasRejoinHint = true
+				break
+			}
+		}
+		if !hasRejoinHint {
+			t.Fatalf("expected idle Main Menu to show Last Played (24h) hint, fields=%+v", emb.Fields)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for idle Main Menu update after Leave")
+	}
+}
+
+func TestRejoin_ResumesSavedExternalAndSpotifyPlayback(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "rejoin.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	guildID := snowflake.ID(7201)
+	voiceChanID := snowflake.ID(7202)
+	userID := snowflake.ID(7203)
+
+	// 1) Audio-only YouTube rejoin.
+	aoSess := &queueFakeSpotify{
+		fakeSession: fakeSession{status: &spotify.Status{Stopped: true}},
+		sinkName:    "mb_rejoin_ao",
+		audioOnly:   true,
+	}
+	spSess := &fakeSession{
+		status: &spotify.Status{
+			Connected: true,
+			Track:     &spotify.TrackInfo{URI: "spotify:track:rejoinSP", Name: "Spotify Track"},
+		},
+	}
+	mgr := &fakeSpotifyManager{
+		linkedUsers: map[string]spotify.LinkStatus{
+			userID.String(): {Linked: true, Username: "tester"},
+		},
+		newAudioOnlySess: func(string) spotify.Session { return aoSess },
+		newSpotifySess:   func(string, string) spotify.Session { return spSess },
+	}
+	player := &fakeExtPlayer{}
+	b := &Bot{
+		cfg:                 &config.Config{SpotifyDeviceName: "Discord Music Bot", SpotifyInitialVolume: 80},
+		spotify:             mgr,
+		store:               st,
+		extPlayer:           player,
+		log:                 slog.New(slog.DiscardHandler),
+		sessions:            newSessionRegistry(),
+		idleLeaveConfigured: true,
+		leaveTimers:         make(map[snowflake.ID]*time.Timer),
+		leaveTimerGen:       make(map[snowflake.ID]uint64),
+		statusMenus:         make(map[snowflake.ID]statusMenuRef),
+		lastMenuSpotKey:     make(map[snowflake.ID]string),
+		voiceConnector: func(_ context.Context, _, _ snowflake.ID) (voice.Conn, error) {
+			return nil, nil
+		},
+	}
+
+	extLast := state.LastPlayback{
+		GuildID:       guildID.String(),
+		OwnerUserID:   userID.String(),
+		Volume:        65,
+		AudioOnly:     true,
+		ExtSource:     "youtube",
+		ExtURL:        "https://www.youtube.com/watch?v=rejoinYT",
+		ExtTitle:      "Rejoin Song",
+		ExtArtist:     "Channel",
+		ExtDurationMs: 240000,
+		ExtPositionMs: 42000,
+	}
+	msg, err := b.rejoinGuildFromLastPlayback(guildID, voiceChanID, userID, extLast, true)
+	if err != nil {
+		t.Fatalf("rejoinGuildFromLastPlayback(external) error: %v", err)
+	}
+	if !strings.Contains(msg, "Rejoin Song") {
+		t.Fatalf("unexpected rejoin message: %q", msg)
+	}
+	player.mu.Lock()
+	gotOpts := append([]media.StartOptions(nil), player.opts...)
+	player.mu.Unlock()
+	if len(gotOpts) != 1 || gotOpts[0].TrackURL != extLast.ExtURL || gotOpts[0].StartPosMs != 42000 {
+		t.Fatalf("expected external stream resumed at 42000ms, got %+v", gotOpts)
+	}
+	b.leaveGuildSession(guildID, "cleanup")
+
+	// 2) Spotify rejoin.
+	spLast := state.LastPlayback{
+		GuildID:     guildID.String(),
+		OwnerUserID: userID.String(),
+		Volume:      55,
+		ContextURI:  "spotify:playlist:pl1",
+		TrackURI:    "spotify:track:rejoinSP",
+		TrackTitle:  "Spotify Track",
+		TrackArtist: "Artist",
+		PositionMs:  33000,
+	}
+	msg, err = b.rejoinGuildFromLastPlayback(guildID, voiceChanID, userID, spLast, false)
+	if err != nil {
+		t.Fatalf("rejoinGuildFromLastPlayback(spotify) error: %v", err)
+	}
+	if !strings.Contains(msg, "Spotify Track") {
+		t.Fatalf("unexpected Spotify rejoin message: %q", msg)
+	}
+	spSess.mu.Lock()
+	resumes := append([]struct {
+		contextURI string
+		trackURI   string
+		positionMs int64
+	}(nil), spSess.resumeCalls...)
+	spSess.mu.Unlock()
+	if len(resumes) != 1 || resumes[0].trackURI != "spotify:track:rejoinSP" || resumes[0].positionMs != 33000 {
+		t.Fatalf("expected Spotify ResumePlayback at 33000ms, got %+v", resumes)
+	}
+	b.leaveGuildSession(guildID, "cleanup")
+
+	// 3) Completed YouTube track moved to history before idle disconnect is still saved for /rejoin at 0ms.
+	qc := newQueueCoordinator(guildID.String(), 72, st, aoSess, nil, player, slog.New(slog.DiscardHandler))
+	defer qc.Close()
+	qc.mu.Lock()
+	qc.history = append(qc.history, state.QueueItem{
+		GuildID:    guildID.String(),
+		Source:     "youtube",
+		URL:        "https://www.youtube.com/watch?v=finishedYT",
+		Title:      "Finished Song",
+		Artist:     "Finished Band",
+		DurationMs: 185000,
+	})
+	qc.mu.Unlock()
+	b.saveLastPlaybackBeforeLeave(guildSession{
+		guildID:     guildID,
+		channelID:   voiceChanID,
+		ownerUserID: userID,
+		audioOnly:   true,
+		spSession:   aoSess,
+		queue:       qc,
+	})
+	gotHist, err := st.GetLastPlayback(context.Background(), guildID.String())
+	if err != nil || gotHist == nil {
+		t.Fatalf("GetLastPlayback after completed track = (%+v, %v)", gotHist, err)
+	}
+	if gotHist.ExtURL != "https://www.youtube.com/watch?v=finishedYT" || gotHist.ExtPositionMs != 0 || gotHist.Volume != 72 {
+		t.Fatalf("unexpected LastPlayback from completed history: %+v", gotHist)
 	}
 }

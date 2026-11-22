@@ -166,6 +166,7 @@ type queueCoordinator struct {
 	resolver MediaResolver
 	player   MediaPlayer
 	bench    externalBenchmarkHooks
+	onChange func()
 	log      *slog.Logger
 
 	ctx            context.Context
@@ -262,6 +263,22 @@ func (q *queueCoordinator) benchmarkHooks() externalBenchmarkHooks {
 	return b
 }
 
+// SetOnChange registers a non-blocking notification callback fired when playback or queue state changes.
+func (q *queueCoordinator) SetOnChange(fn func()) {
+	q.mu.Lock()
+	q.onChange = fn
+	q.mu.Unlock()
+}
+
+func (q *queueCoordinator) notifyChange() {
+	q.mu.Lock()
+	fn := q.onChange
+	q.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 // Close stops any active external player, cancels background pre-warming/persistence loops,
 // and prevents further transitions. Shutdown snapshots saved before Close are preserved.
 func (q *queueCoordinator) Close() {
@@ -341,6 +358,17 @@ func (q *queueCoordinator) ExternalStatus() *ExternalNowPlaying {
 		Volume:     q.volume,
 		Paused:     q.externalPaused,
 	}
+}
+
+// LastHistoryItem returns the most recently completed queued track (if any) and current volume.
+func (q *queueCoordinator) LastHistoryItem() (*state.QueueItem, int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.history) == 0 {
+		return nil, q.volume
+	}
+	cp := q.history[len(q.history)-1]
+	return &cp, q.volume
 }
 
 func (q *queueCoordinator) handlePositionMs(h *media.PlaybackHandle) int64 {
@@ -1489,6 +1517,7 @@ func (q *queueCoordinator) playQueueItemLocked(ctx context.Context, item state.Q
 			return err
 		}
 		q.triggerPrewarm()
+		q.notifyChange()
 		q.log.Info("started queued Spotify track", slog.String("title", item.Title), slog.String("uri", item.URL))
 		return nil
 
@@ -1619,6 +1648,7 @@ func (q *queueCoordinator) startExternalStreamLocked(
 
 	// Pre-warm the next queued YT/SC track asynchronously so handoffs start instantly.
 	q.triggerPrewarm()
+	q.notifyChange()
 
 	q.log.Info("started queued external track",
 		slog.String("source", item.Source),
@@ -1741,6 +1771,7 @@ func (q *queueCoordinator) resumeSavedSpotifyLocked(ctx context.Context) (bool, 
 
 	if isAudioOnlySession(q.spSess) || snap == nil || !snap.wasPlaying || (snap.contextURI == "" && snap.trackURI == "") {
 		q.resetPipelineBufferForStop()
+		q.notifyChange()
 		return false, nil
 	}
 
@@ -1763,6 +1794,7 @@ func (q *queueCoordinator) resumeSavedSpotifyLocked(ctx context.Context) (bool, 
 		slog.Int64("position_ms", snap.positionMs),
 		slog.Bool("advance_next", snap.advanceNext),
 	)
+	q.notifyChange()
 	return true, nil
 }
 

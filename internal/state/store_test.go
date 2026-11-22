@@ -769,3 +769,89 @@ func TestStore_EnqueueFrontMoveAndShuffle(t *testing.T) {
 		t.Fatalf("g2 mutated by g1/g-shuf ops: %+v err=%v", g2List, err)
 	}
 }
+
+func TestStore_LastPlaybackPersistenceAnd24hExpiry(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "last_playback.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open error: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+
+	// Missing record returns (nil, nil).
+	got, err := st.GetLastPlayback(ctx, "g1")
+	if err != nil || got != nil {
+		t.Fatalf("GetLastPlayback missing = (%+v, %v), want (nil, nil)", got, err)
+	}
+
+	// Save Spotify snapshot with default 24h TTL.
+	now := time.Now().UTC().Truncate(time.Second)
+	rec := LastPlayback{
+		GuildID:     "g1",
+		OwnerUserID: "u1",
+		Volume:      65,
+		ContextURI:  "spotify:playlist:pl1",
+		TrackURI:    "spotify:track:tr1",
+		TrackTitle:  "Survive",
+		TrackArtist: "Rise Against",
+		PositionMs:  42000,
+		LeftAt:      now,
+	}
+	if err := st.SaveLastPlayback(ctx, rec); err != nil {
+		t.Fatalf("SaveLastPlayback error: %v", err)
+	}
+
+	got, err = st.GetLastPlayback(ctx, "g1")
+	if err != nil || got == nil {
+		t.Fatalf("GetLastPlayback(g1) = (%+v, %v)", got, err)
+	}
+	if got.TrackURI != "spotify:track:tr1" || got.TrackTitle != "Survive" || got.PositionMs != 42000 || got.Volume != 65 {
+		t.Fatalf("unexpected LastPlayback: %+v", got)
+	}
+	if got.ExpiresAt.Sub(got.LeftAt) != LastPlaybackTTL {
+		t.Fatalf("TTL = %v, want %v", got.ExpiresAt.Sub(got.LeftAt), LastPlaybackTTL)
+	}
+
+	// Save an already-expired external record for g2.
+	expiredRec := LastPlayback{
+		GuildID:       "g2",
+		OwnerUserID:   "u2",
+		Volume:        80,
+		AudioOnly:     true,
+		ExtSource:     "youtube",
+		ExtURL:        "https://www.youtube.com/watch?v=expired1",
+		ExtTitle:      "Expired Song",
+		ExtPositionMs: 15000,
+		LeftAt:        now.Add(-25 * time.Hour),
+		ExpiresAt:     now.Add(-1 * time.Hour),
+	}
+	// Insert expired record directly via SaveLastPlayback (which prunes immediately) or check GetLastPlayback deletion.
+	if err := st.SaveLastPlayback(ctx, expiredRec); err != nil {
+		t.Fatalf("SaveLastPlayback(expired) error: %v", err)
+	}
+	gotExp, err := st.GetLastPlayback(ctx, "g2")
+	if err != nil || gotExp != nil {
+		t.Fatalf("expected expired g2 record to be deleted and return nil, got (%+v, %v)", gotExp, err)
+	}
+
+	// Verify expired row was actually deleted from SQLite.
+	var count int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM last_playback WHERE guild_id = 'g2';`).Scan(&count); err != nil {
+		t.Fatalf("count g2: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expected expired row deleted from DB, count=%d", count)
+	}
+
+	// PruneExpiredLastPlayback removes rows past their 24h expiry.
+	pruned, err := st.PruneExpiredLastPlayback(ctx, now.Add(25*time.Hour))
+	if err != nil || pruned != 1 {
+		t.Fatalf("PruneExpiredLastPlayback(+25h) = (%d, %v), want (1, nil)", pruned, err)
+	}
+	gotAfterPrune, err := st.GetLastPlayback(ctx, "g1")
+	if err != nil || gotAfterPrune != nil {
+		t.Fatalf("expected g1 pruned after 24h, got (%+v, %v)", gotAfterPrune, err)
+	}
+}

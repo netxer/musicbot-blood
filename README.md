@@ -93,13 +93,14 @@ When present, both track resolution and streaming automatically pass `--cookies 
 
 ## Slash Commands
 
-`/status` and `/queue` also include **interactive playback control buttons** (such as Previous, Pause/Resume, Next, Shuffle, and Refresh) for quick one-click control directly inside Discord.
+`/status` acts as the bot's live **Main Menu** (also attached automatically on `/join` and `/rejoin`), showing Now Playing, an Up Next preview, and interactive controls (Previous, Pause/Resume, Next, Refresh, Vol −, Vol +, Shuffle, and Leave) that automatically update whenever songs are queued via `/que` or playback changes.
 
 | Command | Description |
 |---|---|
 | `/link [callback_url]` | Generate a private Spotify OAuth link (or finish linking with a pasted `callback_url`) |
 | `/unlink` | Disconnect and delete your saved Spotify credentials |
 | `/join [force]` | Join your voice channel (uses your linked Spotify account if connected, or starts in YouTube/SoundCloud-only mode; `force:true` switches host or moves your stream from another server) |
+| `/rejoin` | Rejoin your voice channel and resume the last song played before the bot left (remembered in SQLite for 24 hours, then automatically deleted) |
 | `/leave` | Leave this server's voice channel and tear down the active playback session |
 | `/que <song> [play_next]` | Add a Spotify link/URI, YouTube link/playlist/search query, or SoundCloud track/set (playlists expanded up to 50 tracks) to the queue; set `play_next:true` to insert at the front |
 | `/queue` | View the currently playing song and upcoming queue (with interactive control buttons) |

@@ -39,9 +39,10 @@ const (
 	emptyLeaveGracePeriod    = 30 * time.Second
 	defaultIdleLeaveTimeout  = 2 * time.Minute
 	defaultIdleCheckInterval = 5 * time.Second
-	stateDBTimeout           = 3 * time.Second
-	maxRestoreAge         = 6 * time.Hour
-	spotifyGreenColor     = 0x1DB954
+	stateDBTimeout            = 3 * time.Second
+	maxRestoreAge             = 6 * time.Hour
+	lastPlaybackPruneInterval = time.Hour
+	spotifyGreenColor         = 0x1DB954
 	invitePermissions     = discord.PermissionViewChannel | discord.PermissionConnect | discord.PermissionSpeak
 )
 
@@ -56,6 +57,20 @@ type SessionStore interface {
 
 type positionStore interface {
 	UpdatePosition(ctx context.Context, guildID string, positionMs int64) error
+}
+
+// LastPlaybackStore persists the last active track/position when the bot leaves a voice channel (24h TTL).
+type LastPlaybackStore interface {
+	SaveLastPlayback(ctx context.Context, rec state.LastPlayback) error
+	GetLastPlayback(ctx context.Context, guildID string) (*state.LastPlayback, error)
+	DeleteLastPlayback(ctx context.Context, guildID string) error
+	PruneExpiredLastPlayback(ctx context.Context, now time.Time) (int64, error)
+}
+
+type statusMenuRef struct {
+	channelID snowflake.ID
+	messageID snowflake.ID
+	userID    snowflake.ID
 }
 
 type audioQualityController interface {
@@ -103,6 +118,11 @@ type Bot struct {
 	sendersMu sync.Mutex
 	senders   map[voice.OpusFrameProvider]*monotonicAudioSender
 
+	statusMenuMu      sync.Mutex
+	statusMenus       map[snowflake.ID]statusMenuRef
+	lastMenuSpotKey   map[snowflake.ID]string
+	statusMenuUpdater func(channelID, messageID snowflake.ID, update discord.MessageUpdate) error
+
 	opMu sync.Mutex // serializes voice/Spotify session lifecycle transitions
 }
 
@@ -133,8 +153,10 @@ func New(cfg *config.Config, spManager spotify.Manager, store SessionStore, log 
 		idleLeaveConfigured: true,
 		idleCheckInterval:   defaultIdleCheckInterval,
 		leaveTimers:         make(map[snowflake.ID]*time.Timer),
-		leaveTimerGen:   make(map[snowflake.ID]uint64),
-		senders:         make(map[voice.OpusFrameProvider]*monotonicAudioSender),
+		leaveTimerGen:       make(map[snowflake.ID]uint64),
+		senders:             make(map[voice.OpusFrameProvider]*monotonicAudioSender),
+		statusMenus:         make(map[snowflake.ID]statusMenuRef),
+		lastMenuSpotKey:     make(map[snowflake.ID]string),
 	}
 
 	client, err := disgo.New(cfg.DiscordToken,
@@ -179,8 +201,28 @@ func (b *Bot) Start(ctx context.Context) error {
 	if err := b.registerCommands(); err != nil {
 		return fmt.Errorf("register slash commands: %w", err)
 	}
+	go b.runLastPlaybackPruner()
 	b.log.Info("add bot to a Discord server", slog.String("invite_url", b.InviteURL()))
 	return nil
+}
+
+func (b *Bot) runLastPlaybackPruner() {
+	lpStore, ok := b.store.(LastPlaybackStore)
+	if !ok || lpStore == nil || b.restoreCtx == nil {
+		return
+	}
+	ticker := time.NewTicker(lastPlaybackPruneInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-b.restoreCtx.Done():
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(b.restoreCtx, stateDBTimeout)
+			_, _ = lpStore.PruneExpiredLastPlayback(ctx, time.Now().UTC())
+			cancel()
+		}
+	}
 }
 
 // InviteURL returns the OAuth2 invite link for this bot's Discord application ID.
@@ -238,6 +280,10 @@ func slashCommands() []discord.ApplicationCommandCreate {
 					Required:    false,
 				},
 			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "rejoin",
+			Description: "Rejoin your voice channel and resume the last song played before leaving (kept 24h)",
 		},
 		discord.SlashCommandCreate{
 			Name:        "leave",
@@ -434,6 +480,8 @@ func (b *Bot) onApplicationCommand(e *events.ApplicationCommandInteractionCreate
 		go b.handleUnlink(e, userID, roleIDs)
 	case "join":
 		go b.handleJoin(e, guildID, userID, roleIDs, perms)
+	case "rejoin":
+		go b.handleRejoin(e, guildID, userID, roleIDs)
 	case "leave":
 		go b.handleLeave(e, guildID, userID, roleIDs)
 	case "que":
@@ -848,23 +896,250 @@ func (b *Bot) handleJoin(
 	b.attachSessionHooks(guildID, spSess, tracker, queueCoord)
 
 	if wantAudioOnly {
-		b.updateDeferredText(
+		b.updateDeferredWithStatusMenu(
 			e,
+			guildID,
+			userID,
 			fmt.Sprintf("Joined <#%s> in **YouTube / SoundCloud mode**! Queue songs, playlists, or searches with `/que` (`/link` is optional — link anytime and run `/join force:true` to enable Spotify Connect).", targetChannelID),
 		)
 		return
 	}
 	if upgradingAudioOnly {
-		b.updateDeferredText(
+		b.updateDeferredWithStatusMenu(
 			e,
+			guildID,
+			userID,
 			fmt.Sprintf("Upgraded <#%s> to <@%s>'s Spotify! Select **%s** in Spotify to start streaming (YouTube & SoundCloud `/que` continues to work too).", targetChannelID, userID, spSess.DeviceName()),
 		)
 		return
 	}
-	b.updateDeferredText(
+	b.updateDeferredWithStatusMenu(
 		e,
+		guildID,
+		userID,
 		fmt.Sprintf("Joined <#%s> using <@%s>'s Spotify. Select **%s** in Spotify to start streaming.", targetChannelID, userID, spSess.DeviceName()),
 	)
+}
+
+func (b *Bot) handleRejoin(
+	e *events.ApplicationCommandInteractionCreate,
+	guildID, userID snowflake.ID,
+	roleIDs []snowflake.ID,
+) {
+	if !b.access.IsMemberAuthorized(userID, roleIDs) {
+		b.replyEphemeral(e, "You are not authorized to control this bot.")
+		return
+	}
+
+	vs, ok := b.client.Caches.VoiceState(guildID, userID)
+	if !ok || vs.ChannelID == nil {
+		b.replyEphemeral(e, "Join a voice channel first, then run `/rejoin`.")
+		return
+	}
+	targetChannelID := *vs.ChannelID
+
+	if guildSess, hasGuild := b.sessions.GetByGuild(guildID); hasGuild {
+		b.replyEphemeral(e, fmt.Sprintf("Already connected to <#%s>. Use `/status` to control playback or `/leave` first.", guildSess.channelID))
+		return
+	}
+
+	lpStore, ok := b.store.(LastPlaybackStore)
+	if !ok || lpStore == nil {
+		b.replyEphemeral(e, "Last-playback memory is unavailable. Run `/join` instead.")
+		return
+	}
+
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), stateDBTimeout)
+	last, err := lpStore.GetLastPlayback(dbCtx, guildID.String())
+	dbCancel()
+	if err != nil {
+		b.replyEphemeral(e, fmt.Sprintf("Could not load last playback: %v", err))
+		return
+	}
+	if last == nil || !last.HasTrack() {
+		b.replyEphemeral(e, "No recent track to rejoin (last playback is kept for 24 hours). Run `/join` to start a new session.")
+		return
+	}
+
+	isExternal := last.ExtURL != ""
+	var wantAudioOnly bool
+	if isExternal {
+		wantAudioOnly, err = b.resolveJoinMode(userID.String())
+		if err != nil {
+			if errors.Is(err, spotify.ErrNotLinked) {
+				b.replyEphemeral(e, "You haven't linked Spotify yet. Run `/link` first.")
+				return
+			}
+			b.replyEphemeral(e, fmt.Sprintf("Could not check your Spotify link status: %v", err))
+			return
+		}
+	} else {
+		ls, lsErr := b.spotify.LinkStatus(userID.String())
+		if lsErr != nil {
+			b.replyEphemeral(e, fmt.Sprintf("Could not check your Spotify link status: %v", lsErr))
+			return
+		}
+		if !ls.Linked {
+			b.replyEphemeral(e, "The last song was on Spotify — run `/link` to connect your Spotify Premium account, or `/join` for YouTube/SoundCloud mode.")
+			return
+		}
+		if userSess, hasUser := b.sessions.GetByUser(userID); hasUser && userSess.guildID != guildID {
+			b.replyEphemeral(e, "Your Spotify account is already streaming in another server. Run `/leave` there first.")
+			return
+		}
+	}
+
+	if err := e.DeferCreateMessage(false); err != nil {
+		b.log.Warn("failed to defer /rejoin interaction", slog.Any("err", err))
+		return
+	}
+
+	resumedMsg, err := b.rejoinGuildFromLastPlayback(guildID, targetChannelID, userID, *last, wantAudioOnly)
+	if err != nil {
+		b.updateDeferredText(e, err.Error())
+		return
+	}
+
+	b.updateDeferredWithStatusMenu(e, guildID, userID, resumedMsg)
+}
+
+func (b *Bot) rejoinGuildFromLastPlayback(
+	guildID, targetChannelID, userID snowflake.ID,
+	last state.LastPlayback,
+	wantAudioOnly bool,
+) (string, error) {
+	b.opMu.Lock()
+	if guildSess, hasGuild := b.sessions.GetByGuild(guildID); hasGuild {
+		b.opMu.Unlock()
+		return "", fmt.Errorf("Already connected to <#%s>.", guildSess.channelID)
+	}
+	if !wantAudioOnly {
+		if userSess, hasUser := b.sessions.GetByUser(userID); hasUser && userSess.guildID != guildID {
+			b.opMu.Unlock()
+			return "", fmt.Errorf("Your Spotify account is already streaming in another server. Run `/leave` there first.")
+		}
+	}
+
+	startCtx, startCancel := context.WithTimeout(context.Background(), spotifyStartTimeout)
+	var (
+		spSess spotify.Session
+		err    error
+	)
+	if wantAudioOnly {
+		aoMgr, ok := b.spotify.(spotify.AudioOnlyManager)
+		if !ok {
+			startCancel()
+			b.opMu.Unlock()
+			return "", fmt.Errorf("YouTube/SoundCloud-only mode is unavailable.")
+		}
+		spSess, err = aoMgr.StartAudioOnlySession(startCtx, guildID.String())
+	} else {
+		spSess, err = b.spotify.StartSession(startCtx, userID.String(), guildID.String())
+	}
+	startCancel()
+	if err != nil {
+		b.opMu.Unlock()
+		switch {
+		case errors.Is(err, spotify.ErrAuthExpired):
+			return "", fmt.Errorf("Your Spotify login expired or was revoked. Run `/unlink` and then `/link` to reconnect.")
+		case errors.Is(err, spotify.ErrPremiumRequired):
+			return "", fmt.Errorf("Your Spotify account does not have an active **Spotify Premium** subscription, which is required for playback.")
+		case errors.Is(err, spotify.ErrNotLinked):
+			return "", fmt.Errorf("Run `/link` first to connect your Spotify account.")
+		default:
+			return "", fmt.Errorf("Failed to start playback session: %v", err)
+		}
+	}
+
+	connectCtx, connectCancel := context.WithTimeout(context.Background(), voiceConnectTimeout)
+	conn, err := b.openVoiceConnection(connectCtx, guildID, targetChannelID)
+	connectCancel()
+	if err != nil {
+		b.opMu.Unlock()
+		closeCtx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
+		_ = spSess.Close(closeCtx)
+		cancel()
+		return "", fmt.Errorf("Failed to join <#%s>: %v", targetChannelID, err)
+	}
+
+	provider := spSess.NewFrameProvider()
+	if conn != nil {
+		conn.SetOpusFrameProvider(provider)
+	}
+	b.syncSessionChannelBitrate(targetChannelID, spSess)
+
+	initVol := b.cfg.SpotifyInitialVolume
+	if last.Volume >= 0 && last.Volume <= 100 {
+		initVol = last.Volume
+	}
+	tracker := b.newGuildBenchmarkTracker(guildID, spSess, provider)
+	queueCoord := b.newGuildQueueCoordinator(guildID, initVol, spSess, tracker)
+	b.cancelEmptyLeave(guildID)
+	b.registerSession(guildSession{
+		guildID:     guildID,
+		channelID:   targetChannelID,
+		ownerUserID: userID,
+		audioOnly:   wantAudioOnly,
+		conn:        conn,
+		provider:    provider,
+		spSession:   spSess,
+		benchmark:   tracker,
+		queue:       queueCoord,
+	})
+	b.saveNewSession(guildID, targetChannelID, userID, initVol, wantAudioOnly)
+	hasExtResume := last.ExtURL != ""
+	shouldResumeSpotify := !wantAudioOnly && !hasExtResume && (last.TrackURI != "" || last.ContextURI != "")
+	if !shouldResumeSpotify {
+		b.attachSessionHooks(guildID, spSess, tracker, queueCoord)
+	}
+	b.opMu.Unlock()
+
+	if initVol != b.cfg.SpotifyInitialVolume {
+		volCtx, volCancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
+		_ = spSess.SetVolume(volCtx, initVol)
+		volCancel()
+	}
+
+	if hasExtResume && queueCoord != nil {
+		extCtx, extCancel := context.WithTimeout(context.Background(), spotifyResumeTimeout)
+		resumeErr := queueCoord.RestoreExternalPlayback(extCtx, state.SavedSession{
+			GuildID:         guildID.String(),
+			Volume:          initVol,
+			ExtSource:       last.ExtSource,
+			ExtURL:          last.ExtURL,
+			ExtTitle:        last.ExtTitle,
+			ExtArtist:       last.ExtArtist,
+			ExtDurationMs:   last.ExtDurationMs,
+			ExtThumbnailURL: last.ExtThumbnailURL,
+			ExtPositionMs:   last.ExtPositionMs,
+			ExtWasPlaying:   true,
+			ExtPaused:       false,
+		})
+		extCancel()
+		if resumeErr != nil {
+			return fmt.Sprintf("Rejoined <#%s>, but could not resume %s: %v", targetChannelID, formatLastPlaybackDisplay(&last), resumeErr), nil
+		}
+		return fmt.Sprintf("Rejoined <#%s> and resumed %s.", targetChannelID, formatLastPlaybackDisplay(&last)), nil
+	}
+
+	if shouldResumeSpotify {
+		resumeCtx, resumeCancel := context.WithTimeout(context.Background(), spotifyResumeTimeout)
+		resumeErr := spSess.ResumePlayback(resumeCtx, last.ContextURI, last.TrackURI, last.PositionMs)
+		resumeCancel()
+
+		if _, stillActive := b.sessions.GetByGuild(guildID); stillActive && !b.shuttingDown.Load() {
+			b.attachSessionHooks(guildID, spSess, tracker, queueCoord)
+		}
+		if resumeErr != nil {
+			return fmt.Sprintf("Rejoined <#%s>, but could not resume %s: %s", targetChannelID, formatLastPlaybackDisplay(&last), formatUserPlaybackError(resumeErr)), nil
+		}
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), spotifyControlSyncTimeout)
+		waitForSpotifyControlSync(waitCtx, spSess, ctrlActionNext, spotifyControlSnapshot{valid: true, stopped: true}, spotifyControlSyncPollInterval)
+		waitCancel()
+		return fmt.Sprintf("Rejoined <#%s> and resumed %s.", targetChannelID, formatLastPlaybackDisplay(&last)), nil
+	}
+
+	return fmt.Sprintf("Rejoined <#%s>.", targetChannelID), nil
 }
 
 func (b *Bot) handleLeave(
@@ -887,27 +1162,38 @@ func (b *Bot) handleLeave(
 		return
 	}
 
-	b.opMu.Lock()
-	defer b.opMu.Unlock()
-
-	sess, ok := b.sessions.PopByGuild(guildID)
-	if !ok {
+	sess, left := b.leaveGuildSession(guildID, "user ran /leave")
+	if !left {
 		b.updateDeferredText(e, "No longer connected to a voice channel in this server.")
 		return
 	}
 
+	if sess.audioOnly {
+		b.updateDeferredText(e, "Left the voice channel and ended this server's playback session. Use `/rejoin` within 24 hours to pick up where you left off.")
+		return
+	}
+	b.updateDeferredText(e, "Left the voice channel and disconnected this server's Spotify session. Use `/rejoin` within 24 hours to pick up where you left off.")
+}
+
+func (b *Bot) leaveGuildSession(guildID snowflake.ID, reason string) (guildSession, bool) {
+	b.opMu.Lock()
+	sess, ok := b.sessions.PopByGuild(guildID)
+	if !ok {
+		b.opMu.Unlock()
+		return guildSession{}, false
+	}
+
 	b.cancelEmptyLeave(guildID)
+	b.saveLastPlaybackBeforeLeave(sess)
 	ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
 	b.clearSessionQueue(ctx, guildID, sess.queue)
 	b.deleteSavedSession(guildID)
-	b.teardownSession(ctx, sess, "user ran /leave")
+	b.teardownSession(ctx, sess, reason)
 	cancel()
+	b.opMu.Unlock()
 
-	if sess.audioOnly {
-		b.updateDeferredText(e, "Left the voice channel and ended this server's playback session.")
-		return
-	}
-	b.updateDeferredText(e, "Left the voice channel and disconnected this server's Spotify session.")
+	b.refreshStatusMenuAsync(guildID)
+	return sess, true
 }
 
 func (b *Bot) requireActiveGuildSession(
@@ -956,6 +1242,7 @@ func (b *Bot) handleQue(
 			return
 		}
 		b.updateDeferredText(e, formatQueueAddMessage(res))
+		b.refreshStatusMenuAsync(guildID)
 		return
 	}
 
@@ -973,9 +1260,11 @@ func (b *Bot) handleQue(
 	label := formatQueuedTrack(res)
 	if res.StartedDirect {
 		b.updateDeferredText(e, fmt.Sprintf("Started playing %s.", label))
+		b.refreshStatusMenuAsync(guildID)
 		return
 	}
 	b.updateDeferredText(e, fmt.Sprintf("Added %s to the queue.", label))
+	b.refreshStatusMenuAsync(guildID)
 }
 
 func formatQueueAddMessage(res *QueueAddResult) string {
@@ -1085,6 +1374,7 @@ func (b *Bot) handleRemove(
 		return
 	}
 	b.updateDeferredText(e, fmt.Sprintf("Removed **#%d**: %s (%s).", pos, formatQueueItemDisplay(removed), media.Source(removed.Source).Label()))
+	b.refreshStatusMenuAsync(guildID)
 }
 
 func (b *Bot) handleMove(
@@ -1120,6 +1410,7 @@ func (b *Bot) handleMove(
 		return
 	}
 	b.updateDeferredText(e, fmt.Sprintf("Moved %s from **#%d** to **#%d**.", formatQueueItemDisplay(moved), fromPos, toPos))
+	b.refreshStatusMenuAsync(guildID)
 }
 
 func (b *Bot) handleShuffle(
@@ -1151,6 +1442,7 @@ func (b *Bot) handleShuffle(
 		b.updateDeferredText(e, "Only **1** song is in the queue — add more songs to shuffle.")
 	default:
 		b.updateDeferredText(e, fmt.Sprintf("Shuffled **%d** upcoming songs in the queue.", count))
+		b.refreshStatusMenuAsync(guildID)
 	}
 }
 
@@ -1181,6 +1473,7 @@ func (b *Bot) handleClear(
 		return
 	}
 	b.updateDeferredText(e, fmt.Sprintf("Cleared **%d** song(s) from the queue.", cleared))
+	b.refreshStatusMenuAsync(guildID)
 }
 
 func (b *Bot) handlePause(
@@ -1203,6 +1496,7 @@ func (b *Bot) handlePause(
 			return
 		}
 		b.updateDeferredText(e, msg)
+		b.refreshStatusMenuAsync(guildID)
 		return
 	}
 	if err := sess.spSession.Pause(ctx); err != nil {
@@ -1210,6 +1504,7 @@ func (b *Bot) handlePause(
 		return
 	}
 	b.updateDeferredText(e, "Paused playback.")
+	b.refreshStatusMenuAsync(guildID)
 }
 
 func (b *Bot) handleResume(
@@ -1232,6 +1527,7 @@ func (b *Bot) handleResume(
 			return
 		}
 		b.updateDeferredText(e, msg)
+		b.refreshStatusMenuAsync(guildID)
 		return
 	}
 	if err := sess.spSession.Resume(ctx); err != nil {
@@ -1239,6 +1535,7 @@ func (b *Bot) handleResume(
 		return
 	}
 	b.updateDeferredText(e, "Resumed playback.")
+	b.refreshStatusMenuAsync(guildID)
 }
 
 func (b *Bot) handleSeek(
@@ -1279,6 +1576,7 @@ func (b *Bot) handleSeek(
 			return
 		}
 		b.updateDeferredText(e, msg)
+		b.refreshStatusMenuAsync(guildID)
 		return
 	}
 
@@ -1288,6 +1586,7 @@ func (b *Bot) handleSeek(
 			return
 		}
 		b.updateDeferredText(e, fmt.Sprintf("Seeked to `%s`.", formatDurationMs(posMs)))
+		b.refreshStatusMenuAsync(guildID)
 		return
 	}
 	b.updateDeferredText(e, "Seeking is unavailable on this session.")
@@ -1325,6 +1624,7 @@ func (b *Bot) handleNext(
 			return
 		}
 		b.updateDeferredText(e, msg)
+		b.refreshStatusMenuAsync(guildID)
 		return
 	}
 	if err := sess.spSession.Next(ctx); err != nil {
@@ -1332,6 +1632,7 @@ func (b *Bot) handleNext(
 		return
 	}
 	b.updateDeferredText(e, "Skipped to the next song.")
+	b.refreshStatusMenuAsync(guildID)
 }
 
 func (b *Bot) handlePrevious(
@@ -1353,6 +1654,7 @@ func (b *Bot) handlePrevious(
 			return
 		}
 		b.updateDeferredText(e, msg)
+		b.refreshStatusMenuAsync(guildID)
 		return
 	}
 	if err := sess.spSession.Previous(ctx); err != nil {
@@ -1360,6 +1662,7 @@ func (b *Bot) handlePrevious(
 		return
 	}
 	b.updateDeferredText(e, "Went back to the previous song.")
+	b.refreshStatusMenuAsync(guildID)
 }
 
 func (b *Bot) handleVolume(
@@ -1388,6 +1691,7 @@ func (b *Bot) handleVolume(
 	if err := sess.spSession.SetVolume(ctx, percent); err != nil {
 		if sess.queue != nil && sess.queue.IsPlayingExternal() {
 			b.updateDeferredText(e, fmt.Sprintf("Playback volume set to **%d%%**.", percent))
+			b.refreshStatusMenuAsync(guildID)
 			return
 		}
 		b.updateDeferredText(e, fmt.Sprintf("Could not update volume: %s", formatUserPlaybackError(err)))
@@ -1395,6 +1699,7 @@ func (b *Bot) handleVolume(
 	}
 	b.persistSessionSnapshot(guildID, sess.spSession, percent)
 	b.updateDeferredText(e, fmt.Sprintf("Volume set to **%d%%**.", percent))
+	b.refreshStatusMenuAsync(guildID)
 }
 
 func (b *Bot) handleStatus(
@@ -1421,8 +1726,13 @@ func (b *Bot) handleStatus(
 	if len(components) > 0 {
 		update.Components = &components
 	}
-	if _, err := b.client.Rest.UpdateInteractionResponse(b.client.ApplicationID, e.Token(), update); err != nil {
+	msg, err := b.client.Rest.UpdateInteractionResponse(b.client.ApplicationID, e.Token(), update)
+	if err != nil {
 		b.log.Warn("failed to update /status response", slog.Any("err", err))
+		return
+	}
+	if msg != nil {
+		b.setStatusMenu(guildID, msg.ChannelID, msg.ID, userID)
 	}
 }
 
@@ -1487,12 +1797,14 @@ func (b *Bot) handleQuality(
 				chBitrate/1000,
 			),
 		)
+		b.refreshStatusMenuAsync(guildID)
 		return
 	}
 	b.replyPublic(
 		e,
 		fmt.Sprintf("Audio quality switched live to **%s**.", audio.QualityLabel(targetBitrate)),
 	)
+	b.refreshStatusMenuAsync(guildID)
 }
 
 func (b *Bot) handleBenchmarks(
@@ -1627,9 +1939,20 @@ func (b *Bot) onVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 	if e.VoiceState.UserID == selfID {
 		if e.VoiceState.ChannelID == nil {
 			b.cancelEmptyLeave(guildID)
-			b.deleteSavedSession(guildID)
 			if popped, exists := b.sessions.PopByGuild(guildID); exists {
-				go b.teardownWithLock(popped, "bot disconnected from voice")
+				go func() {
+					b.opMu.Lock()
+					b.saveLastPlaybackBeforeLeave(popped)
+					ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
+					b.clearSessionQueue(ctx, guildID, popped.queue)
+					b.deleteSavedSession(guildID)
+					b.teardownSession(ctx, popped, "bot disconnected from voice")
+					cancel()
+					b.opMu.Unlock()
+					b.refreshStatusMenuAsync(guildID)
+				}()
+			} else {
+				b.deleteSavedSession(guildID)
 			}
 			return
 		}
@@ -1761,11 +2084,13 @@ func (b *Bot) onEmptyLeaveTimer(guildID snowflake.ID, gen uint64) {
 		return
 	}
 
+	b.saveLastPlaybackBeforeLeave(popped)
 	ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
 	b.clearSessionQueue(ctx, guildID, popped.queue)
 	b.deleteSavedSession(guildID)
 	b.teardownSession(ctx, popped, "voice channel empty after grace period")
 	cancel()
+	b.refreshStatusMenuAsync(guildID)
 }
 
 func (b *Bot) effectiveIdleLeaveTimeout() time.Duration {
@@ -1913,11 +2238,13 @@ func (b *Bot) tryDisconnectIdleSession(ctx context.Context, guildID snowflake.ID
 		return true
 	}
 
+	b.saveLastPlaybackBeforeLeave(popped)
 	teardownCtx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
 	b.clearSessionQueue(teardownCtx, guildID, popped.queue)
 	b.deleteSavedSession(guildID)
 	b.teardownSession(teardownCtx, popped, "no music playing after idle timeout")
 	cancel()
+	b.refreshStatusMenuAsync(guildID)
 	return true
 }
 
@@ -2216,6 +2543,9 @@ func (b *Bot) newGuildQueueCoordinator(guildID snowflake.ID, initialVolume int, 
 	if tracker != nil {
 		qc.SetBenchmarkTracker(tracker)
 	}
+	qc.SetOnChange(func() {
+		b.refreshStatusMenuAsync(guildID)
+	})
 	return qc
 }
 
@@ -2273,7 +2603,34 @@ func (b *Bot) attachSessionHooks(guildID snowflake.ID, spSess spotify.Session, t
 		if tracker != nil && (queueCoord == nil || !queueCoord.IsPlayingExternal()) {
 			tracker.OnState(st)
 		}
+		if queueCoord == nil || !queueCoord.IsPlayingExternal() {
+			if b.markSpotifyMenuStateChanged(guildID, st) {
+				b.refreshStatusMenuAsync(guildID)
+			}
+		}
 	})
+}
+
+func (b *Bot) markSpotifyMenuStateChanged(guildID snowflake.ID, st *spotify.Status) bool {
+	if st == nil {
+		return false
+	}
+	trackURI := ""
+	if st.Track != nil {
+		trackURI = st.Track.URI
+	}
+	key := fmt.Sprintf("%t|%t|%s", st.Stopped, st.Paused, trackURI)
+
+	b.statusMenuMu.Lock()
+	defer b.statusMenuMu.Unlock()
+	if b.lastMenuSpotKey == nil {
+		b.lastMenuSpotKey = make(map[snowflake.ID]string)
+	}
+	if b.lastMenuSpotKey[guildID] == key {
+		return false
+	}
+	b.lastMenuSpotKey[guildID] = key
+	return true
 }
 
 func (b *Bot) saveNewSession(guildID, channelID, userID snowflake.ID, volume int, audioOnly bool) {
@@ -2357,6 +2714,86 @@ func (b *Bot) deleteSavedSession(guildID snowflake.ID) {
 	if err != nil {
 		b.log.Warn("failed deleting saved session", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 	}
+}
+
+func (b *Bot) saveLastPlaybackBeforeLeave(sess guildSession) {
+	lpStore, ok := b.store.(LastPlaybackStore)
+	if !ok || lpStore == nil {
+		return
+	}
+	var st *spotify.Status
+	if sess.spSession != nil && !sess.audioOnly && !isAudioOnlySession(sess.spSession) {
+		stCtx, stCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		st, _ = sess.spSession.Status(stCtx)
+		stCancel()
+	}
+	defaultVol := 80
+	if b.cfg != nil {
+		defaultVol = b.cfg.SpotifyInitialVolume
+	}
+	rec := buildLastPlayback(sess, st, defaultVol)
+	if !rec.HasTrack() {
+		return
+	}
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), stateDBTimeout)
+	err := lpStore.SaveLastPlayback(dbCtx, rec)
+	dbCancel()
+	if err != nil && b.log != nil {
+		b.log.Warn("failed saving last playback snapshot", slog.String("guild_id", sess.guildID.String()), slog.Any("err", err))
+	}
+}
+
+func buildLastPlayback(sess guildSession, st *spotify.Status, defaultVolume int) state.LastPlayback {
+	vol, ctxURI, trkURI, posMs, _ := extractPlaybackFields(st, defaultVolume)
+	rec := state.LastPlayback{
+		GuildID:     sess.guildID.String(),
+		OwnerUserID: sess.ownerUserID.String(),
+		Volume:      vol,
+		AudioOnly:   sess.audioOnly || isAudioOnlySession(sess.spSession),
+		ContextURI:  ctxURI,
+		TrackURI:    trkURI,
+		PositionMs:  posMs,
+	}
+	if st != nil && st.Track != nil {
+		rec.TrackTitle = st.Track.Name
+		rec.TrackArtist = strings.Join(st.Track.Artists, ", ")
+	}
+	if sess.queue != nil {
+		if ext := sess.queue.ExternalStatus(); ext != nil {
+			rec.Volume = ext.Volume
+			rec.ContextURI = ""
+			rec.TrackURI = ""
+			rec.TrackTitle = ""
+			rec.TrackArtist = ""
+			rec.PositionMs = 0
+			rec.ExtSource = ext.Item.Source
+			rec.ExtURL = ext.Item.URL
+			rec.ExtTitle = ext.Item.Title
+			rec.ExtArtist = ext.Item.Artist
+			rec.ExtDurationMs = ext.Item.DurationMs
+			rec.ExtThumbnailURL = ext.Item.ThumbnailURL
+			rec.ExtPositionMs = ext.PositionMs
+		} else if !rec.HasTrack() {
+			if lastItem, lastVol := sess.queue.LastHistoryItem(); lastItem != nil {
+				rec.Volume = lastVol
+				if media.Source(lastItem.Source) == media.SourceSpotify {
+					rec.TrackURI = lastItem.URL
+					rec.TrackTitle = lastItem.Title
+					rec.TrackArtist = lastItem.Artist
+					rec.PositionMs = 0
+				} else {
+					rec.ExtSource = lastItem.Source
+					rec.ExtURL = lastItem.URL
+					rec.ExtTitle = lastItem.Title
+					rec.ExtArtist = lastItem.Artist
+					rec.ExtDurationMs = lastItem.DurationMs
+					rec.ExtThumbnailURL = lastItem.ThumbnailURL
+					rec.ExtPositionMs = 0
+				}
+			}
+		}
+	}
+	return rec
 }
 
 func (b *Bot) clearSessionQueue(ctx context.Context, guildID snowflake.ID, queue *queueCoordinator) {
@@ -2516,6 +2953,35 @@ func (b *Bot) updateDeferredText(e *events.ApplicationCommandInteractionCreate, 
 		Content: &msg,
 	}); err != nil {
 		b.log.Warn("failed to update deferred reply", slog.Any("err", err))
+	}
+}
+
+func (b *Bot) updateDeferredWithStatusMenu(
+	e *events.ApplicationCommandInteractionCreate,
+	guildID, userID snowflake.ID,
+	content string,
+) {
+	renderCtx, renderCancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
+	embed, components, err := b.buildStatusMessage(renderCtx, guildID, userID)
+	renderCancel()
+	if err != nil {
+		b.updateDeferredText(e, content)
+		return
+	}
+	update := discord.MessageUpdate{
+		Content: &content,
+		Embeds:  &[]discord.Embed{embed},
+	}
+	if len(components) > 0 {
+		update.Components = &components
+	}
+	msg, editErr := b.client.Rest.UpdateInteractionResponse(b.client.ApplicationID, e.Token(), update)
+	if editErr != nil {
+		b.log.Warn("failed to update deferred reply with status menu", slog.Any("err", editErr))
+		return
+	}
+	if msg != nil {
+		b.setStatusMenu(guildID, msg.ChannelID, msg.ID, userID)
 	}
 }
 
