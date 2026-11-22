@@ -5,7 +5,9 @@ import (
 	"log/slog"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
@@ -17,6 +19,7 @@ import (
 
 type fakeSession struct {
 	mu          sync.Mutex
+	closed      bool
 	status      *spotify.Status
 	onState     func(*spotify.Status)
 	volumeCalls []int
@@ -32,11 +35,11 @@ func (f *fakeSession) Status(context.Context) (*spotify.Status, error) {
 	defer f.mu.Unlock()
 	return f.status, nil
 }
-func (f *fakeSession) AuthPrompt() *spotify.AuthPrompt         { return nil }
-func (f *fakeSession) Pause(context.Context) error               { return nil }
-func (f *fakeSession) Resume(context.Context) error              { return nil }
-func (f *fakeSession) Next(context.Context) error                { return nil }
-func (f *fakeSession) Previous(context.Context) error            { return nil }
+func (f *fakeSession) AuthPrompt() *spotify.AuthPrompt { return nil }
+func (f *fakeSession) Pause(context.Context) error     { return nil }
+func (f *fakeSession) Resume(context.Context) error    { return nil }
+func (f *fakeSession) Next(context.Context) error      { return nil }
+func (f *fakeSession) Previous(context.Context) error  { return nil }
 func (f *fakeSession) Queue(context.Context, string) (*spotify.QueueResult, error) {
 	return nil, nil
 }
@@ -61,9 +64,14 @@ func (f *fakeSession) SetVolume(_ context.Context, percent int) error {
 	f.mu.Unlock()
 	return nil
 }
-func (f *fakeSession) DeviceName() string                  { return "TestBot" }
+func (f *fakeSession) DeviceName() string                        { return "TestBot" }
 func (f *fakeSession) NewFrameProvider() voice.OpusFrameProvider { return nil }
-func (f *fakeSession) Close(context.Context) error         { return nil }
+func (f *fakeSession) Close(context.Context) error {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+	return nil
+}
 
 func TestBuildSavedSessionAndVolumeExtraction(t *testing.T) {
 	sess := guildSession{
@@ -208,5 +216,157 @@ func TestBot_RestoreHelpersAndStateStorePersistence(t *testing.T) {
 	got, err = st.GetSession(ctx, guildID.String())
 	if err != nil || got != nil {
 		t.Fatalf("expected nil after deleteSavedSession, got=%v err=%v", got, err)
+	}
+}
+
+func newGraceTestBot(t *testing.T, st SessionStore, delay time.Duration, listeners *atomic.Int32) (*Bot, *fakeSession, snowflake.ID, snowflake.ID) {
+	t.Helper()
+	guildID := snowflake.ID(9001)
+	chanID := snowflake.ID(9002)
+	userID := snowflake.ID(9003)
+
+	b := &Bot{
+		cfg:             &config.Config{SpotifyInitialVolume: 80},
+		store:           st,
+		log:             slog.New(slog.DiscardHandler),
+		sessions:        newSessionRegistry(),
+		restoredGuilds:  make(map[snowflake.ID]bool),
+		emptyLeaveDelay: delay,
+		leaveTimers:     make(map[snowflake.ID]*time.Timer),
+		leaveTimerGen:   make(map[snowflake.ID]uint64),
+		listenerCounter: func(_, _, _ snowflake.ID) int {
+			return int(listeners.Load())
+		},
+	}
+
+	fake := &fakeSession{}
+	b.sessions.Set(guildSession{
+		guildID:     guildID,
+		channelID:   chanID,
+		ownerUserID: userID,
+		spSession:   fake,
+	})
+	b.saveNewSession(guildID, chanID, userID, 80)
+	return b, fake, guildID, chanID
+}
+
+func TestBot_EmptyLeaveGracePeriod_CancelsOnRejoin(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "grace_rejoin.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var listeners atomic.Int32
+	b, fake, guildID, chanID := newGraceTestBot(t, st, 80*time.Millisecond, &listeners)
+	defer b.cancelAllEmptyLeaves()
+
+	b.scheduleEmptyLeave(guildID, chanID)
+	time.Sleep(20 * time.Millisecond)
+
+	listeners.Store(1)
+	if cancelled := b.cancelEmptyLeave(guildID); !cancelled {
+		t.Fatal("expected cancelEmptyLeave to cancel pending timer")
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	if _, ok := b.sessions.GetByGuild(guildID); !ok {
+		t.Fatal("expected session to stay active after listener rejoined within grace period")
+	}
+	fake.mu.Lock()
+	closed := fake.closed
+	fake.mu.Unlock()
+	if closed {
+		t.Fatal("expected session not to be closed after rejoin")
+	}
+	saved, err := st.GetSession(context.Background(), guildID.String())
+	if err != nil || saved == nil {
+		t.Fatalf("expected SQLite row to remain intact, got=%v err=%v", saved, err)
+	}
+}
+
+func TestBot_EmptyLeaveGracePeriod_LeavesAfterDelay(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "grace_leave.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var listeners atomic.Int32
+	b, fake, guildID, chanID := newGraceTestBot(t, st, 40*time.Millisecond, &listeners)
+	defer b.cancelAllEmptyLeaves()
+
+	b.scheduleEmptyLeave(guildID, chanID)
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, ok := b.sessions.GetByGuild(guildID); !ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := b.sessions.GetByGuild(guildID); ok {
+		t.Fatal("expected session to be removed after grace period elapsed")
+	}
+	fake.mu.Lock()
+	closed := fake.closed
+	fake.mu.Unlock()
+	if !closed {
+		t.Fatal("expected spSession.Close to be called after grace period elapsed")
+	}
+	saved, err := st.GetSession(context.Background(), guildID.String())
+	if err != nil || saved != nil {
+		t.Fatalf("expected SQLite row to be deleted after grace leave, got=%v err=%v", saved, err)
+	}
+}
+
+func TestBot_EmptyLeaveGracePeriod_ReChecksListenersOnExpiry(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "grace_recheck.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var listeners atomic.Int32
+	b, fake, guildID, chanID := newGraceTestBot(t, st, 40*time.Millisecond, &listeners)
+	defer b.cancelAllEmptyLeaves()
+
+	b.scheduleEmptyLeave(guildID, chanID)
+	listeners.Store(1) // listener returned without explicit cancel call before timer fires
+
+	time.Sleep(90 * time.Millisecond)
+	if _, ok := b.sessions.GetByGuild(guildID); !ok {
+		t.Fatal("expected session to remain active when listeners > 0 at expiry")
+	}
+	fake.mu.Lock()
+	closed := fake.closed
+	fake.mu.Unlock()
+	if closed {
+		t.Fatal("expected session not to close when listeners > 0 at expiry")
+	}
+	saved, err := st.GetSession(context.Background(), guildID.String())
+	if err != nil || saved == nil {
+		t.Fatalf("expected SQLite row to remain intact, got=%v err=%v", saved, err)
+	}
+}
+
+func TestBot_EmptyLeaveGracePeriod_ShutdownPreservesState(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "grace_shutdown.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var listeners atomic.Int32
+	b, _, guildID, chanID := newGraceTestBot(t, st, 30*time.Millisecond, &listeners)
+	defer b.cancelAllEmptyLeaves()
+
+	b.scheduleEmptyLeave(guildID, chanID)
+	b.shuttingDown.Store(true)
+
+	time.Sleep(80 * time.Millisecond)
+	saved, err := st.GetSession(context.Background(), guildID.String())
+	if err != nil || saved == nil {
+		t.Fatalf("expected SQLite row to stay preserved during shutdown, got=%v err=%v", saved, err)
 	}
 }

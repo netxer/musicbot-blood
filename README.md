@@ -13,7 +13,7 @@ A Go Discord bot where each Discord user links their own Spotify Premium account
 - **Access control & auto-leave**:
   - Optional `GUILD_IDS` (or `GUILD_ID`) for guild allowlisting + instant guild command registration, or leave empty for global commands.
   - Optional `ALLOWED_USER_IDS` / `ALLOWED_ROLE_IDS` ACLs.
-  - Auto-leaves each server's voice channel and closes that server's Spotify session when everyone else leaves.
+  - Auto-leaves each server's voice channel and closes that server's Spotify session after a 30-second grace period if everyone else leaves.
 
 ## Setup
 

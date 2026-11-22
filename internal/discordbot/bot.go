@@ -26,16 +26,17 @@ import (
 )
 
 const (
-	voiceConnectTimeout  = 15 * time.Second
-	spotifyCallTimeout   = 5 * time.Second
-	spotifyQueueTimeout  = 10 * time.Second
-	spotifyStartTimeout  = 35 * time.Second
-	spotifyResumeTimeout = 15 * time.Second
-	spotifyLinkTimeout   = 20 * time.Second
-	stateDBTimeout       = 3 * time.Second
-	maxRestoreAge        = 6 * time.Hour
-	spotifyGreenColor    = 0x1DB954
-	invitePermissions    = discord.PermissionViewChannel | discord.PermissionConnect | discord.PermissionSpeak
+	voiceConnectTimeout   = 15 * time.Second
+	spotifyCallTimeout    = 5 * time.Second
+	spotifyQueueTimeout   = 10 * time.Second
+	spotifyStartTimeout   = 35 * time.Second
+	spotifyResumeTimeout  = 15 * time.Second
+	spotifyLinkTimeout    = 20 * time.Second
+	emptyLeaveGracePeriod = 30 * time.Second
+	stateDBTimeout        = 3 * time.Second
+	maxRestoreAge         = 6 * time.Hour
+	spotifyGreenColor     = 0x1DB954
+	invitePermissions     = discord.PermissionViewChannel | discord.PermissionConnect | discord.PermissionSpeak
 )
 
 // SessionStore persists active per-guild voice/Spotify sessions across restarts.
@@ -72,6 +73,12 @@ type Bot struct {
 	restoreMu      sync.Mutex
 	restoredGuilds map[snowflake.ID]bool
 
+	emptyLeaveDelay time.Duration
+	leaveTimerMu    sync.Mutex
+	leaveTimers     map[snowflake.ID]*time.Timer
+	leaveTimerGen   map[snowflake.ID]uint64
+	listenerCounter func(guildID, channelID, selfID snowflake.ID) int
+
 	opMu sync.Mutex // serializes voice/Spotify session lifecycle transitions
 }
 
@@ -82,15 +89,18 @@ func New(cfg *config.Config, spManager spotify.Manager, store SessionStore, log 
 	}
 	restoreCtx, restoreCancel := context.WithCancel(context.Background())
 	b := &Bot{
-		cfg:            cfg,
-		access:         NewAccessControl(cfg.GuildIDs, cfg.AllowedUserIDs, cfg.AllowedRoleIDs),
-		spotify:        spManager,
-		store:          store,
-		log:            log.With("component", "discordbot"),
-		sessions:       newSessionRegistry(),
-		restoreCtx:     restoreCtx,
-		restoreCancel:  restoreCancel,
-		restoredGuilds: make(map[snowflake.ID]bool),
+		cfg:             cfg,
+		access:          NewAccessControl(cfg.GuildIDs, cfg.AllowedUserIDs, cfg.AllowedRoleIDs),
+		spotify:         spManager,
+		store:           store,
+		log:             log.With("component", "discordbot"),
+		sessions:        newSessionRegistry(),
+		restoreCtx:      restoreCtx,
+		restoreCancel:   restoreCancel,
+		restoredGuilds:  make(map[snowflake.ID]bool),
+		emptyLeaveDelay: emptyLeaveGracePeriod,
+		leaveTimers:     make(map[snowflake.ID]*time.Timer),
+		leaveTimerGen:   make(map[snowflake.ID]uint64),
 	}
 
 	client, err := disgo.New(cfg.DiscordToken,
@@ -139,6 +149,7 @@ func (b *Bot) InviteURL() string {
 // Close persists active voice/Spotify snapshots, disconnects sessions, and closes the Discord client.
 func (b *Bot) Close(ctx context.Context) {
 	b.shuttingDown.Store(true)
+	b.cancelAllEmptyLeaves()
 	if b.restoreCancel != nil {
 		b.restoreCancel()
 	}
@@ -403,6 +414,7 @@ func (b *Bot) handleUnlink(
 	defer b.opMu.Unlock()
 
 	if sess, ok := b.sessions.PopByUser(userID); ok {
+		b.cancelEmptyLeave(sess.guildID)
 		b.deleteSavedSession(sess.guildID)
 		ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
 		b.teardownSession(ctx, sess, "user ran /unlink")
@@ -495,6 +507,7 @@ func (b *Bot) handleJoin(
 			b.updateDeferredText(e, fmt.Sprintf("Failed to move to <#%s>: %v", targetChannelID, err))
 			return
 		}
+		b.cancelEmptyLeave(guildID)
 		b.sessions.UpdateChannel(guildID, targetChannelID)
 		b.updateSavedChannel(guildID, targetChannelID)
 		b.updateDeferredText(e, fmt.Sprintf("Moved to <#%s>.", targetChannelID))
@@ -518,6 +531,7 @@ func (b *Bot) handleJoin(
 			return
 		}
 		if popped, ok := b.sessions.PopByUser(userID); ok {
+			b.cancelEmptyLeave(popped.guildID)
 			b.deleteSavedSession(popped.guildID)
 			closeCtx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
 			b.teardownSession(closeCtx, popped, "user moved stream to another server")
@@ -527,6 +541,7 @@ func (b *Bot) handleJoin(
 
 	if hasGuild {
 		if popped, ok := b.sessions.PopByGuild(guildID); ok {
+			b.cancelEmptyLeave(popped.guildID)
 			b.deleteSavedSession(popped.guildID)
 			closeCtx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
 			b.teardownSession(closeCtx, popped, "switched server host via /join force")
@@ -568,6 +583,7 @@ func (b *Bot) handleJoin(
 	provider := spSess.NewFrameProvider()
 	conn.SetOpusFrameProvider(provider)
 
+	b.cancelEmptyLeave(guildID)
 	b.sessions.Set(guildSession{
 		guildID:     guildID,
 		channelID:   targetChannelID,
@@ -614,6 +630,7 @@ func (b *Bot) handleLeave(
 		return
 	}
 
+	b.cancelEmptyLeave(guildID)
 	b.deleteSavedSession(guildID)
 	ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
 	b.teardownSession(ctx, sess, "user ran /leave")
@@ -909,6 +926,7 @@ func (b *Bot) onVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 	channelID := sess.channelID
 	if e.VoiceState.UserID == selfID {
 		if e.VoiceState.ChannelID == nil {
+			b.cancelEmptyLeave(guildID)
 			b.deleteSavedSession(guildID)
 			if popped, exists := b.sessions.PopByGuild(guildID); exists {
 				go b.teardownWithLock(popped, "bot disconnected from voice")
@@ -920,14 +938,132 @@ func (b *Bot) onVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 		b.updateSavedChannel(guildID, channelID)
 	}
 
-	if b.countHumanListeners(guildID, channelID, selfID) > 0 {
+	if b.humanListeners(guildID, channelID, selfID) > 0 {
+		if b.cancelEmptyLeave(guildID) {
+			b.log.Info("listener rejoined; cancelled auto-leave", slog.String("guild_id", guildID.String()), slog.String("channel_id", channelID.String()))
+		}
+		return
+	}
+
+	b.scheduleEmptyLeave(guildID, channelID)
+}
+
+func (b *Bot) humanListeners(guildID, channelID, selfID snowflake.ID) int {
+	if b.listenerCounter != nil {
+		return b.listenerCounter(guildID, channelID, selfID)
+	}
+	return b.countHumanListeners(guildID, channelID, selfID)
+}
+
+func (b *Bot) scheduleEmptyLeave(guildID, channelID snowflake.ID) {
+	b.leaveTimerMu.Lock()
+	defer b.leaveTimerMu.Unlock()
+
+	if b.leaveTimers == nil {
+		b.leaveTimers = make(map[snowflake.ID]*time.Timer)
+	}
+	if b.leaveTimerGen == nil {
+		b.leaveTimerGen = make(map[snowflake.ID]uint64)
+	}
+	if _, exists := b.leaveTimers[guildID]; exists {
+		return
+	}
+
+	b.leaveTimerGen[guildID]++
+	gen := b.leaveTimerGen[guildID]
+
+	delay := b.emptyLeaveDelay
+	if delay <= 0 {
+		delay = emptyLeaveGracePeriod
+	}
+
+	b.leaveTimers[guildID] = time.AfterFunc(delay, func() {
+		b.onEmptyLeaveTimer(guildID, gen)
+	})
+	b.log.Info(
+		"voice channel empty; waiting before leaving",
+		slog.String("guild_id", guildID.String()),
+		slog.String("channel_id", channelID.String()),
+		slog.Duration("grace", delay),
+	)
+}
+
+func (b *Bot) cancelEmptyLeave(guildID snowflake.ID) bool {
+	b.leaveTimerMu.Lock()
+	defer b.leaveTimerMu.Unlock()
+
+	if b.leaveTimerGen == nil {
+		b.leaveTimerGen = make(map[snowflake.ID]uint64)
+	}
+	b.leaveTimerGen[guildID]++
+
+	timer, exists := b.leaveTimers[guildID]
+	if !exists {
+		return false
+	}
+	timer.Stop()
+	delete(b.leaveTimers, guildID)
+	return true
+}
+
+func (b *Bot) cancelAllEmptyLeaves() {
+	b.leaveTimerMu.Lock()
+	defer b.leaveTimerMu.Unlock()
+
+	for guildID, timer := range b.leaveTimers {
+		timer.Stop()
+		delete(b.leaveTimers, guildID)
+		if b.leaveTimerGen != nil {
+			b.leaveTimerGen[guildID]++
+		}
+	}
+}
+
+func (b *Bot) onEmptyLeaveTimer(guildID snowflake.ID, gen uint64) {
+	b.leaveTimerMu.Lock()
+	if b.leaveTimerGen[guildID] != gen {
+		b.leaveTimerMu.Unlock()
+		return
+	}
+	delete(b.leaveTimers, guildID)
+	b.leaveTimerMu.Unlock()
+
+	if b.shuttingDown.Load() {
+		return
+	}
+
+	b.opMu.Lock()
+	defer b.opMu.Unlock()
+
+	if b.shuttingDown.Load() {
+		return
+	}
+
+	b.leaveTimerMu.Lock()
+	stale := b.leaveTimerGen[guildID] != gen
+	b.leaveTimerMu.Unlock()
+	if stale {
+		return
+	}
+
+	sess, ok := b.sessions.GetByGuild(guildID)
+	if !ok {
+		return
+	}
+	if b.humanListeners(guildID, sess.channelID, b.selfBotID()) > 0 {
+		b.log.Debug("skipping auto-leave; listeners present", slog.String("guild_id", guildID.String()))
 		return
 	}
 
 	b.deleteSavedSession(guildID)
-	if popped, exists := b.sessions.PopByGuild(guildID); exists {
-		go b.teardownWithLock(popped, "voice channel empty")
+	popped, ok := b.sessions.PopByGuild(guildID)
+	if !ok {
+		return
 	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
+	b.teardownSession(ctx, popped, "voice channel empty after grace period")
+	cancel()
 }
 
 func (b *Bot) onGuildReady(e *events.GuildReady) {
@@ -984,7 +1120,7 @@ func (b *Bot) tryRestoreGuild(guildID snowflake.ID) {
 		return
 	}
 
-	if b.countHumanListeners(guildID, channelID, b.selfBotID()) == 0 {
+	if b.humanListeners(guildID, channelID, b.selfBotID()) == 0 {
 		b.log.Info("skipping restore: voice channel empty", slog.String("guild_id", guildID.String()), slog.String("channel_id", channelID.String()))
 		b.deleteSavedSession(guildID)
 		return
@@ -1040,6 +1176,7 @@ func (b *Bot) tryRestoreGuild(guildID snowflake.ID) {
 	provider := spSess.NewFrameProvider()
 	conn.SetOpusFrameProvider(provider)
 
+	b.cancelEmptyLeave(guildID)
 	b.sessions.Set(guildSession{
 		guildID:     guildID,
 		channelID:   channelID,
