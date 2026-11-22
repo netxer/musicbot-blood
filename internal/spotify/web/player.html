@@ -120,6 +120,12 @@
               case 'resume':
                 await player.resume();
                 break;
+              case 'next':
+                await player.nextTrack();
+                break;
+              case 'previous':
+                await player.previousTrack();
+                break;
               case 'set_volume':
                 await player.setVolume(Math.max(0, Math.min(1, Number(msg.volume) || 0)));
                 break;

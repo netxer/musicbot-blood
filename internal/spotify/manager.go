@@ -89,6 +89,7 @@ type ManagerImpl struct {
 	cfg        *config.Config
 	log        *slog.Logger
 	oauth      *oauthClient
+	playerAPI  *playerAPIClient
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 
@@ -134,6 +135,7 @@ func NewManager(cfg *config.Config, log *slog.Logger) (Manager, error) {
 		cfg:             cfg,
 		log:             log.With("component", "spotify-manager"),
 		oauth:           newOAuthClient(cfg.SpotifyClientID, cfg.SpotifyClientSecret, cfg.SpotifyRedirectURI, nil),
+		playerAPI:       newPlayerAPIClient(nil),
 		rootCtx:         rootCtx,
 		rootCancel:      rootCancel,
 		internalBaseURL: fmt.Sprintf("http://%s", internalLn.Addr().String()),
@@ -1001,6 +1003,79 @@ func (s *websdkSession) Pause(ctx context.Context) error {
 
 func (s *websdkSession) Resume(ctx context.Context) error {
 	return s.sendCommand(ctx, "resume", nil)
+}
+
+func (s *websdkSession) Next(ctx context.Context) error {
+	return s.sendCommand(ctx, "next", nil)
+}
+
+func (s *websdkSession) Previous(ctx context.Context) error {
+	return s.sendCommand(ctx, "previous", nil)
+}
+
+func (s *websdkSession) Queue(ctx context.Context, rawInput string) (*QueueResult, error) {
+	resolved, err := resolveShortSpotifyURL(ctx, s.manager.playerAPI.httpClient, rawInput)
+	if err != nil {
+		return nil, err
+	}
+	uri, kind, id, err := ParseTrackOrEpisodeURI(resolved)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	closed := s.closed
+	deviceID := s.deviceID
+	stopped := s.stopped
+	s.mu.Unlock()
+	if closed {
+		return nil, fmt.Errorf("spotify session is closed")
+	}
+
+	token, err := s.tokens.AccessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	api := s.manager.playerAPI
+	queueOrStart := func(tok string) (bool, error) {
+		if stopped {
+			return true, api.StartPlayback(ctx, tok, deviceID, uri)
+		}
+		err := api.AddToQueue(ctx, tok, deviceID, uri)
+		if errors.Is(err, errNoActiveDevice) {
+			return true, api.StartPlayback(ctx, tok, deviceID, uri)
+		}
+		return false, err
+	}
+
+	startedDirect, err := queueOrStart(token)
+	if errors.Is(err, ErrAuthExpired) {
+		s.tokens.Invalidate()
+		if freshTok, refreshErr := s.tokens.AccessToken(ctx); refreshErr == nil {
+			token = freshTok
+			startedDirect, err = queueOrStart(token)
+		} else {
+			err = refreshErr
+		}
+	}
+	if err != nil {
+		if errors.Is(err, errNoActiveDevice) {
+			return nil, fmt.Errorf("Spotify device %q is not active yet; try again in a moment", s.deviceName)
+		}
+		return nil, err
+	}
+
+	titleCtx, titleCancel := context.WithTimeout(ctx, 2*time.Second)
+	title, artists := api.FetchDisplayTitle(titleCtx, token, kind, id)
+	titleCancel()
+
+	return &QueueResult{
+		URI:           uri,
+		Title:         title,
+		Artists:       artists,
+		StartedDirect: startedDirect,
+	}, nil
 }
 
 func (s *websdkSession) SetVolume(ctx context.Context, percent int) error {

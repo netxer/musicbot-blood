@@ -26,6 +26,7 @@ import (
 const (
 	voiceConnectTimeout  = 15 * time.Second
 	spotifyCallTimeout   = 5 * time.Second
+	spotifyQueueTimeout  = 10 * time.Second
 	spotifyStartTimeout  = 35 * time.Second
 	spotifyLinkTimeout   = 20 * time.Second
 	spotifyGreenColor    = 0x1DB954
@@ -153,6 +154,25 @@ func (b *Bot) registerCommands() error {
 			Description: "Leave this server's voice channel and disconnect Spotify",
 		},
 		discord.SlashCommandCreate{
+			Name:        "que",
+			Description: "Add a Spotify song or episode link to the playback queue",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionString{
+					Name:        "song",
+					Description: "Spotify track or episode URL/URI",
+					Required:    true,
+				},
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "next",
+			Description: "Skip to the next song",
+		},
+		discord.SlashCommandCreate{
+			Name:        "previous",
+			Description: "Go back to the previous song",
+		},
+		discord.SlashCommandCreate{
 			Name:        "volume",
 			Description: "Set Spotify playback volume for this server (0-100%)",
 			Options: []discord.ApplicationCommandOption{
@@ -224,6 +244,12 @@ func (b *Bot) onApplicationCommand(e *events.ApplicationCommandInteractionCreate
 		go b.handleJoin(e, guildID, userID, roleIDs, perms)
 	case "leave":
 		go b.handleLeave(e, guildID, userID, roleIDs)
+	case "que":
+		go b.handleQue(e, guildID, userID, roleIDs)
+	case "next":
+		go b.handleNext(e, guildID, userID, roleIDs)
+	case "previous":
+		go b.handlePrevious(e, guildID, userID, roleIDs)
 	case "volume":
 		go b.handleVolume(e, guildID, userID, roleIDs)
 	case "status":
@@ -555,19 +581,123 @@ func (b *Bot) handleLeave(
 	b.updateDeferredText(e, "Left the voice channel and disconnected this server's Spotify session.")
 }
 
-func (b *Bot) handleVolume(
+func (b *Bot) requireActiveGuildSession(
 	e *events.ApplicationCommandInteractionCreate,
 	guildID, userID snowflake.ID,
 	roleIDs []snowflake.ID,
-) {
+	cmdName string,
+) (guildSession, bool) {
 	if !b.access.IsMemberAuthorized(userID, roleIDs) {
 		b.replyEphemeral(e, "You are not authorized to control this bot.")
-		return
+		return guildSession{}, false
 	}
 
 	sess, ok := b.sessions.GetByGuild(guildID)
 	if !ok {
 		b.replyEphemeral(e, "I'm not connected to a voice channel in this server. Run `/join` first.")
+		return guildSession{}, false
+	}
+
+	if err := e.DeferCreateMessage(false); err != nil {
+		b.log.Warn("failed to defer interaction", slog.String("command", cmdName), slog.Any("err", err))
+		return guildSession{}, false
+	}
+	return sess, true
+}
+
+func (b *Bot) handleQue(
+	e *events.ApplicationCommandInteractionCreate,
+	guildID, userID snowflake.ID,
+	roleIDs []snowflake.ID,
+) {
+	sess, ok := b.requireActiveGuildSession(e, guildID, userID, roleIDs, "que")
+	if !ok {
+		return
+	}
+
+	song := e.SlashCommandInteractionData().String("song")
+	ctx, cancel := context.WithTimeout(context.Background(), spotifyQueueTimeout)
+	defer cancel()
+
+	res, err := sess.spSession.Queue(ctx, song)
+	if err != nil {
+		switch {
+		case errors.Is(err, spotify.ErrAuthExpired):
+			b.updateDeferredText(e, "Your Spotify login expired or was revoked. Run `/unlink` and then `/link` to reconnect.")
+		case errors.Is(err, spotify.ErrPremiumRequired):
+			b.updateDeferredText(e, "Spotify Premium is required to queue or control playback.")
+		default:
+			b.updateDeferredText(e, fmt.Sprintf("Could not queue song: %v", err))
+		}
+		return
+	}
+
+	label := formatQueuedTrack(res)
+	if res.StartedDirect {
+		b.updateDeferredText(e, fmt.Sprintf("Started playing %s.", label))
+		return
+	}
+	b.updateDeferredText(e, fmt.Sprintf("Added %s to the queue.", label))
+}
+
+func formatQueuedTrack(res *spotify.QueueResult) string {
+	if res == nil {
+		return "track"
+	}
+	if res.Title != "" {
+		if len(res.Artists) > 0 {
+			return fmt.Sprintf("**%s** — %s", res.Title, strings.Join(res.Artists, ", "))
+		}
+		return fmt.Sprintf("**%s**", res.Title)
+	}
+	return fmt.Sprintf("`%s`", res.URI)
+}
+
+func (b *Bot) handleNext(
+	e *events.ApplicationCommandInteractionCreate,
+	guildID, userID snowflake.ID,
+	roleIDs []snowflake.ID,
+) {
+	sess, ok := b.requireActiveGuildSession(e, guildID, userID, roleIDs, "next")
+	if !ok {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
+	defer cancel()
+	if err := sess.spSession.Next(ctx); err != nil {
+		b.updateDeferredText(e, fmt.Sprintf("Could not skip to the next song: %v", err))
+		return
+	}
+	b.updateDeferredText(e, "Skipped to the next song.")
+}
+
+func (b *Bot) handlePrevious(
+	e *events.ApplicationCommandInteractionCreate,
+	guildID, userID snowflake.ID,
+	roleIDs []snowflake.ID,
+) {
+	sess, ok := b.requireActiveGuildSession(e, guildID, userID, roleIDs, "previous")
+	if !ok {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)
+	defer cancel()
+	if err := sess.spSession.Previous(ctx); err != nil {
+		b.updateDeferredText(e, fmt.Sprintf("Could not go back to the previous song: %v", err))
+		return
+	}
+	b.updateDeferredText(e, "Went back to the previous song.")
+}
+
+func (b *Bot) handleVolume(
+	e *events.ApplicationCommandInteractionCreate,
+	guildID, userID snowflake.ID,
+	roleIDs []snowflake.ID,
+) {
+	sess, ok := b.requireActiveGuildSession(e, guildID, userID, roleIDs, "volume")
+	if !ok {
 		return
 	}
 
@@ -576,11 +706,6 @@ func (b *Bot) handleVolume(
 		percent = 0
 	} else if percent > 100 {
 		percent = 100
-	}
-
-	if err := e.DeferCreateMessage(false); err != nil {
-		b.log.Warn("failed to defer /volume interaction", slog.Any("err", err))
-		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), spotifyCallTimeout)

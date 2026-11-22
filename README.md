@@ -63,6 +63,9 @@ docker compose up -d --build
 | `/unlink` | Disconnect and delete your saved Spotify credentials |
 | `/join [force]` | Join your voice channel using your linked Spotify account (`force:true` switches host or moves your stream from another server) |
 | `/leave` | Leave this server's voice channel and disconnect Spotify |
+| `/que <song>` | Add a Spotify track or episode link/URI to the playback queue (starts playing immediately if idle) |
+| `/next` | Skip to the next song |
+| `/previous` | Go back to the previous song |
 | `/volume <percent>` | Set Spotify playback volume (`0–100`) for this server |
 | `/status` | Show this server's active voice/Spotify playback status and your personal link status |
 | `/invite` | Show the Discord OAuth2 link to add the bot to another server |

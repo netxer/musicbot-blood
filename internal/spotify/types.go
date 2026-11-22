@@ -25,8 +25,19 @@ type Controller interface {
 	AuthPrompt() *AuthPrompt
 	Pause(ctx context.Context) error
 	Resume(ctx context.Context) error
+	Next(ctx context.Context) error
+	Previous(ctx context.Context) error
+	Queue(ctx context.Context, rawInput string) (*QueueResult, error)
 	SetVolume(ctx context.Context, percent int) error
 	DeviceName() string
+}
+
+// QueueResult describes a track or episode queued or started on the active Spotify device.
+type QueueResult struct {
+	URI           string
+	Title         string
+	Artists       []string
+	StartedDirect bool
 }
 
 // Session represents an active on-demand per-user Spotify Connect session + audio pipeline.
