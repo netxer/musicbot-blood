@@ -506,7 +506,6 @@ func (m *ManagerImpl) StartSession(ctx context.Context, userID, sessionKey strin
 	chromeArgs := []string{
 		"--no-sandbox",
 		"--disable-setuid-sandbox",
-		"--disable-dev-shm-usage",
 		"--disable-gpu",
 		"--autoplay-policy=no-user-gesture-required",
 		"--no-first-run",

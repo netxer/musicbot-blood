@@ -398,3 +398,18 @@ func TestBot_EmptyLeaveGracePeriod_ShutdownPreservesState(t *testing.T) {
 		t.Fatalf("expected SQLite row to stay preserved during shutdown, got=%v err=%v", saved, err)
 	}
 }
+
+func TestClampBitrateToChannel(t *testing.T) {
+	if got := clampBitrateToChannel(510000, 96000); got != 96000 {
+		t.Fatalf("clampBitrateToChannel(510000, 96000) = %d, want 96000", got)
+	}
+	if got := clampBitrateToChannel(64000, 96000); got != 64000 {
+		t.Fatalf("clampBitrateToChannel(64000, 96000) = %d, want 64000", got)
+	}
+	if got := clampBitrateToChannel(510000, 384000); got != 384000 {
+		t.Fatalf("clampBitrateToChannel(510000, 384000) = %d, want 384000", got)
+	}
+	if got := clampBitrateToChannel(510000, 0); got != 510000 {
+		t.Fatalf("clampBitrateToChannel(510000, 0) = %d, want 510000", got)
+	}
+}

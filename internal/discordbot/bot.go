@@ -141,6 +141,7 @@ func New(cfg *config.Config, spManager spotify.Manager, store SessionStore, log 
 		bot.WithEventListenerFunc(b.onGuildReady),
 		bot.WithEventListenerFunc(b.onApplicationCommand),
 		bot.WithEventListenerFunc(b.onVoiceStateUpdate),
+		bot.WithEventListenerFunc(b.onGuildChannelUpdate),
 	)
 	if err != nil {
 		restoreCancel()
@@ -569,6 +570,7 @@ func (b *Bot) handleJoin(
 		b.cancelEmptyLeave(guildID)
 		b.sessions.UpdateChannel(guildID, targetChannelID)
 		b.updateSavedChannel(guildID, targetChannelID)
+		b.syncSessionChannelBitrate(targetChannelID, guildSess.spSession)
 		b.updateDeferredText(e, fmt.Sprintf("Moved to <#%s>.", targetChannelID))
 		return
 	}
@@ -641,6 +643,7 @@ func (b *Bot) handleJoin(
 
 	provider := spSess.NewFrameProvider()
 	conn.SetOpusFrameProvider(provider)
+	b.syncSessionChannelBitrate(targetChannelID, spSess)
 
 	tracker := b.newGuildBenchmarkTracker(guildID, spSess, provider)
 	b.cancelEmptyLeave(guildID)
@@ -922,9 +925,13 @@ func (b *Bot) handleStatus(
 	}
 	fields = append(fields, discord.EmbedField{Name: "Your Spotify", Value: linkText, Inline: &inlineTrue})
 	if qc, ok := sess.spSession.(audioQualityController); ok {
+		qText := audio.QualityLabel(qc.AudioBitrate())
+		if chBitrate := b.voiceChannelBitrate(sess.channelID); chBitrate > 0 {
+			qText = fmt.Sprintf("%s (channel cap %d kbps)", qText, chBitrate/1000)
+		}
 		fields = append(fields, discord.EmbedField{
 			Name:   "Quality",
-			Value:  audio.QualityLabel(qc.AudioBitrate()),
+			Value:  qText,
 			Inline: &inlineTrue,
 		})
 	}
@@ -984,13 +991,19 @@ func (b *Bot) handleQuality(
 		return
 	}
 
+	chBitrate := b.voiceChannelBitrate(sess.channelID)
 	rawLevel := strings.TrimSpace(e.SlashCommandInteractionData().String("level"))
 	if rawLevel == "" {
+		capInfo := "Sessions start at the highest lossless Opus bitrate allowed by the voice channel"
+		if chBitrate > 0 {
+			capInfo = fmt.Sprintf("Discord voice channel <#%s> cap: **%d kbps** (sessions automatically match the channel's maximum bitrate to prevent Discord SFU packet drops)", sess.channelID, chBitrate/1000)
+		}
 		b.replyPublic(
 			e,
 			fmt.Sprintf(
-				"Current Discord audio quality: **%s**.\nSessions always start at **Max (510 kbps)** Opus ceiling (Spotify Web Playback SDK streams at 256 kbps AAC into 48 kHz Opus). Use `/quality level:<preset>` to adjust live.",
+				"Current Discord audio quality: **%s**.\n%s. Use `/quality level:<preset>` to adjust live.",
 				audio.QualityLabel(qc.AudioBitrate()),
+				capInfo,
 			),
 		)
 		return
@@ -1001,13 +1014,27 @@ func (b *Bot) handleQuality(
 		b.replyEphemeral(e, fmt.Sprintf("Unknown quality preset %q.", rawLevel))
 		return
 	}
-	if err := qc.SetAudioBitrate(preset.Bitrate); err != nil {
+	targetBitrate := clampBitrateToChannel(preset.Bitrate, chBitrate)
+	if err := qc.SetAudioBitrate(targetBitrate); err != nil {
 		b.replyEphemeral(e, fmt.Sprintf("Could not update audio quality: %v", err))
+		return
+	}
+	if chBitrate > 0 && targetBitrate < preset.Bitrate {
+		b.replyPublic(
+			e,
+			fmt.Sprintf(
+				"Audio quality switched live to **%s** (capped from %s to match <#%s>'s Discord channel limit of %d kbps so Discord does not drop packets).",
+				audio.QualityLabel(targetBitrate),
+				preset.Label,
+				sess.channelID,
+				chBitrate/1000,
+			),
+		)
 		return
 	}
 	b.replyPublic(
 		e,
-		fmt.Sprintf("Audio quality switched live to **%s** (active now; resets to Max 510 kbps on restart).", preset.Label),
+		fmt.Sprintf("Audio quality switched live to **%s**.", audio.QualityLabel(targetBitrate)),
 	)
 }
 
@@ -1152,6 +1179,7 @@ func (b *Bot) onVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 		channelID = *e.VoiceState.ChannelID
 		b.sessions.UpdateChannel(guildID, channelID)
 		b.updateSavedChannel(guildID, channelID)
+		b.syncSessionChannelBitrate(channelID, sess.spSession)
 	}
 
 	if b.humanListeners(guildID, channelID, selfID) > 0 {
@@ -1391,6 +1419,7 @@ func (b *Bot) tryRestoreGuild(guildID snowflake.ID) {
 
 	provider := spSess.NewFrameProvider()
 	conn.SetOpusFrameProvider(provider)
+	b.syncSessionChannelBitrate(channelID, spSess)
 
 	tracker := b.newGuildBenchmarkTracker(guildID, spSess, provider)
 	b.cancelEmptyLeave(guildID)
@@ -1780,4 +1809,116 @@ func formatDurationMs(ms int64) string {
 	mins := totalSec / 60
 	secs := totalSec % 60
 	return fmt.Sprintf("%d:%02d", mins, secs)
+}
+
+func clampBitrateToChannel(bitrate, channelBitrate int) int {
+	if bitrate < audio.MinOpusBitrate {
+		bitrate = audio.MinOpusBitrate
+	}
+	if bitrate > audio.MaxOpusBitrate {
+		bitrate = audio.MaxOpusBitrate
+	}
+	if channelBitrate > 0 {
+		capBitrate := channelBitrate
+		if capBitrate < audio.MinOpusBitrate {
+			capBitrate = audio.MinOpusBitrate
+		}
+		if capBitrate > audio.MaxOpusBitrate {
+			capBitrate = audio.MaxOpusBitrate
+		}
+		if bitrate > capBitrate {
+			bitrate = capBitrate
+		}
+	}
+	return bitrate
+}
+
+func (b *Bot) voiceChannelBitrate(channelID snowflake.ID) int {
+	if b.client == nil || channelID == 0 {
+		return 0
+	}
+	if b.client.Caches != nil {
+		if ch, ok := b.client.Caches.Channel(channelID); ok && ch != nil {
+			if ac, ok := ch.(discord.GuildAudioChannel); ok && ac.Bitrate() > 0 {
+				return ac.Bitrate()
+			}
+		}
+	}
+	if b.client.Rest != nil {
+		if ch, err := b.client.Rest.GetChannel(channelID); err == nil && ch != nil {
+			if ac, ok := ch.(discord.GuildAudioChannel); ok && ac.Bitrate() > 0 {
+				return ac.Bitrate()
+			}
+		}
+	}
+	return 0
+}
+
+func (b *Bot) syncSessionChannelBitrate(channelID snowflake.ID, spSess spotify.Session) {
+	if spSess == nil {
+		return
+	}
+	qc, ok := spSess.(audioQualityController)
+	if !ok || qc == nil {
+		return
+	}
+	chBitrate := b.voiceChannelBitrate(channelID)
+	if chBitrate <= 0 {
+		return
+	}
+	cur := qc.AudioBitrate()
+	if cur <= 0 {
+		cur = audio.DefaultOpusBitrate
+	}
+	target := clampBitrateToChannel(cur, chBitrate)
+	if target != cur {
+		if err := qc.SetAudioBitrate(target); err != nil {
+			b.log.Warn("failed syncing Opus bitrate to voice channel limit",
+				slog.String("channel_id", channelID.String()),
+				slog.Int("channel_bitrate_bps", chBitrate),
+				slog.Any("err", err),
+			)
+			return
+		}
+		b.log.Info("synced Opus bitrate to Discord voice channel limit",
+			slog.String("channel_id", channelID.String()),
+			slog.Int("channel_bitrate_bps", chBitrate),
+			slog.Int("opus_bitrate_bps", target),
+		)
+	}
+}
+
+func (b *Bot) onGuildChannelUpdate(e *events.GuildChannelUpdate) {
+	if b.shuttingDown.Load() || e == nil || e.Channel == nil {
+		return
+	}
+	ac, ok := e.Channel.(discord.GuildAudioChannel)
+	if !ok || ac.Bitrate() <= 0 {
+		return
+	}
+	sess, exists := b.sessions.GetByGuild(e.GuildID)
+	if !exists || sess.channelID != e.ChannelID || sess.spSession == nil {
+		return
+	}
+	qc, ok := sess.spSession.(audioQualityController)
+	if !ok || qc == nil {
+		return
+	}
+	newCap := clampBitrateToChannel(audio.DefaultOpusBitrate, ac.Bitrate())
+	cur := qc.AudioBitrate()
+	prevCap := 0
+	if e.OldChannel != nil {
+		if oldAC, ok := e.OldChannel.(discord.GuildAudioChannel); ok && oldAC.Bitrate() > 0 {
+			prevCap = clampBitrateToChannel(audio.DefaultOpusBitrate, oldAC.Bitrate())
+		}
+	}
+	if cur > newCap || (prevCap > 0 && cur == prevCap && newCap != prevCap) {
+		if err := qc.SetAudioBitrate(newCap); err == nil {
+			b.log.Info("updated Opus bitrate after Discord voice channel bitrate change",
+				slog.String("guild_id", e.GuildID.String()),
+				slog.String("channel_id", e.ChannelID.String()),
+				slog.Int("opus_bitrate_bps", newCap),
+			)
+		}
+	}
 }

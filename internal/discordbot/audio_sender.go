@@ -141,8 +141,8 @@ func (s *monotonicAudioSender) run() {
 	defer s.logger.Debug("closing audio sender")
 
 	nextTick := time.Now()
-	minWait := (s.framePeriod * 85) / 100
-	maxPhaseSlip := 2 * s.framePeriod
+	minWait := (s.framePeriod * 75) / 100
+	maxPhaseSlip := s.framePeriod
 
 	timer := time.NewTimer(s.framePeriod)
 	timer.Stop()

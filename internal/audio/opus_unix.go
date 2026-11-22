@@ -29,6 +29,10 @@ static int opus_enc_set_signal(OpusEncoder *st, opus_int32 signal) {
 static int opus_enc_set_packet_loss_perc(OpusEncoder *st, opus_int32 perc) {
 	return opus_encoder_ctl(st, OPUS_SET_PACKET_LOSS_PERC(perc));
 }
+
+static int opus_enc_set_vbr_constraint(OpusEncoder *st, opus_int32 cvbr) {
+	return opus_encoder_ctl(st, OPUS_SET_VBR_CONSTRAINT(cvbr));
+}
 */
 import "C"
 
@@ -80,6 +84,10 @@ func newOpusEncoder() (opusEncoder, error) {
 	if res := C.opus_enc_set_bitrate(enc.ptr, C.opus_int32(opusBitrate)); res != C.OPUS_OK {
 		_ = enc.Close()
 		return nil, fmt.Errorf("set opus bitrate: %s (%d)", opusErrorString(res), int(res))
+	}
+	if res := C.opus_enc_set_vbr_constraint(enc.ptr, 1); res != C.OPUS_OK {
+		_ = enc.Close()
+		return nil, fmt.Errorf("set opus constrained VBR: %s (%d)", opusErrorString(res), int(res))
 	}
 	if res := C.opus_enc_set_inband_fec(enc.ptr, 1); res != C.OPUS_OK {
 		_ = enc.Close()

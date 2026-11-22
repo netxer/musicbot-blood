@@ -66,6 +66,8 @@ default-fragment-size-msec = 25
 resample-method = soxr-hq
 high-priority = yes
 realtime-scheduling = no
+enable-shm = no
+enable-memfd = no
 EOF
 
 pulseaudio -n \
