@@ -184,3 +184,38 @@ func TestOAuthWebHandler_RootRedirectPath(t *testing.T) {
 		t.Fatalf("unexpected callback error response: status=%d", rec.Code)
 	}
 }
+
+func TestOAuthWebPages_NoContinuousAnimationsOrBackdropBlur(t *testing.T) {
+	h := newOAuthWebHandler("Discord Music Bot", "/callback", nil, func(w http.ResponseWriter, r *http.Request) {
+		renderCallbackPage(w, http.StatusOK, callbackPageData{
+			DeviceName: "Discord Music Bot",
+			Success:    true,
+			Title:      "Spotify Linked",
+			Username:   "Alice",
+			Message:    "Connected.",
+		})
+	})
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "landing", path: "/"},
+		{name: "callback", path: "/callback?code=abc&state=xyz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+			}
+			body := strings.ToLower(rec.Body.String())
+			for _, forbidden := range []string{"infinite", "@keyframes", "backdrop-filter"} {
+				if strings.Contains(body, forbidden) {
+					t.Fatalf("%s page contains GPU-draining CSS %q", tc.name, forbidden)
+				}
+			}
+		})
+	}
+}

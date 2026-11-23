@@ -8,8 +8,8 @@
   <style>
     :root {
       --bg: #080a0f;
-      --surface: rgba(255, 255, 255, 0.035);
-      --surface-hover: rgba(255, 255, 255, 0.06);
+      --surface: #0e1118;
+      --surface-hover: #171c26;
       --border: rgba(255, 255, 255, 0.09);
       --text: #f3f5f8;
       --muted: #98a2b3;
@@ -84,18 +84,12 @@
       width: 3px;
       border-radius: 999px;
       background: var(--green);
-      animation: eq 1.25s ease-in-out infinite;
     }
 
-    .eq-bars span:nth-child(1) { height: 7px; animation-delay: 0s; }
-    .eq-bars span:nth-child(2) { height: 15px; animation-delay: 0.2s; background: #4cd97b; }
-    .eq-bars span:nth-child(3) { height: 10px; animation-delay: 0.4s; }
-    .eq-bars span:nth-child(4) { height: 13px; animation-delay: 0.15s; background: #7f8af8; }
-
-    @keyframes eq {
-      0%, 100% { transform: scaleY(0.45); opacity: 0.75; }
-      50% { transform: scaleY(1); opacity: 1; }
-    }
+    .eq-bars span:nth-child(1) { height: 7px; }
+    .eq-bars span:nth-child(2) { height: 15px; background: #4cd97b; }
+    .eq-bars span:nth-child(3) { height: 10px; }
+    .eq-bars span:nth-child(4) { height: 13px; background: #7f8af8; }
 
     .status-pill {
       display: inline-flex;
@@ -115,13 +109,6 @@
       height: 7px;
       border-radius: 50%;
       background: var(--green);
-      box-shadow: 0 0 10px var(--green);
-      animation: pulse 2s ease-in-out infinite;
-    }
-
-    @keyframes pulse {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.5; transform: scale(0.85); }
     }
 
     .hero {
@@ -129,8 +116,7 @@
       border: 1px solid var(--border);
       border-radius: 20px;
       padding: 36px 32px;
-      backdrop-filter: blur(14px);
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
     }
 
     .hero h1 {
@@ -308,10 +294,6 @@
       .hero { padding: 26px 20px; }
       .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .features { grid-template-columns: 1fr; }
-    }
-
-    @media (prefers-reduced-motion: reduce) {
-      .eq-bars span, .status-dot { animation: none; }
     }
   </style>
 </head>
