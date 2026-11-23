@@ -117,4 +117,4 @@ When present, both track resolution and streaming automatically pass `--cookies 
 | `/quality [level]` | View or switch the Opus encoder bitrate preset live mid-song (`max` 510 kbps, `ultra` 384 kbps, `very_high` 256 kbps, `high` 128 kbps, `standard` 96 kbps, `low` 64 kbps) |
 | `/status` | Show this server's active voice/playback status, audio quality, and your personal Spotify link status (with interactive control buttons) |
 | `/benchmarks [count]` | Show recent per-song playback duration, drift, jitter/send gaps, underruns, and CPU benchmarks (`1–10`, default `5`) |
-| `/invite` | Show the Discord OAuth2 link to add the bot to another server |
+| `/invite [public]` | Show an invite card and **Add Bot to Server** button to add the bot to another server (set `public:true` to share in channel). When `GUILD_IDS` is unset, an **Invite Bot** button also appears on the `/status` Main Menu and on the web landing page (`/` and `/invite`) |

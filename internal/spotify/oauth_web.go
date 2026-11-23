@@ -26,6 +26,7 @@ type landingPageData struct {
 	SongsPlayed    string
 	ActiveSessions string
 	Uptime         string
+	InviteURL      string
 }
 
 type callbackPageData struct {
@@ -90,6 +91,17 @@ func formatCount(n int64) string {
 		b.WriteString(s[i : i+3])
 	}
 	return b.String()
+}
+
+func safeDiscordInviteURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "https://discord.com/oauth2/authorize?") {
+		return ""
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return ""
+	}
+	return trimmed
 }
 
 func formatUptime(d time.Duration) string {
@@ -186,7 +198,26 @@ func newOAuthWebHandler(deviceName, redirectPath string, getMetrics func() WebMe
 				SongsPlayed:    formatCount(m.SongsPlayed),
 				ActiveSessions: formatCount(int64(m.ActiveSessions)),
 				Uptime:         formatUptime(m.Uptime),
+				InviteURL:      safeDiscordInviteURL(m.InviteURL),
 			})
+
+		case "/invite":
+			if cbPath == "/invite" {
+				serveOAuthCallback(w, r, onCallback)
+				return
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.Header().Set("Allow", "GET, HEAD")
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			inviteURL := safeDiscordInviteURL(readMetrics().InviteURL)
+			if inviteURL == "" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, inviteURL, http.StatusFound)
 
 		case cbPath:
 			serveOAuthCallback(w, r, onCallback)

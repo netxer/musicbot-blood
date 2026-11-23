@@ -249,6 +249,9 @@ func (b *Bot) runLastPlaybackPruner() {
 
 // InviteURL returns the OAuth2 invite link for this bot's Discord application ID.
 func (b *Bot) InviteURL() string {
+	if b == nil || b.client == nil || b.client.ApplicationID == 0 {
+		return ""
+	}
 	return InviteURL(b.client.ApplicationID)
 }
 
@@ -267,6 +270,9 @@ func (b *Bot) WebMetrics() spotify.WebMetrics {
 	}
 	if !b.startedAt.IsZero() {
 		m.Uptime = time.Since(b.startedAt)
+	}
+	if b.cfg == nil || len(b.cfg.GuildIDs) == 0 {
+		m.InviteURL = b.InviteURL()
 	}
 	if ms, ok := b.store.(metricsStore); ok && ms != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -493,7 +499,14 @@ func slashCommands() []discord.ApplicationCommandCreate {
 		},
 		discord.SlashCommandCreate{
 			Name:        "invite",
-			Description: "Get the link to add this bot to a Discord server",
+			Description: "Get a link and button to add this bot to a Discord server",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionBool{
+					Name:        "public",
+					Description: "Post the invite link visibly in this channel (default: only visible to you)",
+					Required:    false,
+				},
+			},
 		},
 	}
 }
@@ -2238,6 +2251,43 @@ func (b *Bot) handleBenchmarks(
 	}
 }
 
+func (b *Bot) buildInviteMessage(appID snowflake.ID, public bool) (discord.MessageCreate, error) {
+	if appID == 0 && b != nil && b.client != nil {
+		appID = b.client.ApplicationID
+	}
+	if appID == 0 {
+		return discord.MessageCreate{}, fmt.Errorf("invite link is unavailable right now")
+	}
+
+	inviteURL := InviteURL(appID)
+	desc := fmt.Sprintf(
+		"Click **Add Bot to Server** below or open the [Discord OAuth2 Invite Link](%s) to add this bot to another server.\n\n**Permissions requested:** `View Channels`, `Connect`, `Speak`",
+		inviteURL,
+	)
+	if b != nil && b.cfg != nil && len(b.cfg.GuildIDs) > 0 {
+		desc += "\n\n**Note:** `GUILD_IDS` is currently set on this instance, so add the new server ID to `GUILD_IDS` (or clear `GUILD_IDS`) for commands to work there."
+	}
+
+	msg := discord.MessageCreate{
+		Embeds: []discord.Embed{
+			{
+				Title:       "Invite Music Bot to Your Server",
+				Description: desc,
+				Color:       spotifyGreenColor,
+			},
+		},
+		Components: []discord.LayoutComponent{
+			discord.NewActionRow(
+				discord.NewLinkButton("Add Bot to Server", inviteURL),
+			),
+		},
+	}
+	if !public {
+		msg.Flags = discord.MessageFlagEphemeral
+	}
+	return msg, nil
+}
+
 func (b *Bot) handleInvite(
 	e *events.ApplicationCommandInteractionCreate,
 	userID snowflake.ID,
@@ -2248,11 +2298,23 @@ func (b *Bot) handleInvite(
 		return
 	}
 
-	msg := fmt.Sprintf("Use this link to add the bot to a Discord server:\n%s", b.InviteURL())
-	if len(b.cfg.GuildIDs) > 0 {
-		msg += "\n\nNote: `GUILD_IDS` is currently set, so add the new server ID to `GUILD_IDS` (or clear `GUILD_IDS`) for commands to work there."
+	var appID snowflake.ID
+	if b.client != nil {
+		appID = b.client.ApplicationID
 	}
-	b.replyEphemeral(e, msg)
+	if appID == 0 {
+		appID = e.ApplicationID()
+	}
+
+	public := e.SlashCommandInteractionData().Bool("public")
+	msg, err := b.buildInviteMessage(appID, public)
+	if err != nil {
+		b.replyEphemeral(e, "Invite link is unavailable right now (bot application ID is not initialized).")
+		return
+	}
+	if err := e.CreateMessage(msg); err != nil {
+		b.log.Warn("failed to send /invite reply", slog.Any("err", err))
+	}
 }
 
 func (b *Bot) onVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {

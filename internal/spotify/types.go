@@ -87,6 +87,7 @@ type WebMetrics struct {
 	ActiveSessions int
 	SongsPlayed    int64
 	Uptime         time.Duration
+	InviteURL      string
 }
 
 // WebMetricsManager is an optional Manager extension for wiring live bot metrics

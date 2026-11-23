@@ -154,13 +154,17 @@ func buildStatusControlRow(paused bool) discord.ActionRowComponent {
 	)
 }
 
-func buildStatusMenuActionRow() discord.ActionRowComponent {
-	return discord.NewActionRow(
+func buildStatusMenuActionRow(inviteURL string) discord.ActionRowComponent {
+	buttons := []discord.InteractiveComponent{
 		discord.NewSecondaryButton("Vol -", makeControlButtonID(ctrlViewStatus, ctrlActionVolDown)),
 		discord.NewSecondaryButton("Vol +", makeControlButtonID(ctrlViewStatus, ctrlActionVolUp)),
 		discord.NewSecondaryButton("Shuffle", makeControlButtonID(ctrlViewStatus, ctrlActionShuffle)),
 		discord.NewDangerButton("Leave", makeControlButtonID(ctrlViewStatus, ctrlActionLeave)),
-	)
+	}
+	if inviteURL != "" {
+		buttons = append(buttons, discord.NewLinkButton("Invite Bot", inviteURL))
+	}
+	return discord.NewActionRow(buttons...)
 }
 
 func buildQueueControlRow(paused bool) discord.ActionRowComponent {
@@ -529,6 +533,11 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 		}
 	}
 
+	var inviteURL string
+	if b.cfg == nil || len(b.cfg.GuildIDs) == 0 {
+		inviteURL = b.InviteURL()
+	}
+
 	sess, hasSess := b.sessions.GetByGuild(guildID)
 	if !hasSess {
 		idleFields := []discord.EmbedField{
@@ -548,7 +557,13 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 			Color:  spotifyGreenColor,
 			Fields: idleFields,
 		}
-		return embed, nil, nil
+		var components []discord.LayoutComponent
+		if inviteURL != "" {
+			components = []discord.LayoutComponent{
+				discord.NewActionRow(discord.NewLinkButton("Invite Bot", inviteURL)),
+			}
+		}
+		return embed, components, nil
 	}
 
 	var extNP *ExternalNowPlaying
@@ -711,7 +726,7 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 
 	components := []discord.LayoutComponent{
 		buildStatusControlRow(isPaused),
-		buildStatusMenuActionRow(),
+		buildStatusMenuActionRow(inviteURL),
 	}
 	return embed, components, nil
 }
