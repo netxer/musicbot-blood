@@ -17,7 +17,7 @@ const (
 	opusFrameInterval      = 20 * time.Millisecond
 	silenceFramesToSend    = 5
 	speakingCallTimeout    = 5 * time.Second
-	maxActiveUnderrunTicks = 50 // 1s of consecutive active underruns before falling back to idle silence
+	maxActiveUnderrunTicks = 150 // 3s of consecutive active underruns (covers 1s+ stutter + 1.2s rebuffer window) before falling back to idle silence
 )
 
 // statefulOpusFrameProvider is optionally implemented by OpusFrameProvider
@@ -58,9 +58,11 @@ func (o disgoVoiceOutput) writeOpus(frame []byte) (int, error) {
 }
 
 // newMonotonicAudioSender returns a voice.AudioSender that paces frames on Go's monotonic
-// clock (20ms cadence) instead of wall-clock UnixMilli, avoids injecting SilenceAudioFrame
-// mid-song on transient active-playback jitter, and properly handles DAVE readiness,
-// speaking state transitions, and 5-frame trailing silence when genuinely idle.
+// clock (20ms cadence) instead of wall-clock UnixMilli, emits SilenceAudioFrame during
+// prebuffering and transient active-playback underruns/rebuffering to keep the RTP
+// timestamp clock phase-locked with wall time (preventing NetEq playout speed-up on
+// resume), and handles DAVE readiness, speaking state transitions, and 5-frame trailing
+// silence when genuinely idle.
 func newMonotonicAudioSender(logger *slog.Logger, provider voice.OpusFrameProvider, conn voice.Conn) voice.AudioSender {
 	return newMonotonicAudioSenderWithOutput(logger, provider, disgoVoiceOutput{conn: conn}, opusFrameInterval)
 }
@@ -219,27 +221,7 @@ func (s *monotonicAudioSender) send() {
 		}
 		if prebuffering && !errors.Is(err, io.EOF) {
 			s.consecutiveUnderruns = 0
-			s.clearLastAudioWrite()
-			if !s.sentSpeakingStart {
-				ctx, cancel := context.WithTimeout(s.ctx, speakingCallTimeout)
-				speakErr := s.out.setSpeaking(ctx, voice.SpeakingFlagMicrophone)
-				cancel()
-				if speakErr != nil {
-					s.handleErr(speakErr)
-					if s.ctx.Err() != nil {
-						return
-					}
-				}
-				s.sentSpeakingStart = true
-				s.sentSpeakingStop = false
-				s.resyncClock = true
-			}
-			s.silentFrames = silenceFramesToSend
-			if _, writeErr := s.out.writeOpus(voice.SilenceAudioFrame); writeErr != nil {
-				s.handleErr(writeErr)
-				return
-			}
-			s.sentSilence.Add(1)
+			s.sendPhaseLockSilence()
 			return
 		}
 
@@ -247,6 +229,7 @@ func (s *monotonicAudioSender) send() {
 			s.consecutiveUnderruns++
 			if s.consecutiveUnderruns < maxActiveUnderrunTicks {
 				s.underrunSkips.Add(1)
+				s.sendPhaseLockSilence()
 				return
 			}
 			if s.consecutiveUnderruns == maxActiveUnderrunTicks {
@@ -290,22 +273,10 @@ func (s *monotonicAudioSender) send() {
 	}
 
 	s.consecutiveUnderruns = 0
-
-	if !s.sentSpeakingStart {
-		ctx, cancel := context.WithTimeout(s.ctx, speakingCallTimeout)
-		speakErr := s.out.setSpeaking(ctx, voice.SpeakingFlagMicrophone)
-		cancel()
-		if speakErr != nil {
-			s.handleErr(speakErr)
-			if s.ctx.Err() != nil {
-				return
-			}
-		}
-		s.sentSpeakingStart = true
-		s.sentSpeakingStop = false
-		s.silentFrames = silenceFramesToSend
-		s.resyncClock = true
+	if !s.ensureSpeakingStart() {
+		return
 	}
+	s.silentFrames = silenceFramesToSend
 
 	if _, writeErr := s.out.writeOpus(opus); writeErr != nil {
 		s.handleErr(writeErr)
@@ -313,6 +284,39 @@ func (s *monotonicAudioSender) send() {
 	}
 	s.sentFrames.Add(1)
 	s.recordAudioSendGap(time.Now())
+}
+
+func (s *monotonicAudioSender) ensureSpeakingStart() bool {
+	if s.sentSpeakingStart {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, speakingCallTimeout)
+	speakErr := s.out.setSpeaking(ctx, voice.SpeakingFlagMicrophone)
+	cancel()
+	if speakErr != nil {
+		s.handleErr(speakErr)
+		if s.ctx.Err() != nil {
+			return false
+		}
+	}
+	s.sentSpeakingStart = true
+	s.sentSpeakingStop = false
+	s.silentFrames = silenceFramesToSend
+	s.resyncClock = true
+	return true
+}
+
+func (s *monotonicAudioSender) sendPhaseLockSilence() {
+	s.clearLastAudioWrite()
+	if !s.ensureSpeakingStart() {
+		return
+	}
+	s.silentFrames = silenceFramesToSend
+	if _, writeErr := s.out.writeOpus(voice.SilenceAudioFrame); writeErr != nil {
+		s.handleErr(writeErr)
+		return
+	}
+	s.sentSilence.Add(1)
 }
 
 func (s *monotonicAudioSender) recordAudioSendGap(now time.Time) {

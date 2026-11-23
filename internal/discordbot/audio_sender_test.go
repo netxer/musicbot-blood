@@ -167,72 +167,138 @@ func TestMonotonicAudioSender_WaitsForDAVEReady(t *testing.T) {
 	})
 }
 
-func TestMonotonicAudioSender_NoMidSongSilenceOnActiveUnderrun(t *testing.T) {
-	out := newFakeVoiceOutput(true)
+func TestMonotonicAudioSender_PhaseLocksRTPClockWithSilenceOnActiveUnderrun(t *testing.T) {
+	t.Run("transient stutter over 1s (65 ticks) keeps speaking active and emits phase-lock silence", func(t *testing.T) {
+		out := newFakeVoiceOutput(true)
 
-	var script []scriptedResponse
-	// 5 active audio frames
-	for i := range 5 {
-		script = append(script, scriptedResponse{frame: []byte{0x10, byte(i)}, active: true})
-	}
-	// 3 transient active underruns (must NOT inject SilenceAudioFrame or clear speaking!)
-	for range 3 {
-		script = append(script, scriptedResponse{frame: nil, active: true})
-	}
-	// 5 more active audio frames
-	for i := range 5 {
-		script = append(script, scriptedResponse{frame: []byte{0x20, byte(i)}, active: true})
-	}
-	// Then genuine idle silence via fallback (nil, active=false).
+		const stutterTicks = 65 // 1.3s stutter+rebuffer window (> old 50-tick cap, < maxActiveUnderrunTicks = 150)
+		var script []scriptedResponse
+		// 5 active audio frames
+		for i := range 5 {
+			script = append(script, scriptedResponse{frame: []byte{0x10, byte(i)}, active: true})
+		}
+		// 65 transient active underruns (must emit SilenceAudioFrame per tick without clearing speaking!)
+		for range stutterTicks {
+			script = append(script, scriptedResponse{frame: nil, active: true})
+		}
+		// 5 more active audio frames
+		for i := range 5 {
+			script = append(script, scriptedResponse{frame: []byte{0x20, byte(i)}, active: true})
+		}
+		// Then genuine idle silence via fallback (nil, active=false).
 
-	prov := &scriptedStatefulProvider{
-		responses: script,
-		fallback:  scriptedResponse{frame: nil, active: false},
-	}
+		prov := &scriptedStatefulProvider{
+			responses: script,
+			fallback:  scriptedResponse{frame: nil, active: false},
+		}
 
-	sender := newMonotonicAudioSenderWithOutput(slog.New(slog.DiscardHandler), prov, out, 5*time.Millisecond)
-	sender.Open()
+		sender := newMonotonicAudioSenderWithOutput(slog.New(slog.DiscardHandler), prov, out, 2*time.Millisecond)
+		sender.Open()
 
-	// Wait until all 10 audio frames + 5 trailing silence frames + SpeakingFlagNone complete.
-	waitUntil(t, time.Second, func() bool {
-		_, spk := out.snapshot()
-		return len(spk) >= 2
+		// Wait until all 10 audio frames + 65 phase-lock silence + 5 trailing silence frames + SpeakingFlagNone complete.
+		waitUntil(t, 2*time.Second, func() bool {
+			_, spk := out.snapshot()
+			return len(spk) >= 2
+		})
+		// Let a few extra idle ticks run to verify no extra silence frames or speaking calls occur.
+		time.Sleep(20 * time.Millisecond)
+		sender.Close()
+		<-sender.done
+
+		pkts, spk := out.snapshot()
+
+		if len(spk) != 2 || spk[0] != voice.SpeakingFlagMicrophone || spk[1] != voice.SpeakingFlagNone {
+			t.Fatalf("speaking transitions = %v, want [Microphone, None]", spk)
+		}
+
+		// Expected exact packet sequence: 5 audio + 65 phase-lock silence + 5 audio + 5 trailing silence = 80 packets.
+		wantTotal := 5 + stutterTicks + 5 + silenceFramesToSend
+		if len(pkts) != wantTotal {
+			t.Fatalf("total UDP packets = %d, want %d", len(pkts), wantTotal)
+		}
+		for i := range 5 {
+			want := []byte{0x10, byte(i)}
+			if !bytes.Equal(pkts[i].data, want) {
+				t.Fatalf("packet %d = %x, want %x", i, pkts[i].data, want)
+			}
+		}
+		for i := range stutterTicks {
+			if !bytes.Equal(pkts[5+i].data, voice.SilenceAudioFrame) {
+				t.Fatalf("phase-lock silence packet %d = %x, want SilenceAudioFrame", i, pkts[5+i].data)
+			}
+		}
+		for i := range 5 {
+			want := []byte{0x20, byte(i)}
+			if !bytes.Equal(pkts[5+stutterTicks+i].data, want) {
+				t.Fatalf("packet %d = %x, want %x", 5+stutterTicks+i, pkts[5+stutterTicks+i].data, want)
+			}
+		}
+		for i := range silenceFramesToSend {
+			if !bytes.Equal(pkts[5+stutterTicks+5+i].data, voice.SilenceAudioFrame) {
+				t.Fatalf("trailing silence packet %d = %x, want SilenceAudioFrame", i, pkts[5+stutterTicks+5+i].data)
+			}
+		}
+		if skips := sender.underrunSkips.Load(); skips != stutterTicks {
+			t.Fatalf("underrunSkips = %d, want %d", skips, stutterTicks)
+		}
+		if sil := sender.sentSilence.Load(); sil != stutterTicks+silenceFramesToSend {
+			t.Fatalf("sentSilence = %d, want %d", sil, stutterTicks+silenceFramesToSend)
+		}
 	})
-	// Let a few extra idle ticks run to verify no extra silence frames or speaking calls occur.
-	time.Sleep(25 * time.Millisecond)
-	sender.Close()
-	<-sender.done
 
-	pkts, spk := out.snapshot()
+	t.Run("sustained stall past maxActiveUnderrunTicks transitions to SpeakingFlagNone cleanly", func(t *testing.T) {
+		out := newFakeVoiceOutput(true)
 
-	if len(spk) != 2 || spk[0] != voice.SpeakingFlagMicrophone || spk[1] != voice.SpeakingFlagNone {
-		t.Fatalf("speaking transitions = %v, want [Microphone, None]", spk)
-	}
+		var script []scriptedResponse
+		script = append(script, scriptedResponse{frame: []byte{0x10}, active: true})
+		// Sustained active stall of 160 ticks (> maxActiveUnderrunTicks = 150):
+		// ticks 1..149 emit phase-lock silence; ticks 150..154 emit 5 trailing silence frames; tick 155 sends SpeakingFlagNone.
+		for range maxActiveUnderrunTicks + 10 {
+			script = append(script, scriptedResponse{frame: nil, active: true})
+		}
+		// Resume after stall ends: must re-assert SpeakingFlagMicrophone and keep full 5 trailing silence frames at EOF.
+		script = append(script, scriptedResponse{frame: []byte{0x20}, active: true})
 
-	// Expected exact packet sequence: 10 audio frames, followed by 5 SilenceAudioFrame packets.
-	if len(pkts) != 15 {
-		t.Fatalf("total UDP packets = %d, want 15 (10 audio + 5 trailing silence)", len(pkts))
-	}
-	for i := range 5 {
-		want := []byte{0x10, byte(i)}
-		if !bytes.Equal(pkts[i].data, want) {
-			t.Fatalf("packet %d = %x, want %x", i, pkts[i].data, want)
+		prov := &scriptedStatefulProvider{
+			responses: script,
+			fallback:  scriptedResponse{frame: nil, active: false, err: io.EOF},
 		}
-	}
-	for i := range 5 {
-		want := []byte{0x20, byte(i)}
-		if !bytes.Equal(pkts[5+i].data, want) {
-			t.Fatalf("packet %d = %x, want %x (mid-song silence injected?)", 5+i, pkts[5+i].data, want)
+
+		sender := newMonotonicAudioSenderWithOutput(slog.New(slog.DiscardHandler), prov, out, 2*time.Millisecond)
+		sender.Open()
+
+		select {
+		case <-sender.done:
+		case <-time.After(2 * time.Second):
+			sender.Close()
+			t.Fatal("sender did not finish sustained stall test in time")
 		}
-	}
-	for i := range 5 {
-		if !bytes.Equal(pkts[10+i].data, voice.SilenceAudioFrame) {
-			t.Fatalf("trailing silence packet %d = %x, want SilenceAudioFrame", i, pkts[10+i].data)
+
+		pkts, spk := out.snapshot()
+		wantSpk := []voice.SpeakingFlags{
+			voice.SpeakingFlagMicrophone,
+			voice.SpeakingFlagNone,
+			voice.SpeakingFlagMicrophone,
+			voice.SpeakingFlagNone,
 		}
-	}
-	if skips := sender.underrunSkips.Load(); skips != 3 {
-		t.Fatalf("underrunSkips = %d, want 3", skips)
-	}
+		if len(spk) != len(wantSpk) {
+			t.Fatalf("speaking transitions = %v, want %v", spk, wantSpk)
+		}
+		for i := range wantSpk {
+			if spk[i] != wantSpk[i] {
+				t.Fatalf("speaking[%d] = %v, want %v (all=%v)", i, spk[i], wantSpk[i], spk)
+			}
+		}
+
+		// 1 audio + 149 phase-lock silence + 5 trailing silence + 1 audio + 5 trailing silence = 161 packets.
+		wantTotal := 1 + (maxActiveUnderrunTicks - 1) + silenceFramesToSend + 1 + silenceFramesToSend
+		if len(pkts) != wantTotal {
+			t.Fatalf("total UDP packets = %d, want %d", len(pkts), wantTotal)
+		}
+		if skips := sender.underrunSkips.Load(); skips != maxActiveUnderrunTicks-1 {
+			t.Fatalf("underrunSkips = %d, want %d", skips, maxActiveUnderrunTicks-1)
+		}
+	})
 }
 
 func TestMonotonicAudioSender_MonotonicPacingCadence(t *testing.T) {
