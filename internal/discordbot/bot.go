@@ -139,6 +139,8 @@ type Bot struct {
 	interactionDeleter func(token string) error
 
 	opMu sync.Mutex // serializes voice/Spotify session lifecycle transitions
+
+	startedAt time.Time
 }
 
 // New creates a configured DisGo bot with DAVE E2EE voice support and caches enabled.
@@ -175,6 +177,7 @@ func New(cfg *config.Config, spManager spotify.Manager, store SessionStore, log 
 		statusMenus:         make(map[snowflake.ID]statusMenuRef),
 		lastMenuSpotKey:     make(map[snowflake.ID]string),
 		queDeleteDelay:      defaultQueResponseDeleteDelay,
+		startedAt:           time.Now(),
 	}
 
 	client, err := disgo.New(cfg.DiscordToken,
@@ -247,6 +250,32 @@ func (b *Bot) runLastPlaybackPruner() {
 // InviteURL returns the OAuth2 invite link for this bot's Discord application ID.
 func (b *Bot) InviteURL() string {
 	return InviteURL(b.client.ApplicationID)
+}
+
+type metricsStore interface {
+	GetTotalSongsPlayed(ctx context.Context) (int64, error)
+}
+
+// WebMetrics returns a snapshot of live bot metrics for the public landing page.
+func (b *Bot) WebMetrics() spotify.WebMetrics {
+	var m spotify.WebMetrics
+	if b.client != nil && b.client.Caches != nil {
+		m.Servers = b.client.Caches.GuildsLen()
+	}
+	if b.sessions != nil {
+		m.ActiveSessions = b.sessions.Count()
+	}
+	if !b.startedAt.IsZero() {
+		m.Uptime = time.Since(b.startedAt)
+	}
+	if ms, ok := b.store.(metricsStore); ok && ms != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if total, err := ms.GetTotalSongsPlayed(ctx); err == nil {
+			m.SongsPlayed = total
+		}
+	}
+	return m
 }
 
 // Close persists active voice/Spotify snapshots, disconnects sessions, and closes the Discord client.

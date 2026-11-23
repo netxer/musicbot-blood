@@ -1,0 +1,186 @@
+package spotify
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestOAuthWebHandler_LandingHealthAndCallback(t *testing.T) {
+	callbackCalled := false
+	metrics := WebMetrics{
+		Servers:        12,
+		ActiveSessions: 3,
+		SongsPlayed:    1420,
+		Uptime:         2*time.Hour + 15*time.Minute,
+	}
+	h := newOAuthWebHandler("Sinofage MusicBot", "/callback", func() WebMetrics { return metrics }, func(w http.ResponseWriter, r *http.Request) {
+		callbackCalled = true
+		renderCallbackPage(w, http.StatusOK, callbackPageData{
+			DeviceName: "Sinofage MusicBot",
+			Success:    true,
+			Title:      "Spotify Linked",
+			Username:   "Alice <script>",
+			Message:    "Your Spotify account is now connected and ready for playback.",
+		})
+	})
+
+	t.Run("GET root serves landing page with live metrics", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+			t.Fatalf("Content-Type = %q, want text/html", ct)
+		}
+		if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("missing X-Content-Type-Options: nosniff")
+		}
+		body := rec.Body.String()
+		for _, want := range []string{"Sinofage MusicBot", "/link", "1,420", "12", "2h 15m"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("landing page missing %q", want)
+			}
+		}
+	})
+
+	t.Run("GET api stats returns JSON metrics", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/stats", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Fatalf("Content-Type = %q, want application/json", ct)
+		}
+		var got statsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("unmarshal /api/stats: %v", err)
+		}
+		if got.Servers != 12 || got.ActiveSessions != 3 || got.SongsPlayed != 1420 || got.UptimeSeconds != int64((2*time.Hour+15*time.Minute)/time.Second) {
+			t.Fatalf("unexpected /api/stats payload: %+v", got)
+		}
+	})
+
+	t.Run("HEAD root returns 200 with empty body", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodHead, "/", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if rec.Body.Len() != 0 {
+			t.Fatalf("HEAD body len = %d, want 0", rec.Body.Len())
+		}
+	})
+
+	t.Run("POST root returns 405", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
+		}
+	})
+
+	t.Run("GET healthz returns ok", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if rec.Body.String() != "ok\n" {
+			t.Fatalf("body = %q, want %q", rec.Body.String(), "ok\n")
+		}
+	})
+
+	t.Run("GET callback routes to callback handler and escapes HTML", func(t *testing.T) {
+		callbackCalled = false
+		req := httptest.NewRequest(http.MethodGet, "/callback?code=abc&state=xyz", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if !callbackCalled {
+			t.Fatalf("expected callback handler to be called")
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if rec.Header().Get("Referrer-Policy") != "no-referrer" {
+			t.Fatalf("Referrer-Policy = %q, want no-referrer", rec.Header().Get("Referrer-Policy"))
+		}
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, "<script>") || !strings.Contains(body, "Alice &lt;script&gt;") {
+			t.Fatalf("username was not properly HTML-escaped")
+		}
+	})
+
+	t.Run("POST callback returns 405", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/callback", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
+		}
+	})
+
+	t.Run("unknown path returns 404", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/missing", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusNotFound)
+		}
+	})
+}
+
+func TestOAuthWebHandler_RootRedirectPath(t *testing.T) {
+	callbackCalled := false
+	h := newOAuthWebHandler("", "/", nil, func(w http.ResponseWriter, r *http.Request) {
+		callbackCalled = true
+		renderCallbackPage(w, http.StatusBadRequest, callbackPageData{
+			Success: false,
+			Title:   "Spotify Linking Failed",
+			Message: "Could not link Spotify: expired",
+		})
+	})
+
+	// Plain GET / renders landing page instead of failing with missing OAuth state.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if callbackCalled {
+		t.Fatalf("plain GET / should render landing page, not invoke callback")
+	}
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Discord Music Bot") {
+		t.Fatalf("unexpected landing response: status=%d", rec.Code)
+	}
+
+	// GET /?code=...&state=... invokes the OAuth callback handler.
+	req = httptest.NewRequest(http.MethodGet, "/?code=abc&state=xyz", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if !callbackCalled {
+		t.Fatalf("GET / with OAuth params should invoke callback")
+	}
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Spotify Linking Failed") {
+		t.Fatalf("unexpected callback error response: status=%d", rec.Code)
+	}
+}

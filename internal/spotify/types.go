@@ -81,6 +81,20 @@ type AudioOnlyManager interface {
 	StartAudioOnlySession(ctx context.Context, sessionKey string) (Session, error)
 }
 
+// WebMetrics holds live bot statistics displayed on the public web landing page.
+type WebMetrics struct {
+	Servers        int
+	ActiveSessions int
+	SongsPlayed    int64
+	Uptime         time.Duration
+}
+
+// WebMetricsManager is an optional Manager extension for wiring live bot metrics
+// into the public OAuth web server.
+type WebMetricsManager interface {
+	SetMetricsFunc(fn func() WebMetrics)
+}
+
 // AuthPrompt holds pending Spotify Device Authorization pairing details.
 type AuthPrompt struct {
 	URL       string

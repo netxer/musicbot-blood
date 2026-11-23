@@ -64,6 +64,9 @@ func run() int {
 		log.Error("failed to initialize Discord bot", slog.Any("err", err))
 		return 1
 	}
+	if mm, ok := spManager.(spotify.WebMetricsManager); ok {
+		mm.SetMetricsFunc(discordBot.WebMetrics)
+	}
 
 	startCtx, startCancel := context.WithTimeout(sigCtx, 15*time.Second)
 	err = discordBot.Start(startCtx)

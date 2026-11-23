@@ -134,3 +134,9 @@ func (r *sessionRegistry) PopAll() []guildSession {
 	clear(r.byUser)
 	return out
 }
+
+func (r *sessionRegistry) Count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.byGuild)
+}

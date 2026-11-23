@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"html/template"
 	"log/slog"
 	"math"
@@ -102,6 +101,7 @@ type ManagerImpl struct {
 	pendingByUser  map[string]*pendingLink
 	pendingByState map[string]*pendingLink
 	sessions       map[string]*websdkSession
+	metricsFn      func() WebMetrics
 }
 
 // NewManager initializes the Spotify OAuth2 callback server, internal player server, and session manager.
@@ -145,20 +145,14 @@ func NewManager(cfg *config.Config, log *slog.Logger) (Manager, error) {
 		sessions:        make(map[string]*websdkSession),
 	}
 
-	oauthMux := http.NewServeMux()
-	oauthMux.HandleFunc(redirectPath, m.handleOAuthCallback)
-	oauthMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok\n"))
-	})
+	oauthHandler := newOAuthWebHandler(cfg.SpotifyDeviceName, redirectPath, m.currentMetrics, m.handleOAuthCallback)
 
 	internalMux := http.NewServeMux()
 	internalMux.HandleFunc("/player/", m.handlePlayerPage)
 	internalMux.HandleFunc("/ws/", m.handlePlayerWS)
 
 	m.oauthSrv = &http.Server{
-		Handler:           oauthMux,
+		Handler:           oauthHandler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	m.internalSrv = &http.Server{
@@ -184,6 +178,23 @@ func NewManager(cfg *config.Config, log *slog.Logger) (Manager, error) {
 		slog.String("internal_url", m.internalBaseURL),
 	)
 	return m, nil
+}
+
+// SetMetricsFunc registers a callback that supplies live bot metrics for the public landing page.
+func (m *ManagerImpl) SetMetricsFunc(fn func() WebMetrics) {
+	m.mu.Lock()
+	m.metricsFn = fn
+	m.mu.Unlock()
+}
+
+func (m *ManagerImpl) currentMetrics() WebMetrics {
+	m.mu.Lock()
+	fn := m.metricsFn
+	m.mu.Unlock()
+	if fn == nil {
+		return WebMetrics{}
+	}
+	return fn()
 }
 
 // LinkStatus returns whether the Discord user has linked Spotify OAuth tokens or an active /link flow.
@@ -307,16 +318,22 @@ func (m *ManagerImpl) handleOAuthCallback(w http.ResponseWriter, r *http.Request
 		if errors.Is(err, ErrPremiumRequired) {
 			status = http.StatusForbidden
 		}
-		writeHTMLResponse(w, status, "Spotify Linking Failed", fmt.Sprintf("Could not link Spotify: %s", err.Error()))
+		renderCallbackPage(w, status, callbackPageData{
+			DeviceName: m.cfg.SpotifyDeviceName,
+			Success:    false,
+			Title:      "Spotify Linking Failed",
+			Message:    fmt.Sprintf("Could not link Spotify: %s", err.Error()),
+		})
 		return
 	}
 
-	writeHTMLResponse(
-		w,
-		http.StatusOK,
-		"Spotify Linked",
-		fmt.Sprintf("Linked Spotify account %s! You can close this window and run /join in Discord.", username),
-	)
+	renderCallbackPage(w, http.StatusOK, callbackPageData{
+		DeviceName: m.cfg.SpotifyDeviceName,
+		Success:    true,
+		Title:      "Spotify Linked",
+		Username:   username,
+		Message:    "Your Spotify account is now connected and ready for playback.",
+	})
 }
 
 func (m *ManagerImpl) completeOAuthParams(
@@ -1787,17 +1804,4 @@ func clampFloat(v, lo, hi float64) float64 {
 		return hi
 	}
 	return v
-}
-
-func writeHTMLResponse(w http.ResponseWriter, status int, title, body string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_, _ = fmt.Fprintf(
-		w,
-		"<!doctype html><html><head><meta charset=\"utf-8\"><title>%s</title><style>body{font-family:system-ui,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;line-height:1.5}</style></head><body><h2>%s</h2><p>%s</p></body></html>",
-		html.EscapeString(title),
-		html.EscapeString(title),
-		html.EscapeString(body),
-	)
 }

@@ -981,4 +981,14 @@ func TestStore_PlayHistory(t *testing.T) {
 	if capCount != MaxPlayHistoryPerGuild {
 		t.Fatalf("g-cap row count = %d, want %d", capCount, MaxPlayHistoryPerGuild)
 	}
+
+	// Cumulative songs_played metric persists beyond MaxPlayHistoryPerGuild pruning.
+	total, err := st.GetTotalSongsPlayed(ctx)
+	if err != nil {
+		t.Fatalf("GetTotalSongsPlayed error: %v", err)
+	}
+	wantMin := int64(MaxPlayHistoryPerGuild + 15)
+	if total < wantMin {
+		t.Fatalf("GetTotalSongsPlayed = %d, want >= %d", total, wantMin)
+	}
 }

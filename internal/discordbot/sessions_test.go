@@ -62,7 +62,26 @@ func TestSessionRegistry_IndependentGuildsAndLifecycle(t *testing.T) {
 	if len(all) != 2 {
 		t.Fatalf("expected 2 sessions from PopAll, got %d", len(all))
 	}
+	if reg.Count() != 0 {
+		t.Fatalf("expected Count() = 0 after PopAll, got %d", reg.Count())
+	}
 	if len(reg.PopAll()) != 0 {
 		t.Fatal("expected registry to be empty after PopAll")
+	}
+}
+
+func TestSessionRegistry_Count(t *testing.T) {
+	reg := newSessionRegistry()
+	if reg.Count() != 0 {
+		t.Fatalf("initial Count() = %d, want 0", reg.Count())
+	}
+	reg.Set(guildSession{guildID: 1, channelID: 10, ownerUserID: 100})
+	reg.Set(guildSession{guildID: 2, channelID: 20, ownerUserID: 200})
+	if reg.Count() != 2 {
+		t.Fatalf("Count() = %d, want 2", reg.Count())
+	}
+	reg.PopByGuild(1)
+	if reg.Count() != 1 {
+		t.Fatalf("Count() after pop = %d, want 1", reg.Count())
 	}
 }

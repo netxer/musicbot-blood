@@ -126,7 +126,12 @@ CREATE TABLE IF NOT EXISTS play_history (
 );
 
 CREATE INDEX IF NOT EXISTS idx_play_history_guild_played
-ON play_history (guild_id, played_at DESC, id DESC);`
+ON play_history (guild_id, played_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS bot_metrics (
+	key   TEXT PRIMARY KEY,
+	value INTEGER NOT NULL DEFAULT 0
+);`
 
 var addColumnMigrations = []string{
 	`ALTER TABLE active_sessions ADD COLUMN audio_only INTEGER NOT NULL DEFAULT 0;`,
@@ -318,6 +323,13 @@ func Open(dbPath string) (*Store, error) {
 	}
 
 	st := &Store{db: db}
+	if _, err := db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO bot_metrics (key, value)
+		VALUES ('songs_played', MAX((SELECT COUNT(*) FROM song_benchmarks), (SELECT COUNT(*) FROM play_history)));
+	`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("seed bot_metrics %q: %w", dbPath, err)
+	}
 	_, _ = st.PruneExpiredLastPlayback(ctx, time.Now().UTC())
 	return st, nil
 }
@@ -1365,6 +1377,13 @@ WHERE guild_id = ?
 		return false, fmt.Errorf("prune play history %s: %w", guildID, err)
 	}
 
+	const incrMetricQ = `
+INSERT INTO bot_metrics (key, value) VALUES ('songs_played', 1)
+ON CONFLICT(key) DO UPDATE SET value = value + 1;`
+	if _, err := tx.ExecContext(ctx, incrMetricQ); err != nil {
+		return false, fmt.Errorf("increment songs_played metric: %w", err)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit play history %s: %w", guildID, err)
 	}
@@ -1448,4 +1467,17 @@ func scanPlayHistoryItem(scanner rowScanner) (PlayHistoryItem, error) {
 func escapeSQLLike(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return r.Replace(s)
+}
+
+// GetTotalSongsPlayed returns the cumulative number of tracks played across all servers.
+func (s *Store) GetTotalSongsPlayed(ctx context.Context) (int64, error) {
+	var total int64
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT COALESCE((SELECT value FROM bot_metrics WHERE key = 'songs_played'), 0);`,
+	).Scan(&total)
+	if err != nil {
+		return 0, fmt.Errorf("query total songs played: %w", err)
+	}
+	return total, nil
 }
