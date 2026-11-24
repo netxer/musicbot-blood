@@ -250,7 +250,7 @@ func TestOAuthWebPages_NoContinuousAnimationsOrBackdropBlur(t *testing.T) {
 				t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
 			}
 			body := strings.ToLower(rec.Body.String())
-			for _, forbidden := range []string{"infinite", "@keyframes", "backdrop-filter"} {
+			for _, forbidden := range []string{"infinite", "@keyframes", "backdrop-filter", "requestanimationframe", "backdrop-blur"} {
 				if strings.Contains(body, forbidden) {
 					t.Fatalf("%s page contains GPU-draining CSS %q", tc.name, forbidden)
 				}
