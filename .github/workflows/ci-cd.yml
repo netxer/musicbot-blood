@@ -151,15 +151,15 @@ jobs:
         run: |
           curl -fsSL -o pangolin https://github.com/fosrl/cli/releases/latest/download/pangolin-cli_linux_amd64
           sudo install -m 755 pangolin /usr/local/bin/pangolin
-          sudo nohup pangolin up client \
+          sudo pangolin up client --silent \
             --id "${{ secrets.PANGOLIN_CLIENT_ID }}" \
             --secret "${{ secrets.PANGOLIN_CLIENT_SECRET }}" \
-            --endpoint "${{ secrets.PANGOLIN_ENDPOINT }}" > /tmp/pangolin.log 2>&1 &
+            --endpoint "${{ secrets.PANGOLIN_ENDPOINT }}"
           for i in $(seq 1 30); do
             nc -z -w 2 "${{ secrets.SSH_HOST }}" 22 && exit 0
             sleep 2
           done
-          cat /tmp/pangolin.log
+          sudo pangolin status || true
           exit 1
 
       - name: Configure SSH
