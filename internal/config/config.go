@@ -13,32 +13,37 @@ import (
 )
 
 const (
-	defaultDeviceName      = "Discord Music Bot"
-	defaultInitialVolume   = 80
-	defaultDataDir         = "/data"
-	defaultOAuthListenAddr = ":8080"
-	defaultChromeBin       = "google-chrome-stable"
-	defaultChromeDisplay   = ":99"
-	defaultIdleLeaveTimeout = 2 * time.Minute
+	defaultDeviceName               = "Discord Music Bot"
+	defaultInitialVolume            = 80
+	defaultDataDir                  = "/data"
+	defaultOAuthListenAddr          = ":8080"
+	defaultChromeBin                = "google-chrome-stable"
+	defaultChromeDisplay            = ":99"
+	defaultIdleLeaveTimeout         = 2 * time.Minute
+	defaultYouTubeBackend           = "ytdlp"
+	defaultYouTubeChromeIdleTimeout = 5 * time.Minute
 )
 
 // Config holds runtime configuration loaded from environment variables.
 type Config struct {
-	DiscordToken           string
-	GuildIDs               []snowflake.ID
-	AllowedUserIDs         map[snowflake.ID]struct{}
-	AllowedRoleIDs         map[snowflake.ID]struct{}
-	SpotifyClientID        string
-	SpotifyClientSecret    string
-	SpotifyRedirectURI     string
-	SpotifyOAuthListenAddr string
-	SpotifyDeviceName      string
-	SpotifyInitialVolume   int
-	ChromeBin              string
-	ChromeDisplay          string
-	DataDir                string
-	LogLevel               slog.Level
-	IdleLeaveTimeout       time.Duration
+	DiscordToken             string
+	GuildIDs                 []snowflake.ID
+	AllowedUserIDs           map[snowflake.ID]struct{}
+	AllowedRoleIDs           map[snowflake.ID]struct{}
+	SpotifyClientID          string
+	SpotifyClientSecret      string
+	SpotifyRedirectURI       string
+	SpotifyOAuthListenAddr   string
+	SpotifyDeviceName        string
+	SpotifyInitialVolume     int
+	ChromeBin                string
+	ChromeDisplay            string
+	DataDir                  string
+	LogLevel                 slog.Level
+	IdleLeaveTimeout         time.Duration
+	YouTubeBackend           string
+	YouTubeChromeIdleTimeout time.Duration
+	PublicBaseURL            string
 }
 
 // LoadFromEnv reads and validates configuration from process environment variables.
@@ -139,23 +144,104 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		}
 	}
 
+	youtubeBackend := defaultYouTubeBackend
+	if raw, ok := lookup("YOUTUBE_BACKEND"); ok && strings.TrimSpace(raw) != "" {
+		parsed, err := parseYouTubeBackend(raw)
+		if err != nil {
+			return nil, err
+		}
+		youtubeBackend = parsed
+	}
+
+	youtubeChromeIdleTimeout := defaultYouTubeChromeIdleTimeout
+	if raw, ok := lookup("YOUTUBE_CHROME_IDLE_TIMEOUT"); ok && strings.TrimSpace(raw) != "" {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "0" {
+			youtubeChromeIdleTimeout = 0
+		} else {
+			parsed, err := time.ParseDuration(trimmed)
+			if err != nil {
+				return nil, fmt.Errorf("invalid YOUTUBE_CHROME_IDLE_TIMEOUT %q: %w", raw, err)
+			}
+			if parsed < 0 {
+				return nil, fmt.Errorf("YOUTUBE_CHROME_IDLE_TIMEOUT must be >= 0 (got %s)", parsed)
+			}
+			youtubeChromeIdleTimeout = parsed
+		}
+	}
+
+	publicBaseURL, err := resolvePublicBaseURL(lookup, spotifyRedirectURI)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Config{
-		DiscordToken:           token,
-		GuildIDs:               guildIDs,
-		AllowedUserIDs:         allowedUsers,
-		AllowedRoleIDs:         allowedRoles,
-		SpotifyClientID:        spotifyClientID,
-		SpotifyClientSecret:    spotifyClientSecret,
-		SpotifyRedirectURI:     spotifyRedirectURI,
-		SpotifyOAuthListenAddr: oauthListenAddr,
-		SpotifyDeviceName:      deviceName,
-		SpotifyInitialVolume:   initialVolume,
-		ChromeBin:              chromeBin,
-		ChromeDisplay:          chromeDisplay,
-		DataDir:                stringOrDefault(lookup, "DATA_DIR", defaultDataDir),
-		LogLevel:               logLevel,
-		IdleLeaveTimeout:       idleLeaveTimeout,
+		DiscordToken:             token,
+		GuildIDs:                 guildIDs,
+		AllowedUserIDs:           allowedUsers,
+		AllowedRoleIDs:           allowedRoles,
+		SpotifyClientID:          spotifyClientID,
+		SpotifyClientSecret:      spotifyClientSecret,
+		SpotifyRedirectURI:       spotifyRedirectURI,
+		SpotifyOAuthListenAddr:   oauthListenAddr,
+		SpotifyDeviceName:        deviceName,
+		SpotifyInitialVolume:     initialVolume,
+		ChromeBin:                chromeBin,
+		ChromeDisplay:            chromeDisplay,
+		DataDir:                  stringOrDefault(lookup, "DATA_DIR", defaultDataDir),
+		LogLevel:                 logLevel,
+		IdleLeaveTimeout:         idleLeaveTimeout,
+		YouTubeBackend:           youtubeBackend,
+		YouTubeChromeIdleTimeout: youtubeChromeIdleTimeout,
+		PublicBaseURL:            publicBaseURL,
 	}, nil
+}
+
+func parseYouTubeBackend(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "ytdlp", "yt-dlp":
+		return "ytdlp", nil
+	case "browser", "chrome":
+		return "browser", nil
+	case "auto":
+		return "auto", nil
+	default:
+		return "", fmt.Errorf("invalid YOUTUBE_BACKEND %q (expected ytdlp, browser, or auto)", raw)
+	}
+}
+
+func resolvePublicBaseURL(lookup func(string) (string, bool), spotifyRedirectURI string) (string, error) {
+	if raw, ok := lookup("PUBLIC_BASE_URL"); ok && strings.TrimSpace(raw) != "" {
+		return validatePublicBaseURL(strings.TrimSpace(raw))
+	}
+	u, err := url.Parse(spotifyRedirectURI)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", fmt.Errorf("derive PUBLIC_BASE_URL from SPOTIFY_REDIRECT_URI %q", spotifyRedirectURI)
+	}
+	return strings.TrimRight(fmt.Sprintf("%s://%s", strings.ToLower(u.Scheme), u.Host), "/"), nil
+}
+
+func validatePublicBaseURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid PUBLIC_BASE_URL %q: %w", raw, err)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("invalid PUBLIC_BASE_URL %q: host is required", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	switch scheme {
+	case "https":
+		return strings.TrimRight(u.String(), "/"), nil
+	case "http":
+		if host == "127.0.0.1" || host == "::1" {
+			return strings.TrimRight(u.String(), "/"), nil
+		}
+		return "", fmt.Errorf("PUBLIC_BASE_URL %q must use https:// (http:// is only permitted for 127.0.0.1 or [::1])", raw)
+	default:
+		return "", fmt.Errorf("invalid PUBLIC_BASE_URL %q: scheme must be http or https", raw)
+	}
 }
 
 func validateRedirectURI(raw string) error {

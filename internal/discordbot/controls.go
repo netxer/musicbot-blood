@@ -533,6 +533,8 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 		}
 	}
 
+	ytLinkText := b.youtubeLinkStatusText(ctx, userID)
+
 	var inviteURL string
 	if b.cfg == nil || len(b.cfg.GuildIDs) == 0 {
 		inviteURL = b.InviteURL()
@@ -543,6 +545,7 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 		idleFields := []discord.EmbedField{
 			{Name: "Server Session", Value: "Idle — run `/join` or `/rejoin` in a voice channel", Inline: &inlineTrue},
 			{Name: "Your Spotify", Value: linkText, Inline: &inlineTrue},
+			{Name: "Your YouTube", Value: ytLinkText, Inline: &inlineTrue},
 		}
 		if lpStore, ok := b.store.(LastPlaybackStore); ok && lpStore != nil {
 			if last, lpErr := lpStore.GetLastPlayback(ctx, guildID.String()); lpErr == nil && last != nil && last.HasTrack() {
@@ -656,7 +659,10 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 			})
 		}
 	}
-	fields = append(fields, discord.EmbedField{Name: "Your Spotify", Value: linkText, Inline: &inlineTrue})
+	fields = append(fields,
+		discord.EmbedField{Name: "Your Spotify", Value: linkText, Inline: &inlineTrue},
+		discord.EmbedField{Name: "Your YouTube", Value: ytLinkText, Inline: &inlineTrue},
+	)
 	if qc, ok := sess.spSession.(audioQualityController); ok {
 		qText := audio.QualityLabel(qc.AudioBitrate())
 		if chBitrate := b.voiceChannelBitrate(sess.channelID); chBitrate > 0 {

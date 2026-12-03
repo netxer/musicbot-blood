@@ -17,13 +17,17 @@ const (
 
 // StartOptions configures external audio playback into a PulseAudio sink.
 type StartOptions struct {
+	Source            Source
+	GuildID           string
 	SinkName          string
 	TrackURL          string
 	StreamURL         string
 	HTTPHeaders       map[string]string
+	CookieUserIDs     []string
 	StartPosMs        int64
 	InitialVolume     int
 	NormalizeLoudness bool
+	OnDuration        func(durationMs int64)
 }
 
 // formatFFmpegHeaders serializes HTTP headers into deterministic CRLF-delimited lines

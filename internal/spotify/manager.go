@@ -102,6 +102,7 @@ type ManagerImpl struct {
 	pendingByState map[string]*pendingLink
 	sessions       map[string]*websdkSession
 	metricsFn      func() WebMetrics
+	ytLinkHandler  http.Handler
 }
 
 // NewManager initializes the Spotify OAuth2 callback server, internal player server, and session manager.
@@ -145,7 +146,13 @@ func NewManager(cfg *config.Config, log *slog.Logger) (Manager, error) {
 		sessions:        make(map[string]*websdkSession),
 	}
 
-	oauthHandler := newOAuthWebHandler(cfg.SpotifyDeviceName, redirectPath, m.currentMetrics, m.handleOAuthCallback)
+	oauthHandler := newOAuthWebHandlerWithExtras(
+		cfg.SpotifyDeviceName,
+		redirectPath,
+		m.currentMetrics,
+		m.handleOAuthCallback,
+		m.currentYouTubeLinkHandler,
+	)
 
 	internalMux := http.NewServeMux()
 	internalMux.HandleFunc("/player/", m.handlePlayerPage)
@@ -185,6 +192,20 @@ func (m *ManagerImpl) SetMetricsFunc(fn func() WebMetrics) {
 	m.mu.Lock()
 	m.metricsFn = fn
 	m.mu.Unlock()
+}
+
+// SetYouTubeLinkHandler mounts an HTTP handler for /ytlink routes on the existing public web server.
+func (m *ManagerImpl) SetYouTubeLinkHandler(h http.Handler) {
+	m.mu.Lock()
+	m.ytLinkHandler = h
+	m.mu.Unlock()
+}
+
+func (m *ManagerImpl) currentYouTubeLinkHandler() http.Handler {
+	m.mu.Lock()
+	h := m.ytLinkHandler
+	m.mu.Unlock()
+	return h
 }
 
 func (m *ManagerImpl) currentMetrics() WebMetrics {
@@ -544,6 +565,7 @@ func (m *ManagerImpl) StartSession(ctx context.Context, userID, sessionKey strin
 		os.Environ(),
 		"DISPLAY="+m.cfg.ChromeDisplay,
 		"PULSE_SINK="+sinkName,
+		"PULSE_PROP_OVERRIDE=musicbot.role=spotify",
 		"PULSE_LATENCY_MSEC=120",
 	)
 	cmd.Stderr = &sess.chromeStderr
@@ -1227,7 +1249,11 @@ func (s *websdkSession) PauseSpotifyOnly(ctx context.Context) error {
 // SetSpotifyAudioMuted mutes or unmutes Chrome's PulseAudio sink-input(s) on this session's sink
 // so Spotify audio cannot bleed over YouTube/SoundCloud playback.
 func (s *websdkSession) SetSpotifyAudioMuted(ctx context.Context, muted bool) error {
-	return setSinkNonExternalInputsMute(ctx, s.sinkName, muted)
+	var pid int
+	if s.chromeCmd != nil && s.chromeCmd.Process != nil {
+		pid = s.chromeCmd.Process.Pid
+	}
+	return setSinkSpotifyInputsMute(ctx, s.sinkName, pid, muted)
 }
 
 // ResolveSpotifyItem parses a Spotify track/episode URL or URI and fetches display metadata

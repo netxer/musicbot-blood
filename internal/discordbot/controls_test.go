@@ -305,13 +305,14 @@ func TestBuildStatusAndQueueMessages_WithLiveButtonsAndControlExecution(t *testi
 	}
 }
 
-func TestSlashCommands_All22CommandsRegistered(t *testing.T) {
+func TestSlashCommands_All24CommandsRegistered(t *testing.T) {
 	cmds := slashCommands()
-	if len(cmds) != 22 {
-		t.Fatalf("len(slashCommands()) = %d, want 22", len(cmds))
+	if len(cmds) != 24 {
+		t.Fatalf("len(slashCommands()) = %d, want 24", len(cmds))
 	}
 	want := map[string]bool{
-		"link": true, "unlink": true, "join": true, "rejoin": true, "leave": true,
+		"link": true, "unlink": true, "ytlink": true, "ytunlink": true,
+		"join": true, "rejoin": true, "leave": true,
 		"que": true, "queue": true, "history": true, "remove": true, "move": true,
 		"shuffle": true, "clear": true, "pause": true, "resume": true,
 		"seek": true, "next": true, "previous": true, "volume": true,

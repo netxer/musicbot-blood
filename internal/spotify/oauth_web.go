@@ -132,6 +132,15 @@ func formatUptime(d time.Duration) string {
 // state, or error) are routed to onCallback while plain visits render the
 // landing page.
 func newOAuthWebHandler(deviceName, redirectPath string, getMetrics func() WebMetrics, onCallback http.HandlerFunc) http.Handler {
+	return newOAuthWebHandlerWithExtras(deviceName, redirectPath, getMetrics, onCallback, nil)
+}
+
+func newOAuthWebHandlerWithExtras(
+	deviceName, redirectPath string,
+	getMetrics func() WebMetrics,
+	onCallback http.HandlerFunc,
+	getYTLinkHandler func() http.Handler,
+) http.Handler {
 	brand := normalizeDeviceName(deviceName)
 	cbPath := normalizeRedirectPath(redirectPath)
 	readMetrics := func() WebMetrics {
@@ -142,6 +151,17 @@ func newOAuthWebHandler(deviceName, redirectPath string, getMetrics func() WebMe
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/ytlink/") || r.URL.Path == "/ytlink" {
+			if getYTLinkHandler != nil {
+				if h := getYTLinkHandler(); h != nil {
+					h.ServeHTTP(w, r)
+					return
+				}
+			}
+			http.NotFound(w, r)
+			return
+		}
+
 		switch r.URL.Path {
 		case "/healthz":
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {

@@ -63,6 +63,15 @@ type MediaPlayer interface {
 	) (*media.PlaybackHandle, error)
 }
 
+type userMediaResolver interface {
+	ResolveInputForUser(ctx context.Context, rawInput string, maxPlaylist int, cookieUserIDs ...string) ([]media.ResolvedTrack, bool, error)
+	ResolveStreamForUser(ctx context.Context, trackURL string, cookieUserIDs ...string) (string, map[string]string, error)
+}
+
+type sinkCloserPlayer interface {
+	CloseSink(sinkName string)
+}
+
 type spotifyQueueSession interface {
 	PulseSinkName() string
 	ResolveSpotifyItem(ctx context.Context, rawInput string) (*spotify.QueueResult, error)
@@ -188,6 +197,7 @@ type queueCoordinator struct {
 	prewarmURL    string
 
 	mu                  sync.Mutex // protects state fields below
+	hostUserID          string
 	closed              bool
 	mode                playbackMode
 	volume              int
@@ -296,6 +306,20 @@ func (q *queueCoordinator) notifyTrackPlay(item state.QueueItem) {
 	}
 }
 
+// SetHostUserID records the voice session's host Discord user ID as the fallback YouTube cookie owner.
+func (q *queueCoordinator) SetHostUserID(userID string) {
+	q.mu.Lock()
+	q.hostUserID = strings.TrimSpace(userID)
+	q.mu.Unlock()
+}
+
+func (q *queueCoordinator) cookieUserIDs(requestedBy string) []string {
+	q.mu.Lock()
+	hostID := q.hostUserID
+	q.mu.Unlock()
+	return media.DedupeNonEmptyStrings(requestedBy, hostID)
+}
+
 // Close stops any active external player, cancels background pre-warming/persistence loops,
 // and prevents further transitions. Shutdown snapshots saved before Close are preserved.
 func (q *queueCoordinator) Close() {
@@ -323,6 +347,11 @@ func (q *queueCoordinator) Close() {
 	}
 	if handle != nil {
 		handle.Stop()
+	}
+	if sc, ok := q.player.(sinkCloserPlayer); ok && sc != nil {
+		if sq, ok := q.spSess.(spotifyQueueSession); ok && sq != nil && sq.PulseSinkName() != "" {
+			sc.CloseSink(sq.PulseSinkName())
+		}
 	}
 	q.setSpotifyAudioMuted(false)
 
@@ -576,7 +605,16 @@ func (q *queueCoordinator) Enqueue(ctx context.Context, rawInput, requestedBy st
 		if q.resolver == nil {
 			return nil, fmt.Errorf("YouTube/SoundCloud resolver is unavailable")
 		}
-		resolvedTracks, playlistFlag, rErr := q.resolver.ResolveInput(ctx, rawInput, media.DefaultMaxPlaylistTracks)
+		var (
+			resolvedTracks []media.ResolvedTrack
+			playlistFlag   bool
+			rErr           error
+		)
+		if ur, ok := q.resolver.(userMediaResolver); ok && ur != nil {
+			resolvedTracks, playlistFlag, rErr = ur.ResolveInputForUser(ctx, rawInput, media.DefaultMaxPlaylistTracks, q.cookieUserIDs(requestedBy)...)
+		} else {
+			resolvedTracks, playlistFlag, rErr = q.resolver.ResolveInput(ctx, rawInput, media.DefaultMaxPlaylistTracks)
+		}
 		if rErr != nil {
 			return nil, rErr
 		}
@@ -721,6 +759,30 @@ func (q *queueCoordinator) Pause(ctx context.Context) (string, error) {
 			return fmt.Sprintf("**%s** is already paused at `%s`.", formatItemTitle(curItem), formatDurationMs(pausedMs)), nil
 		}
 
+		if handle != nil && handle.SupportsLiveControl() {
+			if livePos, pErr := handle.Pause(ctx); pErr == nil {
+				posMs := livePos
+				if posMs <= 0 {
+					posMs = pausedMs
+				}
+				posMs = clampExternalPosition(posMs, curItem.DurationMs)
+
+				q.mu.Lock()
+				q.externalPaused = true
+				q.externalPausedMs = posMs
+				q.stopExtPosLoopLocked()
+				q.mu.Unlock()
+
+				q.resetPipelineBufferForStop()
+				q.persistExternalState(ctx, curItem, posMs, false, true)
+				if bench := q.benchmarkHooks(); bench != nil {
+					bench.OnExternalPause(curItem.URL, posMs)
+				}
+				q.notifyChange()
+				return fmt.Sprintf("Paused **%s** at `%s`.", formatItemTitle(curItem), formatDurationMs(posMs)), nil
+			}
+		}
+
 		posMs := pausedMs
 		if handle != nil {
 			if livePos := q.handlePositionMs(handle); livePos > 0 {
@@ -773,8 +835,10 @@ func (q *queueCoordinator) Resume(ctx context.Context) (string, error) {
 	}
 	mode := q.mode
 	curItem := q.currentItem
+	handle := q.externalHandle
 	paused := q.externalPaused
 	pausedMs := q.externalPausedMs
+	gen := q.externalGen
 	q.mu.Unlock()
 
 	if mode == modeQueueExternal {
@@ -783,6 +847,27 @@ func (q *queueCoordinator) Resume(ctx context.Context) (string, error) {
 		}
 		if !paused {
 			return fmt.Sprintf("**%s** is already playing.", formatItemTitle(curItem)), nil
+		}
+		if handle != nil && handle.SupportsLiveControl() {
+			if err := handle.Resume(ctx); err == nil {
+				q.mu.Lock()
+				q.externalPaused = false
+				q.startExtPosLoopLocked(gen)
+				q.mu.Unlock()
+
+				q.persistExternalState(ctx, curItem, pausedMs, true, false)
+				if bench := q.benchmarkHooks(); bench != nil {
+					bench.OnExternalResume(curItem.URL, pausedMs)
+				}
+				q.notifyChange()
+				return fmt.Sprintf("Resumed **%s** from `%s`.", formatItemTitle(curItem), formatDurationMs(pausedMs)), nil
+			}
+			// Live handle failed (e.g., Chrome exited while paused); stop it and fall back to fresh start.
+			q.mu.Lock()
+			q.externalHandle = nil
+			q.externalGen++
+			q.mu.Unlock()
+			handle.Stop()
 		}
 		if err := q.startExternalStreamLocked(ctx, *curItem, pausedMs, extStartResume, pausedMs); err != nil {
 			return "", err
@@ -829,6 +914,9 @@ func (q *queueCoordinator) Seek(ctx context.Context, positionMs int64) (string, 
 		}
 		targetMs := clampExternalPosition(positionMs, curItem.DurationMs)
 		if paused {
+			if handle != nil && handle.SupportsLiveControl() {
+				_ = handle.Seek(ctx, targetMs)
+			}
 			q.mu.Lock()
 			q.externalPausedMs = targetMs
 			q.mu.Unlock()
@@ -844,6 +932,21 @@ func (q *queueCoordinator) Seek(ctx context.Context, positionMs int64) (string, 
 		if handle != nil {
 			if livePos := q.handlePositionMs(handle); livePos > 0 {
 				prevPosMs = livePos
+			}
+		}
+
+		if handle != nil && handle.SupportsLiveControl() {
+			if err := handle.Seek(ctx, targetMs); err == nil {
+				q.mu.Lock()
+				q.externalPausedMs = targetMs
+				q.mu.Unlock()
+				q.resetPipelineBuffer()
+				q.persistExternalState(ctx, curItem, targetMs, true, false)
+				if bench := q.benchmarkHooks(); bench != nil {
+					bench.OnExternalSeek(curItem.URL, prevPosMs, targetMs, true)
+				}
+				q.notifyChange()
+				return fmt.Sprintf("Seeked **%s** to `%s`.", formatItemTitle(curItem), formatDurationMs(targetMs)), nil
 			}
 		}
 
@@ -1605,13 +1708,31 @@ func (q *queueCoordinator) startExternalStreamLocked(
 	sq.ResetAudioBuffer()
 
 	opts := media.StartOptions{
+		Source:            media.Source(item.Source),
+		GuildID:           q.guildID,
 		SinkName:          sinkName,
 		TrackURL:          item.URL,
 		StreamURL:         streamURL,
 		HTTPHeaders:       headers,
+		CookieUserIDs:     q.cookieUserIDs(item.RequestedBy),
 		StartPosMs:        startPosMs,
 		InitialVolume:     vol,
 		NormalizeLoudness: true,
+		OnDuration: func(durMs int64) {
+			if durMs <= 0 {
+				return
+			}
+			q.mu.Lock()
+			updated := false
+			if !q.closed && q.externalGen == gen && q.currentItem != nil && q.currentItem.DurationMs == 0 {
+				q.currentItem.DurationMs = durMs
+				updated = true
+			}
+			q.mu.Unlock()
+			if updated {
+				q.notifyChange()
+			}
+		},
 	}
 	handle, err := q.player.StartWithOptions(q.ctx, opts, func(naturalEOF bool, playErr error) {
 		go q.onExternalTrackFinished(gen, item, naturalEOF, playErr)
@@ -2009,7 +2130,15 @@ func (q *queueCoordinator) runPrewarm() {
 		q.prewarmMu.Unlock()
 	}()
 
-	streamURL, headers, err := q.resolver.ResolveStream(pwCtx, targetURL)
+	var (
+		streamURL string
+		headers   map[string]string
+	)
+	if ur, ok := q.resolver.(userMediaResolver); ok && ur != nil {
+		streamURL, headers, err = ur.ResolveStreamForUser(pwCtx, targetURL, q.cookieUserIDs(nextItem.RequestedBy)...)
+	} else {
+		streamURL, headers, err = q.resolver.ResolveStream(pwCtx, targetURL)
+	}
 	if err != nil {
 		if pwCtx.Err() == nil {
 			q.log.Debug("background stream pre-warm failed", slog.String("url", targetURL), slog.Any("err", err))

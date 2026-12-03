@@ -329,7 +329,11 @@ func TestBot_EmptyLeaveGracePeriod_LeavesAfterDelay(t *testing.T) {
 
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if _, ok := b.sessions.GetByGuild(guildID); !ok {
+		_, stillActive := b.sessions.GetByGuild(guildID)
+		fake.mu.Lock()
+		isClosed := fake.closed
+		fake.mu.Unlock()
+		if !stillActive && isClosed {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)

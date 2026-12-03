@@ -69,21 +69,27 @@ docker pull ghcr.io/netxer/musicbot:latest
 
 Images are published with `latest`, `main`, semver (`v*`), and `sha-*` tags.
 
-#### Optional: YouTube Cookies (`/data/cookies.txt`)
+#### Optional: Per-User YouTube Account Linking (`/ytlink` & `YOUTUBE_BACKEND`)
 
-To play age-restricted or login-gated YouTube tracks, place a Netscape-format `cookies.txt` file in the persistent `/data` volume at `/data/cookies.txt`:
+If YouTube asks for sign-in on your VPS (`"Sign in to confirm you're not a bot"`) or you want age-restricted / YouTube Premium playback, run **`/ytlink`** in Discord:
 
-```bash
-docker cp cookies.txt spotify-discord-musicbot:/data/cookies.txt
-```
+1. **Interactive browser login (`/ytlink`)**: Opens a private, single-use 5-minute link on the bot's existing `:8080` web server streaming a live login Chrome tab over CDP. Once YouTube finishes loading signed-in, your session cookies are captured directly into SQLite (`/data/musicbot.db`, table `youtube_cookies`) tied to your Discord user ID and the login browser closes automatically.
+2. **Direct attachment import (`/ytlink cookies_file:<cookies.txt>`)**: Optional fallback that parses an exported Netscape `cookies.txt` directly into SQLite in memory without leaving plain cookie files in `/data`.
+3. Run **`/ytunlink`** anytime to delete your stored YouTube cookies from SQLite and clear them from active sessions.
 
-When present, both track resolution and streaming automatically pass `--cookies /data/cookies.txt` to `yt-dlp`.
+**YouTube playback backends (`YOUTUBE_BACKEND`)**:
+- `ytdlp` *(default)*: Uses `yt-dlp` + `ffmpeg` (`-14 LUFS` `loudnorm`, ad-free, low RAM/CPU), hydrating your SQLite cookies into an ephemeral `0600` temp file that is deleted immediately when `yt-dlp` exits.
+- `browser`: Uses a lazy-spawned per-guild headless Chrome instance (controlled via CDP into the guild's isolated PulseAudio sink at 144p video / full Opus audio, with CDP ad-domain blocking, ad muting/auto-skip, live pause/resume/seek, and `YOUTUBE_CHROME_IDLE_TIMEOUT` default `5m`).
+- `auto`: Tries `yt-dlp` first and automatically falls back to headless Chrome if `yt-dlp` fails on YouTube.
+
+Optional env vars: `YOUTUBE_BACKEND` (`ytdlp` | `browser` | `auto`), `YOUTUBE_CHROME_IDLE_TIMEOUT` (default `5m`, `0` to keep warm until `/leave`), and `PUBLIC_BASE_URL` (defaults to the scheme + host of `SPOTIFY_REDIRECT_URI`).
 
 ### 5. Join a Voice Channel and Play
 
 - **YouTube / SoundCloud (no Spotify link required)**:
   1. Join a voice channel and run **`/join`**.
   2. Queue songs, playlists, or search queries with **`/que <song>`** (e.g., a YouTube link, SoundCloud track/set, or search terms).
+  3. If YouTube prompts for bot verification on your VPS, run **`/ytlink`** once to store your YouTube cookies in SQLite.
 - **Spotify Connect (optional)**:
   1. In Discord, run **`/link`** — the bot sends a private (ephemeral) Spotify authorization link visible only to you.
   2. Open the link and approve with your Spotify Premium account.
@@ -99,6 +105,8 @@ When present, both track resolution and streaming automatically pass `--cookies 
 |---|---|
 | `/link [callback_url]` | Generate a private Spotify OAuth link (or finish linking with a pasted `callback_url`) |
 | `/unlink` | Disconnect and delete your saved Spotify credentials |
+| `/ytlink [cookies_file]` | Link your YouTube session cookies into SQLite via live browser login (or attach a Netscape `cookies.txt`) |
+| `/ytunlink` | Delete your saved YouTube session cookies from SQLite |
 | `/join [force]` | Join your voice channel (uses your linked Spotify account if connected, or starts in YouTube/SoundCloud-only mode; `force:true` switches host or moves your stream from another server) |
 | `/rejoin` | Rejoin your voice channel and resume the last song played before the bot left (remembered in SQLite for 24 hours, then automatically deleted) |
 | `/leave` | Leave this server's voice channel and tear down the active playback session |
@@ -115,6 +123,6 @@ When present, both track resolution and streaming automatically pass `--cookies 
 | `/previous` | Go back to the previous song |
 | `/volume <percent>` | Set playback volume (`0–100`) for this server (applies live to both Spotify and YouTube/SoundCloud) |
 | `/quality [level]` | View or switch the Opus encoder bitrate preset live mid-song (`max` 510 kbps, `ultra` 384 kbps, `very_high` 256 kbps, `high` 128 kbps, `standard` 96 kbps, `low` 64 kbps) |
-| `/status` | Show this server's active voice/playback status, audio quality, and your personal Spotify link status (with interactive control buttons) |
+| `/status` | Show this server's active voice/playback status, audio quality, and your personal Spotify & YouTube link status (with interactive control buttons) |
 | `/benchmarks [count]` | Show recent per-song playback duration, drift, jitter/send gaps, underruns, and CPU benchmarks (`1–10`, default `5`) |
 | `/invite [public]` | Show an invite card and **Add Bot to Server** button to add the bot to another server (set `public:true` to share in channel). When `GUILD_IDS` is unset, an **Invite Bot** button also appears on the `/status` Main Menu and on the web landing page (`/` and `/invite`) |

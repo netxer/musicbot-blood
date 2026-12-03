@@ -3,6 +3,7 @@ package spotify
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/disgoorg/disgo/voice"
@@ -94,6 +95,12 @@ type WebMetrics struct {
 // into the public OAuth web server.
 type WebMetricsManager interface {
 	SetMetricsFunc(fn func() WebMetrics)
+}
+
+// YouTubeLinkHandlerManager is an optional Manager extension for mounting the /ytlink
+// interactive login handler on the existing public HTTP server.
+type YouTubeLinkHandlerManager interface {
+	SetYouTubeLinkHandler(h http.Handler)
 }
 
 // AuthPrompt holds pending Spotify Device Authorization pairing details.

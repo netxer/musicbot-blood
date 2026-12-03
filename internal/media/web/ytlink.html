@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Link YouTube — {{.DeviceName}}</title>
+  <style>
+    :root {
+      --bg: #0d0f14;
+      --panel: #151923;
+      --border: #262d3d;
+      --text: #eef2f7;
+      --muted: #9aa4b6;
+      --accent: #ff4757;
+      --ok: #2ed573;
+      --warn: #ffa502;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top, #181e2c 0%, var(--bg) 60%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px 16px 32px;
+    }
+    .shell {
+      width: 100%;
+      max-width: 1120px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .header {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 18px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .title {
+      font-size: 16px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--warn);
+      display: inline-block;
+    }
+    .dot.live { background: var(--ok); }
+    .dot.err { background: var(--accent); }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .badge {
+      font-size: 13px;
+      color: var(--muted);
+      background: rgba(255,255,255,0.04);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-variant-numeric: tabular-nums;
+    }
+    button {
+      background: #232a3a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button:hover { background: #2e374d; }
+    button.danger { border-color: rgba(255, 71, 87, 0.45); color: #ff8a95; }
+    .hint {
+      font-size: 13px;
+      color: var(--muted);
+      background: rgba(255, 165, 2, 0.08);
+      border: 1px solid rgba(255, 165, 2, 0.25);
+      border-radius: 10px;
+      padding: 10px 14px;
+      line-height: 1.45;
+    }
+    .stage {
+      position: relative;
+      background: #090b0f;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      aspect-ratio: 16 / 9;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      outline: none;
+      cursor: default;
+    }
+    .overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(13, 15, 20, 0.88);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 24px;
+      gap: 10px;
+    }
+    .overlay.hidden { display: none; }
+    .overlay h2 { margin: 0; font-size: 22px; }
+    .overlay p { margin: 0; color: var(--muted); max-width: 480px; line-height: 1.5; }
+    .paste-bar {
+      display: flex;
+      gap: 8px;
+      width: 100%;
+    }
+    .paste-bar input {
+      flex: 1;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text);
+      padding: 8px 12px;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="header">
+      <div class="title">
+        <span id="statusDot" class="dot"></span>
+        <span>YouTube Account Link &mdash; {{.DeviceName}}</span>
+      </div>
+      <div class="controls">
+        <span id="statusText" class="badge">Connecting...</span>
+        <span id="timerBadge" class="badge">--:--</span>
+        <button id="reloadBtn" type="button">Reload YouTube</button>
+        <button id="cancelBtn" class="danger" type="button">Cancel</button>
+      </div>
+    </div>
+
+    <div class="hint">
+      Sign into YouTube below (a dedicated/secondary Google account is recommended). Once YouTube finishes loading signed-in, your session cookies are saved directly to the bot's SQLite database tied to your Discord account and this browser closes automatically.
+    </div>
+
+    <div class="stage">
+      <canvas id="screen" width="{{.ViewportWidth}}" height="{{.ViewportHeight}}" tabindex="0"></canvas>
+      <div id="overlay" class="overlay">
+        <h2 id="overlayTitle">Starting browser session...</h2>
+        <p id="overlayMsg">Waiting for live browser stream.</p>
+      </div>
+    </div>
+
+    <div class="paste-bar">
+      <input id="pasteInput" type="password" placeholder="Optional: paste email/password or 2FA code here and click Send Text (clears immediately)" autocomplete="off">
+      <button id="sendTextBtn" type="button">Send Text</button>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const cfg = {{.ConfigJSON}};
+      const canvas = document.getElementById('screen');
+      const ctx = canvas.getContext('2d');
+      const statusDot = document.getElementById('statusDot');
+      const statusText = document.getElementById('statusText');
+      const timerBadge = document.getElementById('timerBadge');
+      const overlay = document.getElementById('overlay');
+      const overlayTitle = document.getElementById('overlayTitle');
+      const overlayMsg = document.getElementById('overlayMsg');
+      const pasteInput = document.getElementById('pasteInput');
+
+      const wsProto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+      const wsURL = wsProto + location.host + '/ytlink/ws/' + encodeURIComponent(cfg.token);
+      const ws = new WebSocket(wsURL);
+
+      let finished = false;
+      let hasFrame = false;
+      const img = new Image();
+      img.onload = () => {
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        if (!hasFrame) {
+          hasFrame = true;
+          overlay.classList.add('hidden');
+          canvas.focus();
+        }
+      };
+
+      function setStatus(label, mode) {
+        statusText.textContent = label;
+        statusDot.className = 'dot' + (mode ? ' ' + mode : '');
+      }
+
+      function showOverlay(title, msg, mode) {
+        overlayTitle.textContent = title;
+        overlayMsg.textContent = msg;
+        overlay.classList.remove('hidden');
+        if (mode) setStatus(title, mode);
+      }
+
+      function send(obj) {
+        if (ws.readyState === WebSocket.OPEN && !finished) {
+          ws.send(JSON.stringify(obj));
+        }
+      }
+
+      function updateTimer() {
+        const remSec = Math.max(0, Math.floor((cfg.expiresAtMs - Date.now()) / 1000));
+        const m = Math.floor(remSec / 60);
+        const s = String(remSec % 60).padStart(2, '0');
+        timerBadge.textContent = m + ':' + s;
+      }
+      updateTimer();
+      const timerId = setInterval(updateTimer, 1000);
+
+      ws.addEventListener('open', () => {
+        setStatus('Connected — Sign in below', 'live');
+      });
+
+      ws.addEventListener('message', (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch (_) { return; }
+        if (msg.type === 'frame' && msg.data) {
+          img.src = 'data:image/jpeg;base64,' + msg.data;
+        } else if (msg.type === 'linked') {
+          finished = true;
+          clearInterval(timerId);
+          const acct = msg.account ? (' (' + msg.account + ')') : '';
+          showOverlay('YouTube Linked!', 'Your cookies' + acct + ' have been saved to the database. You can close this tab and return to Discord.', 'live');
+        } else if (msg.type === 'error') {
+          finished = true;
+          clearInterval(timerId);
+          showOverlay('Session Ended', msg.message || 'The link session ended or expired.', 'err');
+        }
+      });
+
+      ws.addEventListener('close', () => {
+        clearInterval(timerId);
+        if (!finished) {
+          showOverlay('Disconnected', 'Connection closed. Run /ytlink in Discord to start a new session.', 'err');
+        }
+      });
+
+      function canvasCoords(ev) {
+        const rect = canvas.getBoundingClientRect();
+        const x = Math.round(((ev.clientX - rect.left) / rect.width) * canvas.width);
+        const y = Math.round(((ev.clientY - rect.top) / rect.height) * canvas.height);
+        return {
+          x: Math.max(0, Math.min(canvas.width - 1, x)),
+          y: Math.max(0, Math.min(canvas.height - 1, y))
+        };
+      }
+
+      function mouseBtn(b) {
+        if (b === 2) return 'right';
+        if (b === 1) return 'middle';
+        return 'left';
+      }
+
+      canvas.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        canvas.focus();
+        const p = canvasCoords(ev);
+        send({ type: 'mouse', action: 'mousePressed', x: p.x, y: p.y, button: mouseBtn(ev.button), clickCount: ev.detail || 1 });
+      });
+
+      canvas.addEventListener('mouseup', (ev) => {
+        ev.preventDefault();
+        const p = canvasCoords(ev);
+        send({ type: 'mouse', action: 'mouseReleased', x: p.x, y: p.y, button: mouseBtn(ev.button), clickCount: ev.detail || 1 });
+      });
+
+      let lastMove = 0;
+      canvas.addEventListener('mousemove', (ev) => {
+        const now = performance.now();
+        if (now - lastMove < 40) return;
+        lastMove = now;
+        const p = canvasCoords(ev);
+        send({ type: 'mouse', action: 'mouseMoved', x: p.x, y: p.y, button: 'none' });
+      });
+
+      canvas.addEventListener('wheel', (ev) => {
+        ev.preventDefault();
+        const p = canvasCoords(ev);
+        send({ type: 'wheel', x: p.x, y: p.y, deltaX: ev.deltaX, deltaY: ev.deltaY });
+      }, { passive: false });
+
+      canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+      canvas.addEventListener('keydown', (ev) => {
+        if (ev.key === 'v' && (ev.ctrlKey || ev.metaKey)) {
+          return; // allow paste event to fire
+        }
+        ev.preventDefault();
+        const mods = (ev.altKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.metaKey ? 4 : 0) | (ev.shiftKey ? 8 : 0);
+        if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+          send({ type: 'text', text: ev.key });
+          return;
+        }
+        send({
+          type: 'key',
+          action: 'keyDown',
+          key: ev.key,
+          code: ev.code,
+          keyCode: ev.keyCode || 0,
+          modifiers: mods
+        });
+      });
+
+      canvas.addEventListener('keyup', (ev) => {
+        if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) return;
+        ev.preventDefault();
+        const mods = (ev.altKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.metaKey ? 4 : 0) | (ev.shiftKey ? 8 : 0);
+        send({
+          type: 'key',
+          action: 'keyUp',
+          key: ev.key,
+          code: ev.code,
+          keyCode: ev.keyCode || 0,
+          modifiers: mods
+        });
+      });
+
+      window.addEventListener('paste', (ev) => {
+        if (document.activeElement === pasteInput) return;
+        const txt = ev.clipboardData && ev.clipboardData.getData('text');
+        if (txt) {
+          ev.preventDefault();
+          send({ type: 'text', text: txt });
+        }
+      });
+
+      document.getElementById('sendTextBtn').addEventListener('click', () => {
+        const val = pasteInput.value;
+        if (!val) return;
+        send({ type: 'text', text: val });
+        pasteInput.value = '';
+        canvas.focus();
+      });
+
+      pasteInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          document.getElementById('sendTextBtn').click();
+        }
+      });
+
+      document.getElementById('reloadBtn').addEventListener('click', () => {
+        send({ type: 'navigate', url: 'https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F' });
+        canvas.focus();
+      });
+
+      document.getElementById('cancelBtn').addEventListener('click', () => {
+        send({ type: 'cancel' });
+        finished = true;
+        clearInterval(timerId);
+        showOverlay('Cancelled', 'YouTube linking was cancelled.', 'err');
+        ws.close();
+      });
+    })();
+  </script>
+</body>
+</html>

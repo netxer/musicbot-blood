@@ -49,9 +49,10 @@ func unloadModule(ctx context.Context, moduleID int) error {
 	return nil
 }
 
-// setSinkNonExternalInputsMute mutes or unmutes every PulseAudio sink-input routed to sinkName
-// except "musicbot-ext" (pacat), guaranteeing Chrome/Spotify audio cannot bleed over YouTube/SoundCloud.
-func setSinkNonExternalInputsMute(ctx context.Context, sinkName string, mute bool) error {
+// setSinkSpotifyInputsMute mutes or unmutes only Spotify Chrome's PulseAudio sink-input(s)
+// routed to sinkName, guaranteeing Spotify audio cannot bleed over YouTube/SoundCloud playback
+// while never muting pacat ("musicbot-ext") or YouTube Chrome ("musicbot.role=youtube").
+func setSinkSpotifyInputsMute(ctx context.Context, sinkName string, spotifyPID int, mute bool) error {
 	if strings.TrimSpace(sinkName) == "" {
 		return nil
 	}
@@ -81,20 +82,72 @@ func setSinkNonExternalInputsMute(ctx context.Context, sinkName string, mute boo
 		muteVal = "1"
 	}
 
-	var curID, curSink, curApp string
+	ids := selectSpotifySinkInputs(string(inputsOut), sinkIdx, spotifyPID, pgidMatchesProcessGroup)
+	for _, id := range ids {
+		_ = exec.CommandContext(ctx, "pactl", "set-sink-input-mute", id, muteVal).Run()
+	}
+	return nil
+}
+
+func pgidMatchesProcessGroup(procPID, targetPGID int) bool {
+	if procPID <= 0 || targetPGID <= 0 {
+		return false
+	}
+	if procPID == targetPGID {
+		return true
+	}
+	pgid, err := syscall.Getpgid(procPID)
+	return err == nil && pgid == targetPGID
+}
+
+// selectSpotifySinkInputs parses `pactl list sink-inputs` output and returns only the
+// sink-input IDs on sinkIdx belonging to Spotify Chrome.
+func selectSpotifySinkInputs(
+	inputsOut string,
+	sinkIdx string,
+	spotifyPID int,
+	sameGroup func(procPID, targetPGID int) bool,
+) []string {
+	var (
+		ids                         []string
+		curID, curSink, curApp      string
+		curRole                     string
+		curPID                      int
+	)
 	flush := func() {
-		if curID != "" && curSink == sinkIdx && curApp != "musicbot-ext" {
-			_ = exec.CommandContext(ctx, "pactl", "set-sink-input-mute", curID, muteVal).Run()
+		if curID == "" || curSink != sinkIdx {
+			return
+		}
+		if curApp == "musicbot-ext" || curRole == "youtube" {
+			return
+		}
+		if curRole == "spotify" {
+			ids = append(ids, curID)
+			return
+		}
+		if curRole == "" {
+			if spotifyPID > 0 && sameGroup != nil {
+				if sameGroup(curPID, spotifyPID) {
+					ids = append(ids, curID)
+				}
+				return
+			}
+			// Legacy fallback when no Spotify PID or role metadata is available.
+			if spotifyPID <= 0 {
+				ids = append(ids, curID)
+			}
 		}
 	}
 
-	for _, rawLine := range strings.Split(string(inputsOut), "\n") {
+	for _, rawLine := range strings.Split(inputsOut, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if strings.HasPrefix(line, "Sink Input #") {
 			flush()
 			curID = strings.TrimPrefix(line, "Sink Input #")
 			curSink = ""
 			curApp = ""
+			curRole = ""
+			curPID = 0
 			continue
 		}
 		if strings.HasPrefix(line, "Sink:") {
@@ -104,10 +157,22 @@ func setSinkNonExternalInputsMute(ctx context.Context, sinkName string, mute boo
 		if strings.HasPrefix(line, "application.name =") {
 			val := strings.TrimSpace(strings.TrimPrefix(line, "application.name ="))
 			curApp = strings.Trim(val, `"`)
+			continue
+		}
+		if strings.HasPrefix(line, "musicbot.role =") {
+			val := strings.TrimSpace(strings.TrimPrefix(line, "musicbot.role ="))
+			curRole = strings.ToLower(strings.Trim(val, `"`))
+			continue
+		}
+		if strings.HasPrefix(line, "application.process.id =") {
+			val := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "application.process.id =")), `"`)
+			if parsed, err := strconv.Atoi(val); err == nil {
+				curPID = parsed
+			}
 		}
 	}
 	flush()
-	return nil
+	return ids
 }
 
 type lockedBuffer struct {

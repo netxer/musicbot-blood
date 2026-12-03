@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"path/filepath"
@@ -102,6 +103,7 @@ type Bot struct {
 	store     SessionStore
 	resolver  MediaResolver
 	extPlayer MediaPlayer
+	ytLink    *media.YouTubeLinkManager
 	log       *slog.Logger
 	client    *bot.Client
 	sessions  *sessionRegistry
@@ -153,31 +155,61 @@ func New(cfg *config.Config, spManager spotify.Manager, store SessionStore, log 
 	if cfg.DataDir != "" {
 		cookiesPath = filepath.Join(cfg.DataDir, "cookies.txt")
 	}
+	ytCookieStore := newStateYouTubeCookieAdapter(store)
+	resolver := media.NewResolverWithOptions(cookiesPath, cfg.YouTubeBackend, ytCookieStore)
+	pulsePlayer := media.NewPulsePlayer(cookiesPath, log)
+	pulsePlayer.CookieLookup = ytCookieStore
+	browserPlayer := media.NewYouTubeBrowserPlayer(media.YouTubeBrowserConfig{
+		ChromeBin:     cfg.ChromeBin,
+		ChromeDisplay: cfg.ChromeDisplay,
+		IdleTimeout:   cfg.YouTubeChromeIdleTimeout,
+		CookieLookup:  ytCookieStore,
+		Log:           log,
+	})
+	hybridPlayer := media.NewHybridPlayer(cfg.YouTubeBackend, pulsePlayer, browserPlayer, log)
+
+	var ytLinkMgr *media.YouTubeLinkManager
+	if ytCookieStore != nil {
+		ytLinkMgr = media.NewYouTubeLinkManager(media.YouTubeLinkConfig{
+			ChromeBin:     cfg.ChromeBin,
+			ChromeDisplay: cfg.ChromeDisplay,
+			PublicBaseURL: cfg.PublicBaseURL,
+			DeviceName:    cfg.SpotifyDeviceName,
+			Store:         ytCookieStore,
+			OnUnlink:      hybridPlayer.ClearUserCookies,
+			Log:           log,
+		})
+		if spYT, ok := spManager.(spotify.YouTubeLinkHandlerManager); ok && spYT != nil {
+			spYT.SetYouTubeLinkHandler(ytLinkMgr)
+		}
+	}
+
 	b := &Bot{
-		cfg:             cfg,
-		access:          NewAccessControl(cfg.GuildIDs, cfg.AllowedUserIDs, cfg.AllowedRoleIDs),
-		spotify:         spManager,
-		store:           store,
-		resolver:        media.NewResolver(cookiesPath),
-		extPlayer:       media.NewPulsePlayer(cookiesPath, log),
-		log:             log.With("component", "discordbot"),
-		sessions:        newSessionRegistry(),
+		cfg:                  cfg,
+		access:               NewAccessControl(cfg.GuildIDs, cfg.AllowedUserIDs, cfg.AllowedRoleIDs),
+		spotify:              spManager,
+		store:                store,
+		resolver:             resolver,
+		extPlayer:            hybridPlayer,
+		ytLink:               ytLinkMgr,
+		log:                  log.With("component", "discordbot"),
+		sessions:             newSessionRegistry(),
 		restoreCtx:           restoreCtx,
 		restoreCancel:        restoreCancel,
 		restoredGuilds:       make(map[snowflake.ID]bool),
 		syncedCommandGuilds:  make(map[snowflake.ID]bool),
 		syncingCommandGuilds: make(map[snowflake.ID]bool),
-		emptyLeaveDelay:     emptyLeaveGracePeriod,
-		idleLeaveTimeout:    cfg.IdleLeaveTimeout,
-		idleLeaveConfigured: true,
-		idleCheckInterval:   defaultIdleCheckInterval,
-		leaveTimers:         make(map[snowflake.ID]*time.Timer),
-		leaveTimerGen:       make(map[snowflake.ID]uint64),
-		senders:             make(map[voice.OpusFrameProvider]*monotonicAudioSender),
-		statusMenus:         make(map[snowflake.ID]statusMenuRef),
-		lastMenuSpotKey:     make(map[snowflake.ID]string),
-		queDeleteDelay:      defaultQueResponseDeleteDelay,
-		startedAt:           time.Now(),
+		emptyLeaveDelay:      emptyLeaveGracePeriod,
+		idleLeaveTimeout:     cfg.IdleLeaveTimeout,
+		idleLeaveConfigured:  true,
+		idleCheckInterval:    defaultIdleCheckInterval,
+		leaveTimers:          make(map[snowflake.ID]*time.Timer),
+		leaveTimerGen:        make(map[snowflake.ID]uint64),
+		senders:              make(map[voice.OpusFrameProvider]*monotonicAudioSender),
+		statusMenus:          make(map[snowflake.ID]statusMenuRef),
+		lastMenuSpotKey:      make(map[snowflake.ID]string),
+		queDeleteDelay:       defaultQueResponseDeleteDelay,
+		startedAt:            time.Now(),
 	}
 
 	client, err := disgo.New(cfg.DiscordToken,
@@ -299,6 +331,13 @@ func (b *Bot) Close(ctx context.Context) {
 	}
 	b.opMu.Unlock()
 
+	if b.ytLink != nil {
+		_ = b.ytLink.Close()
+	}
+	if closer, ok := b.extPlayer.(io.Closer); ok && closer != nil {
+		_ = closer.Close()
+	}
+
 	b.client.Close(ctx)
 }
 
@@ -325,6 +364,21 @@ func slashCommands() []discord.ApplicationCommandCreate {
 		discord.SlashCommandCreate{
 			Name:        "unlink",
 			Description: "Disconnect and delete your saved Spotify account credentials",
+		},
+		discord.SlashCommandCreate{
+			Name:        "ytlink",
+			Description: "Link your YouTube session cookies into SQLite (live browser login or cookies.txt upload)",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionAttachment{
+					Name:        "cookies_file",
+					Description: "Optional: upload a Netscape cookies.txt directly into SQLite instead of interactive login",
+					Required:    false,
+				},
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "ytunlink",
+			Description: "Delete your saved YouTube session cookies from SQLite",
 		},
 		discord.SlashCommandCreate{
 			Name:        "join",
@@ -631,6 +685,10 @@ func (b *Bot) onApplicationCommand(e *events.ApplicationCommandInteractionCreate
 		go b.handleLink(e, userID, roleIDs)
 	case "unlink":
 		go b.handleUnlink(e, userID, roleIDs)
+	case "ytlink":
+		go b.handleYTLink(e, userID, roleIDs)
+	case "ytunlink":
+		go b.handleYTUnlink(e, userID, roleIDs)
 	case "join":
 		go b.handleJoin(e, guildID, userID, roleIDs, perms)
 	case "rejoin":
@@ -2518,6 +2576,9 @@ func (b *Bot) effectiveIdleCheckInterval(timeout time.Duration) time.Duration {
 }
 
 func (b *Bot) registerSession(sess guildSession) {
+	if sess.queue != nil && sess.ownerUserID != 0 {
+		sess.queue.SetHostUserID(sess.ownerUserID.String())
+	}
 	timeout := b.effectiveIdleLeaveTimeout()
 	var (
 		mon      *idleMonitor

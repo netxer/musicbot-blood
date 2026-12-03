@@ -162,17 +162,34 @@ func trimAngleBrackets(s string) string {
 	return s
 }
 
-// Resolver queries yt-dlp for YouTube and SoundCloud track metadata.
+// Resolver queries yt-dlp (and/or pure-Go YouTube HTTP resolution when YOUTUBE_BACKEND=browser|auto)
+// for YouTube and SoundCloud track metadata.
 type Resolver struct {
-	YtDlpBin    string
-	CookiesPath string
+	YtDlpBin       string
+	CookiesPath    string
+	YouTubeBackend string // "ytdlp" (default), "browser", or "auto"
+	CookieLookup   CookieLookup
+	YouTube        *YouTubeResolver
 }
 
 // NewResolver returns a Resolver using yt-dlp on PATH and optional cookies file.
 func NewResolver(cookiesPath string) *Resolver {
 	return &Resolver{
-		YtDlpBin:    "yt-dlp",
-		CookiesPath: cookiesPath,
+		YtDlpBin:       "yt-dlp",
+		CookiesPath:    cookiesPath,
+		YouTubeBackend: YouTubeBackendYtDlp,
+		YouTube:        NewYouTubeResolver(nil),
+	}
+}
+
+// NewResolverWithOptions returns a Resolver configured with a YouTube backend and per-user SQLite cookie store.
+func NewResolverWithOptions(cookiesPath, youtubeBackend string, cookieLookup CookieLookup) *Resolver {
+	return &Resolver{
+		YtDlpBin:       "yt-dlp",
+		CookiesPath:    cookiesPath,
+		YouTubeBackend: NormalizeYouTubeBackend(youtubeBackend),
+		CookieLookup:   cookieLookup,
+		YouTube:        NewYouTubeResolver(cookieLookup),
 	}
 }
 
@@ -183,18 +200,50 @@ func (r *Resolver) ytDlpBin() string {
 	return "yt-dlp"
 }
 
-func (r *Resolver) ytDlpArgs(extra ...string) []string {
+func (r *Resolver) youtubeBackend() string {
+	if r == nil {
+		return YouTubeBackendYtDlp
+	}
+	return NormalizeYouTubeBackend(r.YouTubeBackend)
+}
+
+func (r *Resolver) youtubeHTTPResolver() *YouTubeResolver {
+	if r != nil && r.YouTube != nil {
+		return r.YouTube
+	}
+	var cl CookieLookup
+	if r != nil {
+		cl = r.CookieLookup
+	}
+	return NewYouTubeResolver(cl)
+}
+
+func (r *Resolver) ytDlpArgsWithCookies(cookieFile string, extra ...string) []string {
 	args := make([]string, 0, len(extra)+4)
-	if r != nil && r.CookiesPath != "" {
-		if info, err := os.Stat(r.CookiesPath); err == nil && !info.IsDir() {
-			args = append(args, "--cookies", r.CookiesPath)
+	if cookieFile != "" {
+		if info, err := os.Stat(cookieFile); err == nil && !info.IsDir() {
+			args = append(args, "--cookies", cookieFile)
 		}
 	}
 	args = append(args, extra...)
 	return args
 }
 
-func (r *Resolver) runYtDlp(ctx context.Context, args ...string) ([]byte, error) {
+func (r *Resolver) prepareYtDlpCookies(ctx context.Context, isYouTube bool, cookieUserIDs []string) (cookieFile string, usedUserCookies bool, cleanup func()) {
+	if r != nil && isYouTube && r.CookieLookup != nil && len(cookieUserIDs) > 0 {
+		if _, cookies, _, err := r.CookieLookup.LoadUserYouTubeCookies(ctx, cookieUserIDs...); err == nil && len(cookies) > 0 {
+			if tmpPath, cleanFn, wErr := WriteTempNetscapeCookiesFile(cookies); wErr == nil && tmpPath != "" {
+				return tmpPath, true, cleanFn
+			}
+		}
+	}
+	if r != nil && r.CookiesPath != "" {
+		return r.CookiesPath, false, func() {}
+	}
+	return "", false, func() {}
+}
+
+func (r *Resolver) runYtDlp(ctx context.Context, isYouTube bool, usedUserCookies bool, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, r.ytDlpBin(), args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -206,7 +255,14 @@ func (r *Resolver) runYtDlp(ctx context.Context, args ...string) ([]byte, error)
 			return nil, fmt.Errorf("yt-dlp is not installed in this environment")
 		}
 		if errText != "" {
-			return nil, fmt.Errorf("failed resolving track: %s", firstLine(errText))
+			line := firstLine(errText)
+			if isYouTube && isYouTubeBotCheckError(line) {
+				if !usedUserCookies {
+					return nil, fmt.Errorf("YouTube requires sign-in to verify playback. Run `/ytlink` to link a YouTube account (or retry after linking)")
+				}
+				return nil, fmt.Errorf("YouTube rejected your linked session cookies. Run `/ytlink` again to refresh your YouTube login")
+			}
+			return nil, fmt.Errorf("failed resolving track: %s", line)
 		}
 		return nil, fmt.Errorf("failed resolving track: %w", err)
 	}
@@ -214,10 +270,38 @@ func (r *Resolver) runYtDlp(ctx context.Context, args ...string) ([]byte, error)
 	return stdout.Bytes(), nil
 }
 
+func isYouTubeBotCheckError(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "confirm you're not a bot") ||
+		strings.Contains(lower, "confirm you\u2019re not a bot") ||
+		strings.Contains(lower, "sign in to confirm")
+}
+
 // Resolve resolves a YouTube URL, SoundCloud URL, or ytsearch1: query into normalized metadata
 // and populates StreamURL / HTTPHeaders when a direct HTTP(S) audio stream is available.
 func (r *Resolver) Resolve(ctx context.Context, target string, hintSource Source) (*ResolvedTrack, error) {
-	args := r.ytDlpArgs(
+	return r.ResolveForUser(ctx, target, hintSource)
+}
+
+// ResolveForUser resolves a single track or search query, using per-user SQLite YouTube cookies when available.
+func (r *Resolver) ResolveForUser(ctx context.Context, target string, hintSource Source, cookieUserIDs ...string) (*ResolvedTrack, error) {
+	isYT := hintSource == SourceYouTube || isYtSearchTarget(target)
+	if !isYT {
+		if _, ok := ExtractYouTubeVideoID(target); ok {
+			isYT = true
+		}
+	}
+
+	backend := r.youtubeBackend()
+	if isYT && backend == YouTubeBackendBrowser {
+		return r.resolveYouTubeHTTP(ctx, target, cookieUserIDs...)
+	}
+
+	cookieFile, usedUserCookies, cleanup := r.prepareYtDlpCookies(ctx, isYT, cookieUserIDs)
+	defer cleanup()
+
+	args := r.ytDlpArgsWithCookies(
+		cookieFile,
 		"--dump-single-json",
 		"--no-playlist",
 		"--no-warnings",
@@ -226,12 +310,28 @@ func (r *Resolver) Resolve(ctx context.Context, target string, hintSource Source
 		"--default-search", "ytsearch",
 		target,
 	)
-	raw, err := r.runYtDlp(ctx, args...)
+	raw, err := r.runYtDlp(ctx, isYT, usedUserCookies, args...)
 	if err != nil {
+		if isYT && backend == YouTubeBackendAuto {
+			if fallback, fbErr := r.resolveYouTubeHTTP(ctx, target, cookieUserIDs...); fbErr == nil {
+				return fallback, nil
+			}
+		}
 		return nil, err
 	}
 
 	return parseYtDlpMetadata(raw, hintSource)
+}
+
+func (r *Resolver) resolveYouTubeHTTP(ctx context.Context, target string, cookieUserIDs ...string) (*ResolvedTrack, error) {
+	yr := r.youtubeHTTPResolver()
+	if isYtSearchTarget(target) {
+		return yr.ResolveSearch(ctx, target, cookieUserIDs...)
+	}
+	if _, ok := ExtractYouTubeVideoID(target); ok {
+		return yr.ResolveTrack(ctx, target, cookieUserIDs...)
+	}
+	return yr.ResolveSearch(ctx, target, cookieUserIDs...)
 }
 
 // ResolveInput resolves a raw YouTube/SoundCloud URL or plain-text search query.
@@ -239,6 +339,11 @@ func (r *Resolver) Resolve(ctx context.Context, target string, hintSource Source
 // up to maxPlaylist tracks (defaulting to 50 when maxPlaylist <= 0) via --flat-playlist.
 // Single track URLs and plain-text searches return a 1-element slice with StreamURL and HTTPHeaders populated.
 func (r *Resolver) ResolveInput(ctx context.Context, rawInput string, maxPlaylist int) ([]ResolvedTrack, bool, error) {
+	return r.ResolveInputForUser(ctx, rawInput, maxPlaylist)
+}
+
+// ResolveInputForUser resolves rawInput while preferring YouTube cookies belonging to cookieUserIDs.
+func (r *Resolver) ResolveInputForUser(ctx context.Context, rawInput string, maxPlaylist int, cookieUserIDs ...string) ([]ResolvedTrack, bool, error) {
 	cleaned := trimAngleBrackets(strings.TrimSpace(rawInput))
 	if cleaned == "" {
 		return nil, false, fmt.Errorf("provide a Spotify, YouTube, or SoundCloud URL, or a search query")
@@ -267,25 +372,35 @@ func (r *Resolver) ResolveInput(ctx context.Context, rawInput string, maxPlaylis
 		if limit <= 0 {
 			limit = DefaultMaxPlaylistTracks
 		}
-		tracks, err := r.resolvePlaylist(ctx, normalized, src, limit)
+		tracks, err := r.resolvePlaylistForUser(ctx, normalized, src, limit, cookieUserIDs...)
 		if err != nil {
 			return nil, true, err
 		}
 		return tracks, true, nil
 	}
 
-	track, err := r.Resolve(ctx, normalized, src)
+	track, err := r.ResolveForUser(ctx, normalized, src, cookieUserIDs...)
 	if err != nil {
 		return nil, false, err
 	}
 	return []ResolvedTrack{*track}, false, nil
 }
 
-func (r *Resolver) resolvePlaylist(ctx context.Context, target string, hintSource Source, maxPlaylist int) ([]ResolvedTrack, error) {
+func (r *Resolver) resolvePlaylistForUser(ctx context.Context, target string, hintSource Source, maxPlaylist int, cookieUserIDs ...string) ([]ResolvedTrack, error) {
 	if maxPlaylist <= 0 {
 		maxPlaylist = DefaultMaxPlaylistTracks
 	}
-	args := r.ytDlpArgs(
+	isYT := hintSource == SourceYouTube
+	backend := r.youtubeBackend()
+	if isYT && backend == YouTubeBackendBrowser {
+		return r.youtubeHTTPResolver().ResolvePlaylist(ctx, target, maxPlaylist, cookieUserIDs...)
+	}
+
+	cookieFile, usedUserCookies, cleanup := r.prepareYtDlpCookies(ctx, isYT, cookieUserIDs)
+	defer cleanup()
+
+	args := r.ytDlpArgsWithCookies(
+		cookieFile,
 		"--flat-playlist",
 		"--playlist-end", strconv.Itoa(maxPlaylist),
 		"--dump-single-json",
@@ -293,8 +408,13 @@ func (r *Resolver) resolvePlaylist(ctx context.Context, target string, hintSourc
 		"--skip-download",
 		target,
 	)
-	raw, err := r.runYtDlp(ctx, args...)
+	raw, err := r.runYtDlp(ctx, isYT, usedUserCookies, args...)
 	if err != nil {
+		if isYT && backend == YouTubeBackendAuto {
+			if fallback, fbErr := r.youtubeHTTPResolver().ResolvePlaylist(ctx, target, maxPlaylist, cookieUserIDs...); fbErr == nil {
+				return fallback, nil
+			}
+		}
 		return nil, err
 	}
 	return parseYtDlpPlaylist(raw, hintSource, maxPlaylist)
@@ -303,11 +423,25 @@ func (r *Resolver) resolvePlaylist(ctx context.Context, target string, hintSourc
 // ResolveStream resolves a direct HTTP(S) audio stream URL and HTTP headers for trackURL,
 // suitable for pre-warming the next queued track before the current track finishes.
 func (r *Resolver) ResolveStream(ctx context.Context, trackURL string) (string, map[string]string, error) {
+	return r.ResolveStreamForUser(ctx, trackURL)
+}
+
+// ResolveStreamForUser resolves a direct audio stream URL using per-user SQLite YouTube cookies when available.
+func (r *Resolver) ResolveStreamForUser(ctx context.Context, trackURL string, cookieUserIDs ...string) (string, map[string]string, error) {
 	cleaned := trimAngleBrackets(strings.TrimSpace(trackURL))
 	if cleaned == "" {
 		return "", nil, fmt.Errorf("missing track URL")
 	}
-	args := r.ytDlpArgs(
+	_, isYT := ExtractYouTubeVideoID(cleaned)
+	if isYT && r.youtubeBackend() == YouTubeBackendBrowser {
+		return "", nil, nil
+	}
+
+	cookieFile, usedUserCookies, cleanup := r.prepareYtDlpCookies(ctx, isYT, cookieUserIDs)
+	defer cleanup()
+
+	args := r.ytDlpArgsWithCookies(
+		cookieFile,
 		"--dump-single-json",
 		"--no-playlist",
 		"--no-warnings",
@@ -315,7 +449,7 @@ func (r *Resolver) ResolveStream(ctx context.Context, trackURL string) (string, 
 		"-f", "bestaudio/best",
 		cleaned,
 	)
-	raw, err := r.runYtDlp(ctx, args...)
+	raw, err := r.runYtDlp(ctx, isYT, usedUserCookies, args...)
 	if err != nil {
 		return "", nil, err
 	}

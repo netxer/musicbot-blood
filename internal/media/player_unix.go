@@ -26,6 +26,81 @@ type PlaybackHandle struct {
 	volBits   atomic.Uint32
 	posMs     atomic.Int64
 	startedAt time.Time
+
+	// Optional live-control hooks (populated by headless Chrome YouTube playback and tests).
+	setVolFn func(percent int)
+	pauseFn  func(ctx context.Context) (int64, error)
+	resumeFn func(ctx context.Context) error
+	seekFn   func(ctx context.Context, posMs int64) error
+}
+
+// NewLivePlaybackHandle builds a PlaybackHandle backed by live controller callbacks (e.g., Chrome CDP).
+func NewLivePlaybackHandle(
+	cancel context.CancelFunc,
+	done chan struct{},
+	initialVolume int,
+	initialPosMs int64,
+	setVolFn func(int),
+	pauseFn func(context.Context) (int64, error),
+	resumeFn func(context.Context) error,
+	seekFn func(context.Context, int64) error,
+) *PlaybackHandle {
+	h := &PlaybackHandle{
+		cancel:    cancel,
+		done:      done,
+		startedAt: time.Now(),
+		setVolFn:  setVolFn,
+		pauseFn:   pauseFn,
+		resumeFn:  resumeFn,
+		seekFn:    seekFn,
+	}
+	p := clampVolumePercent(initialVolume)
+	h.volBits.Store(math.Float32bits(float32(p) / 100.0))
+	if initialPosMs > 0 {
+		h.posMs.Store(initialPosMs)
+	}
+	return h
+}
+
+// SupportsLiveControl reports whether this handle supports instant in-place Pause, Resume, and Seek
+// without stopping and restarting the stream.
+func (h *PlaybackHandle) SupportsLiveControl() bool {
+	return h != nil && h.pauseFn != nil && h.resumeFn != nil && h.seekFn != nil
+}
+
+// Pause pauses live playback in place and returns the current playback position in milliseconds.
+func (h *PlaybackHandle) Pause(ctx context.Context) (int64, error) {
+	if h == nil || h.pauseFn == nil {
+		return 0, fmt.Errorf("live pause is not supported on this playback handle")
+	}
+	pos, err := h.pauseFn(ctx)
+	if err == nil && pos >= 0 {
+		h.posMs.Store(pos)
+	}
+	return pos, err
+}
+
+// Resume resumes live playback in place.
+func (h *PlaybackHandle) Resume(ctx context.Context) error {
+	if h == nil || h.resumeFn == nil {
+		return fmt.Errorf("live resume is not supported on this playback handle")
+	}
+	return h.resumeFn(ctx)
+}
+
+// Seek seeks live playback in place to posMs milliseconds.
+func (h *PlaybackHandle) Seek(ctx context.Context, posMs int64) error {
+	if h == nil || h.seekFn == nil {
+		return fmt.Errorf("live seek is not supported on this playback handle")
+	}
+	if posMs < 0 {
+		posMs = 0
+	}
+	if err := h.seekFn(ctx, posMs); err != nil {
+		return err
+	}
+	h.posMs.Store(posMs)
+	return nil
 }
 
 // SetVolume updates playback gain (0-100%) live in real time.
@@ -35,6 +110,9 @@ func (h *PlaybackHandle) SetVolume(percent int) {
 	}
 	p := clampVolumePercent(percent)
 	h.volBits.Store(math.Float32bits(float32(p) / 100.0))
+	if h.setVolFn != nil {
+		h.setVolFn(p)
+	}
 }
 
 // PositionMs returns the estimated elapsed playback position in milliseconds.
@@ -45,7 +123,7 @@ func (h *PlaybackHandle) PositionMs() int64 {
 	return h.posMs.Load()
 }
 
-// Stop terminates yt-dlp, ffmpeg, and pacat cleanly and waits for the stream goroutine to exit.
+// Stop terminates playback cleanly and waits for the stream goroutine to exit.
 func (h *PlaybackHandle) Stop() {
 	if h == nil {
 		return
@@ -71,11 +149,12 @@ func (h *PlaybackHandle) Done() <-chan struct{} {
 
 // PulsePlayer streams YouTube and SoundCloud audio into a guild's PulseAudio null sink.
 type PulsePlayer struct {
-	YtDlpBin    string
-	FFmpegBin   string
-	PacatBin    string
-	CookiesPath string
-	Log         *slog.Logger
+	YtDlpBin     string
+	FFmpegBin    string
+	PacatBin     string
+	CookiesPath  string
+	CookieLookup CookieLookup
+	Log          *slog.Logger
 }
 
 // NewPulsePlayer creates a PulsePlayer using yt-dlp, ffmpeg, and pacat from PATH.
@@ -203,12 +282,13 @@ func (p *PulsePlayer) StartWithOptions(
 
 	useDirect := opts.StreamURL != ""
 	var (
-		ytCmd    *exec.Cmd
-		ytOut    io.ReadCloser
-		ytStderr bytes.Buffer
-		ffCmd    *exec.Cmd
-		ffOut    io.ReadCloser
-		ffStderr bytes.Buffer
+		ytCmd        *exec.Cmd
+		ytOut        io.ReadCloser
+		ytStderr     bytes.Buffer
+		ytCookiesFin func()
+		ffCmd        *exec.Cmd
+		ffOut        io.ReadCloser
+		ffStderr     bytes.Buffer
 	)
 
 	if useDirect {
@@ -232,7 +312,7 @@ func (p *PulsePlayer) StartWithOptions(
 			return nil, fmt.Errorf("start ffmpeg: %w", err)
 		}
 	} else {
-		ytCmd, ytOut, ffCmd, ffOut, err = p.startPipeStage(opts, &ytStderr, &ffStderr)
+		ytCmd, ytOut, ffCmd, ffOut, ytCookiesFin, err = p.startPipeStage(ctx, opts, &ytStderr, &ffStderr)
 		if err != nil {
 			_ = paIn.Close()
 			killProcessGroup(paCmd)
@@ -245,6 +325,9 @@ func (p *PulsePlayer) StartWithOptions(
 	go func() {
 		defer close(handle.done)
 		defer cancel()
+		if ytCookiesFin != nil {
+			defer ytCookiesFin()
+		}
 
 		paWatcherDone := make(chan struct{})
 		paWatcherExited := make(chan struct{})
@@ -319,7 +402,7 @@ func (p *PulsePlayer) StartWithOptions(
 				ytStderr.Reset()
 				ffStderr.Reset()
 
-				fbYtCmd, fbYtOut, fbFfCmd, fbFfOut, err := p.startPipeStage(opts, &ytStderr, &ffStderr)
+				fbYtCmd, fbYtOut, fbFfCmd, fbFfOut, fbCookiesFin, err := p.startPipeStage(ctx, opts, &ytStderr, &ffStderr)
 				if err != nil {
 					stageErr = err
 				} else {
@@ -329,6 +412,9 @@ func (p *PulsePlayer) StartWithOptions(
 					_ = fbYtOut.Close()
 					ytErr = fbYtCmd.Wait()
 					stopFBWatch()
+					if fbCookiesFin != nil {
+						fbCookiesFin()
+					}
 				}
 			}
 		} else {
@@ -377,12 +463,33 @@ func (p *PulsePlayer) StartWithOptions(
 	return handle, nil
 }
 
+func (p *PulsePlayer) resolveCookiesFileForRun(ctx context.Context, opts StartOptions) (string, func()) {
+	if p != nil && p.CookieLookup != nil && len(opts.CookieUserIDs) > 0 {
+		isYT := opts.Source == SourceYouTube
+		if !isYT && opts.TrackURL != "" {
+			if src, _, _, err := ClassifyInput(opts.TrackURL); err == nil && src == SourceYouTube {
+				isYT = true
+			}
+		}
+		if isYT {
+			if _, cookies, _, err := p.CookieLookup.LoadUserYouTubeCookies(ctx, opts.CookieUserIDs...); err == nil && len(cookies) > 0 {
+				if tmpPath, cleanup, wErr := WriteTempNetscapeCookiesFile(cookies); wErr == nil && tmpPath != "" {
+					return tmpPath, cleanup
+				}
+			}
+		}
+	}
+	return p.cookiesPath(), func() {}
+}
+
 func (p *PulsePlayer) startPipeStage(
+	ctx context.Context,
 	opts StartOptions,
 	ytStderr *bytes.Buffer,
 	ffStderr *bytes.Buffer,
-) (*exec.Cmd, io.ReadCloser, *exec.Cmd, io.ReadCloser, error) {
-	ytCmd := exec.Command(p.ytDlpBin(), buildYtDlpStreamArgs(p.cookiesPath(), opts.TrackURL)...)
+) (*exec.Cmd, io.ReadCloser, *exec.Cmd, io.ReadCloser, func(), error) {
+	cookieFile, cleanupCookies := p.resolveCookiesFileForRun(ctx, opts)
+	ytCmd := exec.Command(p.ytDlpBin(), buildYtDlpStreamArgs(cookieFile, opts.TrackURL)...)
 	ytCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	ytCmd.Stderr = ytStderr
 
@@ -392,29 +499,33 @@ func (p *PulsePlayer) startPipeStage(
 
 	ytOut, err := ytCmd.StdoutPipe()
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("yt-dlp stdout pipe: %w", err)
+		cleanupCookies()
+		return nil, nil, nil, nil, nil, fmt.Errorf("yt-dlp stdout pipe: %w", err)
 	}
 	ffCmd.Stdin = ytOut
 
 	ffOut, err := ffCmd.StdoutPipe()
 	if err != nil {
 		_ = ytOut.Close()
-		return nil, nil, nil, nil, fmt.Errorf("ffmpeg stdout pipe: %w", err)
+		cleanupCookies()
+		return nil, nil, nil, nil, nil, fmt.Errorf("ffmpeg stdout pipe: %w", err)
 	}
 
 	if err := ffCmd.Start(); err != nil {
 		_ = ytOut.Close()
 		_ = ffOut.Close()
-		return nil, nil, nil, nil, fmt.Errorf("start ffmpeg: %w", err)
+		cleanupCookies()
+		return nil, nil, nil, nil, nil, fmt.Errorf("start ffmpeg: %w", err)
 	}
 	if err := ytCmd.Start(); err != nil {
 		killProcessGroup(ffCmd)
 		_ = ffCmd.Wait()
 		_ = ytOut.Close()
-		return nil, nil, nil, nil, fmt.Errorf("start yt-dlp: %w", err)
+		cleanupCookies()
+		return nil, nil, nil, nil, nil, fmt.Errorf("start yt-dlp: %w", err)
 	}
 
-	return ytCmd, ytOut, ffCmd, ffOut, nil
+	return ytCmd, ytOut, ffCmd, ffOut, cleanupCookies, nil
 }
 
 func watchAndKill(ctx context.Context, cmds ...*exec.Cmd) func() {
