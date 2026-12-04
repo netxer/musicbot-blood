@@ -1397,7 +1397,7 @@ func (b *Bot) handleQue(
 	song := e.SlashCommandInteractionData().String("song")
 	playNext := e.SlashCommandInteractionData().Bool("play_next")
 	queueTimeout := spotifyQueueTimeout
-	if media.IsPlaylistURL(song) {
+	if media.IsPlaylistURL(song) || media.IsYouTubeURL(song) {
 		queueTimeout = spotifyPlaylistQueueTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), queueTimeout)
@@ -1448,7 +1448,7 @@ func formatQueueAddMessage(res *QueueAddResult) string {
 		srcLabel += ", matched from YouTube"
 	}
 
-	if res.IsPlaylist && res.TrackCount > 1 {
+	if res.IsPlaylist && (res.TrackCount > 1 || res.SkippedCount > 0) {
 		truncNote := ""
 		if res.Truncated {
 			truncNote = fmt.Sprintf(" (capped at %d tracks)", media.DefaultMaxPlaylistTracks)
@@ -1456,10 +1456,14 @@ func formatQueueAddMessage(res *QueueAddResult) string {
 		if res.SkippedCount > 0 {
 			truncNote += fmt.Sprintf(" (%d skipped — no match)", res.SkippedCount)
 		}
+		moreNote := ""
+		if res.TrackCount > 1 {
+			moreNote = fmt.Sprintf(", with **%d** more queued", res.TrackCount-1)
+		}
 		if res.MatchedFromYouTube {
 			if res.StartedNow {
-				return fmt.Sprintf("Loaded **%d** tracks (matched from YouTube)%s! Now playing %s (%s), with **%d** more queued.",
-					res.TrackCount, truncNote, label, media.Source(res.Item.Source).Label(), res.TrackCount-1)
+				return fmt.Sprintf("Loaded **%d** tracks (matched from YouTube)%s! Now playing %s (%s)%s.",
+					res.TrackCount, truncNote, label, media.Source(res.Item.Source).Label(), moreNote)
 			}
 			if res.PlayNext {
 				return fmt.Sprintf("Queued **%d** tracks (matched from YouTube)%s to **play next** (starting with %s at **#1**).",
@@ -1469,8 +1473,8 @@ func formatQueueAddMessage(res *QueueAddResult) string {
 				res.TrackCount, truncNote, res.QueuePosition, label)
 		}
 		if res.StartedNow {
-			return fmt.Sprintf("Loaded **%d** tracks from %s playlist%s! Now playing %s, with **%d** more queued.",
-				res.TrackCount, srcLabel, truncNote, label, res.TrackCount-1)
+			return fmt.Sprintf("Loaded **%d** tracks from %s playlist%s! Now playing %s%s.",
+				res.TrackCount, srcLabel, truncNote, label, moreNote)
 		}
 		if res.PlayNext {
 			return fmt.Sprintf("Queued **%d** tracks from %s playlist%s to **play next** (starting with %s at **#1**).",

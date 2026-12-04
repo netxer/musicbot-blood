@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -175,6 +176,38 @@ func (r *YouTubeResolver) ResolveTrack(ctx context.Context, rawURL string) (*Res
 	return nil, fmt.Errorf("failed resolving YouTube track metadata for %s", canonical)
 }
 
+// ResolveVideoTracks resolves a single YouTube video URL, automatically expanding
+// multi-song uploads (full albums, mixes, compilations with chapters or timestamped
+// description tracklists) into individual track metadata entries.
+func (r *YouTubeResolver) ResolveVideoTracks(ctx context.Context, rawURL string, maxTracks int) ([]ResolvedTrack, bool, error) {
+	videoID, ok := ExtractYouTubeVideoID(rawURL)
+	if !ok {
+		return nil, false, fmt.Errorf("invalid YouTube video URL %q", rawURL)
+	}
+	if maxTracks <= 0 {
+		maxTracks = DefaultMaxPlaylistTracks
+	}
+	canonical := CanonicalYouTubeURL(videoID)
+
+	watchURL := r.baseURL() + "/watch?v=" + url.QueryEscape(videoID)
+	if body, status, err := r.fetchPage(ctx, watchURL); err == nil && status >= 200 && status < 400 {
+		if parentTrack, shortDesc, parseErr := parseYouTubeWatchDetails(body, videoID, canonical); parseErr == nil {
+			if tracks := extractMultiTrackEntries(body, shortDesc, parentTrack, maxTracks); len(tracks) >= 2 {
+				return tracks, true, nil
+			}
+			return []ResolvedTrack{*parentTrack}, false, nil
+		}
+	}
+
+	oembedURL := r.baseURL() + "/oembed?url=" + url.QueryEscape(canonical) + "&format=json"
+	if body, status, err := r.fetchPage(ctx, oembedURL); err == nil && status == http.StatusOK {
+		if parsed, parseErr := parseYouTubeOEmbed(body, canonical); parseErr == nil {
+			return []ResolvedTrack{*parsed}, false, nil
+		}
+	}
+
+	return nil, false, fmt.Errorf("failed resolving YouTube track metadata for %s", canonical)
+}
 // ResolvePlaylist expands a YouTube playlist URL up to maxPlaylist tracks without yt-dlp.
 func (r *YouTubeResolver) ResolvePlaylist(ctx context.Context, rawURL string, maxPlaylist int) ([]ResolvedTrack, error) {
 	listID, ok := ExtractYouTubePlaylistID(rawURL)
@@ -420,29 +453,35 @@ type ytPlayerResponse struct {
 		Reason string `json:"reason"`
 	} `json:"playabilityStatus"`
 	VideoDetails struct {
-		VideoID       string `json:"videoId"`
-		Title         string `json:"title"`
-		Author        string `json:"author"`
-		LengthSeconds string `json:"lengthSeconds"`
-		Thumbnail     struct {
+		VideoID          string `json:"videoId"`
+		Title            string `json:"title"`
+		Author           string `json:"author"`
+		LengthSeconds    string `json:"lengthSeconds"`
+		ShortDescription string `json:"shortDescription"`
+		Thumbnail        struct {
 			Thumbnails []ytDlpThumbnail `json:"thumbnails"`
 		} `json:"thumbnail"`
 	} `json:"videoDetails"`
 }
 
 func parseYouTubeWatchHTML(htmlBody []byte, videoID, canonicalURL string) (*ResolvedTrack, error) {
+	track, _, err := parseYouTubeWatchDetails(htmlBody, videoID, canonicalURL)
+	return track, err
+}
+
+func parseYouTubeWatchDetails(htmlBody []byte, videoID, canonicalURL string) (*ResolvedTrack, string, error) {
 	rawJSON, ok := extractAssignedJSON(string(htmlBody), "ytInitialPlayerResponse")
 	if !ok {
-		return nil, fmt.Errorf("ytInitialPlayerResponse not found")
+		return nil, "", fmt.Errorf("ytInitialPlayerResponse not found")
 	}
 	var resp ytPlayerResponse
 	if err := json.Unmarshal([]byte(rawJSON), &resp); err != nil {
-		return nil, fmt.Errorf("parse ytInitialPlayerResponse: %w", err)
+		return nil, "", fmt.Errorf("parse ytInitialPlayerResponse: %w", err)
 	}
 
 	title := strings.TrimSpace(resp.VideoDetails.Title)
 	if title == "" {
-		return nil, fmt.Errorf("video title missing in ytInitialPlayerResponse")
+		return nil, "", fmt.Errorf("video title missing in ytInitialPlayerResponse")
 	}
 	var durMs int64
 	if secs, err := strconv.ParseInt(strings.TrimSpace(resp.VideoDetails.LengthSeconds), 10, 64); err == nil && secs > 0 {
@@ -461,7 +500,7 @@ func parseYouTubeWatchHTML(htmlBody []byte, videoID, canonicalURL string) (*Reso
 		Artist:       strings.TrimSpace(resp.VideoDetails.Author),
 		DurationMs:   durMs,
 		ThumbnailURL: pickThumbnail("", resp.VideoDetails.Thumbnail.Thumbnails),
-	}, nil
+	}, resp.VideoDetails.ShortDescription, nil
 }
 
 type ytOEmbedResponse struct {
@@ -626,6 +665,367 @@ func parseYouTubeLengthMs(lengthSeconds, lengthText string) int64 {
 		totalSec = totalSec*60 + v
 	}
 	return totalSec * 1000
+}
+
+type ytChapterEntry struct {
+	StartMs int64
+	Title   string
+}
+
+type ytChapterRenderer struct {
+	Title                ytTextField `json:"title"`
+	TimeRangeStartMillis any         `json:"timeRangeStartMillis"`
+}
+
+var (
+	ytTrackNumStrongRe  = regexp.MustCompile(`(?i)^\s*(?:(?:track\s*)?#?\d{1,3}\s*[.)\]:]\s+|\[\d{1,3}\]\s+)`)
+	ytTrackNumDashRe    = regexp.MustCompile(`^\s*(\d{1,2})\s*[-–—]\s+(.+)$`)
+	ytDescStartTSRe     = regexp.MustCompile(`^\s*(?:\d{1,3}\s*[.)\]:]\s*)?[\[\(]?((?:\d+:)?\d{1,2}:\d{2})[\]\)]?(?:\s*[-–—:|]\s*|\s+)(.+?)\s*$`)
+	ytDescEndTSRe       = regexp.MustCompile(`^\s*(.+?)\s+[\[\(]?((?:\d+:)?\d{1,2}:\d{2})[\]\)]?\s*$`)
+	ytVerseStructureRe  = regexp.MustCompile(`^(?:verse|chorus|pre-chorus|post-chorus|bridge|hook|drop)\s*\d*$`)
+	ytBookendLabelSet   = map[string]struct{}{
+		"intro":              {},
+		"outro":              {},
+		"credits":            {},
+		"end credits":        {},
+		"subscribe":          {},
+		"thanks for watching": {},
+		"end screen":         {},
+	}
+	ytStructureLabelSet = map[string]struct{}{
+		"intro":               {},
+		"outro":               {},
+		"verse":               {},
+		"chorus":              {},
+		"pre-chorus":          {},
+		"prechorus":           {},
+		"post-chorus":         {},
+		"postchorus":          {},
+		"bridge":              {},
+		"hook":                {},
+		"breakdown":           {},
+		"solo":                {},
+		"guitar solo":         {},
+		"drum solo":           {},
+		"drop":                {},
+		"build up":            {},
+		"buildup":             {},
+		"credits":             {},
+		"end credits":         {},
+		"subscribe":           {},
+		"sponsor":             {},
+		"thanks for watching": {},
+		"end screen":          {},
+	}
+)
+
+func extractMultiTrackEntries(htmlBody []byte, shortDesc string, parent *ResolvedTrack, maxTracks int) []ResolvedTrack {
+	if parent == nil {
+		return nil
+	}
+	entries := parseYouTubeChaptersHTML(htmlBody)
+	if len(entries) < 2 {
+		entries = parseDescriptionTracklist(shortDesc)
+	}
+	if len(entries) < 2 {
+		return nil
+	}
+	return buildMultiTrackList(entries, parent, maxTracks)
+}
+
+func parseYouTubeChaptersHTML(htmlBody []byte) []ytChapterEntry {
+	rawJSON, ok := extractAssignedJSON(string(htmlBody), "ytInitialData")
+	if !ok {
+		return nil
+	}
+	var root any
+	if err := json.Unmarshal([]byte(rawJSON), &root); err != nil {
+		return nil
+	}
+
+	byStart := make(map[int64]string)
+	walkJSONForKey(root, "chapterRenderer", func(val any) bool {
+		b, err := json.Marshal(val)
+		if err != nil {
+			return false
+		}
+		var cr ytChapterRenderer
+		if err := json.Unmarshal(b, &cr); err != nil {
+			return false
+		}
+		startMs, ok := parseJSONMillis(cr.TimeRangeStartMillis)
+		if !ok || startMs < 0 {
+			return false
+		}
+		title := collapseWhitespace(cr.Title.String())
+		if title == "" {
+			return false
+		}
+		if _, exists := byStart[startMs]; !exists {
+			byStart[startMs] = title
+		}
+		return false
+	})
+
+	if len(byStart) < 2 {
+		return nil
+	}
+	out := make([]ytChapterEntry, 0, len(byStart))
+	for startMs, title := range byStart {
+		out = append(out, ytChapterEntry{StartMs: startMs, Title: title})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].StartMs < out[j].StartMs
+	})
+	return out
+}
+
+func parseJSONMillis(v any) (int64, bool) {
+	switch t := v.(type) {
+	case float64:
+		return int64(t), true
+	case int64:
+		return t, true
+	case string:
+		ms, err := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return ms, true
+	default:
+		return 0, false
+	}
+}
+
+func parseDescriptionTracklist(desc string) []ytChapterEntry {
+	if strings.TrimSpace(desc) == "" {
+		return nil
+	}
+	lines := strings.Split(desc, "\n")
+	var entries []ytChapterEntry
+	var prevStartMs int64 = -1
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		var tsStr, label string
+		if m := ytDescStartTSRe.FindStringSubmatch(line); len(m) == 3 {
+			tsStr, label = m[1], m[2]
+		} else if m := ytDescEndTSRe.FindStringSubmatch(line); len(m) == 3 {
+			label, tsStr = m[1], m[2]
+		} else {
+			continue
+		}
+		if strings.Contains(strings.ToLower(label), "http://") || strings.Contains(strings.ToLower(label), "https://") {
+			continue
+		}
+		startMs, ok := parseTimestampToMs(tsStr)
+		if !ok || startMs < prevStartMs {
+			continue
+		}
+		if startMs == prevStartMs && prevStartMs >= 0 {
+			continue
+		}
+		label = collapseWhitespace(label)
+		if label == "" {
+			continue
+		}
+		prevStartMs = startMs
+		entries = append(entries, ytChapterEntry{
+			StartMs: startMs,
+			Title:   label,
+		})
+	}
+	if len(entries) < 2 {
+		return nil
+	}
+	return entries
+}
+
+func parseTimestampToMs(ts string) (int64, bool) {
+	parts := strings.Split(strings.TrimSpace(ts), ":")
+	if len(parts) < 2 || len(parts) > 3 {
+		return 0, false
+	}
+	vals := make([]int64, len(parts))
+	for i, p := range parts {
+		v, err := strconv.ParseInt(strings.TrimSpace(p), 10, 64)
+		if err != nil || v < 0 {
+			return 0, false
+		}
+		vals[i] = v
+	}
+	if len(vals) == 2 {
+		if vals[1] >= 60 {
+			return 0, false
+		}
+		return (vals[0]*60 + vals[1]) * 1000, true
+	}
+	if vals[1] >= 60 || vals[2] >= 60 {
+		return 0, false
+	}
+	return (vals[0]*3600 + vals[1]*60 + vals[2]) * 1000, true
+}
+
+func buildMultiTrackList(rawEntries []ytChapterEntry, parent *ResolvedTrack, maxTracks int) []ResolvedTrack {
+	if len(rawEntries) < 2 || parent == nil {
+		return nil
+	}
+	if maxTracks <= 0 {
+		maxTracks = DefaultMaxPlaylistTracks
+	}
+
+	type timedEntry struct {
+		title      string
+		durationMs int64
+	}
+
+	stripDashPrefix := countDashTrackNumbers(rawEntries) >= 2
+
+	timed := make([]timedEntry, 0, len(rawEntries))
+	structureMatches := 0
+	for i, e := range rawEntries {
+		var durMs int64
+		if i+1 < len(rawEntries) {
+			if d := rawEntries[i+1].StartMs - e.StartMs; d > 0 {
+				durMs = d
+			}
+		} else if parent.DurationMs > e.StartMs {
+			durMs = parent.DurationMs - e.StartMs
+		}
+
+		cleaned := stripChapterTrackNumber(e.Title, stripDashPrefix)
+		if cleaned == "" {
+			continue
+		}
+		normLabel := normalizeStructureLabel(cleaned)
+		if isSongStructureLabel(normLabel) {
+			structureMatches++
+		}
+		if durMs > 0 && durMs < 20_000 && isBookendLabel(normLabel) {
+			continue
+		}
+		timed = append(timed, timedEntry{title: cleaned, durationMs: durMs})
+	}
+
+	if len(timed) < 2 {
+		return nil
+	}
+	if structureMatches >= 2 || float64(structureMatches)/float64(len(timed)) >= 0.40 {
+		return nil
+	}
+
+	const (
+		minMultiSongVideoMs = 6 * 60 * 1000
+		minTrackDurationMs  = 45 * 1000
+	)
+	if parent.DurationMs > 0 && parent.DurationMs < minMultiSongVideoMs && !looksLikeMultiSongTitle(parent.Title) {
+		return nil
+	}
+
+	qualifying := 0
+	for _, t := range timed {
+		if t.durationMs == 0 || t.durationMs >= minTrackDurationMs {
+			qualifying++
+		}
+	}
+	if qualifying < 2 {
+		return nil
+	}
+
+	_, defaultArtist, _, _ := CleanYouTubeMetadata(parent.Title, parent.Artist)
+	if defaultArtist == "" {
+		defaultArtist = strings.TrimSpace(parent.Artist)
+	}
+
+	capCount := min(len(timed), maxTracks)
+	out := make([]ResolvedTrack, 0, capCount)
+	for i := 0; i < capCount; i++ {
+		t := timed[i]
+		title := t.title
+		artist := defaultArtist
+		if left, right, ok := splitArtistSongTitle(t.title); ok {
+			artist = left
+			title = right
+		}
+		out = append(out, ResolvedTrack{
+			Source:       SourceYouTube,
+			URL:          parent.URL,
+			Title:        title,
+			Artist:       artist,
+			DurationMs:   t.durationMs,
+			ThumbnailURL: parent.ThumbnailURL,
+		})
+	}
+	if len(out) < 2 {
+		return nil
+	}
+	return out
+}
+
+func countDashTrackNumbers(entries []ytChapterEntry) int {
+	n := 0
+	for _, e := range entries {
+		if ytTrackNumDashRe.MatchString(e.Title) {
+			n++
+		}
+	}
+	return n
+}
+
+func stripChapterTrackNumber(title string, stripDashPrefix bool) string {
+	s := collapseWhitespace(title)
+	if loc := ytTrackNumStrongRe.FindStringIndex(s); loc != nil && loc[0] == 0 {
+		s = collapseWhitespace(s[loc[1]:])
+	}
+	if m := ytTrackNumDashRe.FindStringSubmatch(s); len(m) == 3 {
+		numStr, rest := m[1], m[2]
+		isZeroPadded := len(numStr) >= 2 && numStr[0] == '0'
+		if isZeroPadded || stripDashPrefix {
+			s = collapseWhitespace(rest)
+		}
+	}
+	return s
+}
+
+func normalizeStructureLabel(s string) string {
+	lower := strings.ToLower(collapseWhitespace(s))
+	return strings.Trim(lower, ":-.!?()[] ")
+}
+
+func isSongStructureLabel(norm string) bool {
+	if _, ok := ytStructureLabelSet[norm]; ok {
+		return true
+	}
+	return ytVerseStructureRe.MatchString(norm)
+}
+
+func isBookendLabel(norm string) bool {
+	_, ok := ytBookendLabelSet[norm]
+	return ok
+}
+
+func looksLikeMultiSongTitle(title string) bool {
+	lower := strings.ToLower(collapseWhitespace(title))
+	for _, phrase := range []string{
+		"full album", "greatest hits", "best of", "double cd", "live set", "dj set",
+		"compilation", "megamix", "soundtrack", "discography", "non-stop", "nonstop",
+		"playlist", "album",
+	} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	for _, tok := range strings.FieldsFunc(lower, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
+		switch tok {
+		case "mix", "ep", "ost":
+			return true
+		}
+	}
+	return false
 }
 
 // extractAssignedJSON locates a JS object assignment like `var ytInitialData = {...};`

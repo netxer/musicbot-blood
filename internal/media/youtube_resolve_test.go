@@ -209,3 +209,105 @@ func TestCleanYouTubeMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestYouTubeResolver_ResolveVideoTracks_MultiSongAndFilters(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/watch":
+			switch r.URL.Query().Get("v") {
+			case "OB6X1AZgyWo":
+				// Full album modeled on OB6X1AZgyWo with duplicated chapterRenderer entries across panels.
+				_, _ = w.Write([]byte(`<html><script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"OB6X1AZgyWo","title":"Infected Mushroom - Converting Vegetarians [Full Album] *Official Version*","author":"Psychedelic Universe","lengthSeconds":"9194","thumbnail":{"thumbnails":[{"url":"https://img/im.jpg","width":480,"height":360}]}}};</script><script>var ytInitialData = {"panels":[{"chapterRenderer":{"title":{"simpleText":"1. Infected Mushroom - Albibeno"},"timeRangeStartMillis":0}},{"chapterRenderer":{"title":{"simpleText":"2. Infected Mushroom - Hush Mail"},"timeRangeStartMillis":421000}},{"chapterRenderer":{"title":{"simpleText":"1. Infected Mushroom - Converting Vegetarians"},"timeRangeStartMillis":4559000}},{"chapterRenderer":{"title":{"simpleText":"13. Infected Mushroom - Elevation"},"timeRangeStartMillis":8877000}}],"dup":[{"chapterRenderer":{"title":{"simpleText":"1. Infected Mushroom - Albibeno"},"timeRangeStartMillis":"0"}}]};</script></html>`))
+			case "albumNoArt1":
+				// Full album where chapters only list song names; artist inferred from video title.
+				_, _ = w.Write([]byte(`<html><script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"albumNoArt1","title":"Pink Floyd - The Dark Side of the Moon [Full Album]","author":"Classic Rock Archives","lengthSeconds":"2580"}};</script><script>var ytInitialData = {"chapters":[{"chapterRenderer":{"title":{"simpleText":"1. Speak to Me / Breathe"},"timeRangeStartMillis":0}},{"chapterRenderer":{"title":{"simpleText":"2. On the Run"},"timeRangeStartMillis":240000}},{"chapterRenderer":{"title":{"simpleText":"3. Time"},"timeRangeStartMillis":460000}}]};</script></html>`))
+			case "descOnly123":
+				// No chapterRenderer; description tracklist fallback (start and end timestamp formats).
+				_, _ = w.Write([]byte(`<html><script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"descOnly123","title":"Best Synthwave Compilation","author":"Synth Channel","lengthSeconds":"900","shortDescription":"Tracklist:\n0:00 Kavinsky - Nightcall\n1. Timecop1983 - On the Run 4:15\n08:30 The Midnight - Sunset"}};</script><script>var ytInitialData = {};</script></html>`))
+			case "singleSong1":
+				// Single 3.5-minute song with song-structure chapters -> must NOT expand.
+				_, _ = w.Write([]byte(`<html><script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"singleSong1","title":"Cool Artist - Cool Track (Official Video)","author":"Cool Artist","lengthSeconds":"210"}};</script><script>var ytInitialData = {"chapters":[{"chapterRenderer":{"title":{"simpleText":"0:00 Intro"},"timeRangeStartMillis":0}},{"chapterRenderer":{"title":{"simpleText":"Verse 1"},"timeRangeStartMillis":30000}},{"chapterRenderer":{"title":{"simpleText":"Chorus"},"timeRangeStartMillis":70000}},{"chapterRenderer":{"title":{"simpleText":"Outro"},"timeRangeStartMillis":165000}}]};</script></html>`))
+			case "oembedOnly1":
+				http.Error(w, "blocked", http.StatusTooManyRequests)
+			default:
+				http.NotFound(w, r)
+			}
+		case "/oembed":
+			if r.URL.Query().Get("url") == "https://www.youtube.com/watch?v=oembedOnly1" {
+				_, _ = w.Write([]byte(`{"title":"Fallback OEmbed Track","author_name":"Fallback Artist","thumbnail_url":"https://img/fb.jpg"}`))
+				return
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	yr := NewYouTubeResolver()
+	yr.HTTPClient = srv.Client()
+	yr.BaseURL = srv.URL
+	ctx := context.Background()
+
+	// 1. Full album with chapters + deduplication + CD track number reset.
+	tracks, multi, err := yr.ResolveVideoTracks(ctx, "https://www.youtube.com/watch?v=OB6X1AZgyWo", 50)
+	if err != nil {
+		t.Fatalf("ResolveVideoTracks(OB6X1AZgyWo) error: %v", err)
+	}
+	if !multi || len(tracks) != 4 {
+		t.Fatalf("expected 4 deduplicated multi tracks, got multi=%v len=%d (%+v)", multi, len(tracks), tracks)
+	}
+	if tracks[0].Title != "Albibeno" || tracks[0].Artist != "Infected Mushroom" || tracks[0].DurationMs != 421000 {
+		t.Fatalf("unexpected track 0: %+v", tracks[0])
+	}
+	if tracks[2].Title != "Converting Vegetarians" || tracks[2].Artist != "Infected Mushroom" {
+		t.Fatalf("unexpected track 2: %+v", tracks[2])
+	}
+	if tracks[3].Title != "Elevation" || tracks[3].DurationMs != (9194*1000-8877000) {
+		t.Fatalf("unexpected track 3: %+v", tracks[3])
+	}
+
+	// 2. Song-only chapters inherit artist from video title instead of uploader channel.
+	tracks, multi, err = yr.ResolveVideoTracks(ctx, "https://www.youtube.com/watch?v=albumNoArt1", 50)
+	if err != nil || !multi || len(tracks) != 3 {
+		t.Fatalf("ResolveVideoTracks(albumNoArt1) = (%d, %v, %v)", len(tracks), multi, err)
+	}
+	if tracks[2].Title != "Time" || tracks[2].Artist != "Pink Floyd" {
+		t.Fatalf("expected artist Pink Floyd for chapter 'Time', got %+v", tracks[2])
+	}
+
+	// 3. Description tracklist fallback when chapterRenderer is absent.
+	tracks, multi, err = yr.ResolveVideoTracks(ctx, "https://www.youtube.com/watch?v=descOnly123", 50)
+	if err != nil || !multi || len(tracks) != 3 {
+		t.Fatalf("ResolveVideoTracks(descOnly123) = (%d, %v, %v)", len(tracks), multi, err)
+	}
+	if tracks[0].Artist != "Kavinsky" || tracks[0].Title != "Nightcall" || tracks[0].DurationMs != 255000 {
+		t.Fatalf("unexpected desc track 0: %+v", tracks[0])
+	}
+	if tracks[1].Artist != "Timecop1983" || tracks[1].Title != "On the Run" || tracks[1].DurationMs != 255000 {
+		t.Fatalf("unexpected desc track 1: %+v", tracks[1])
+	}
+	if tracks[2].Artist != "The Midnight" || tracks[2].Title != "Sunset" || tracks[2].DurationMs != 390000 {
+		t.Fatalf("unexpected desc track 2: %+v", tracks[2])
+	}
+
+	// 4. Single song with Intro/Verse/Chorus/Outro chapters stays 1 track.
+	tracks, multi, err = yr.ResolveVideoTracks(ctx, "https://www.youtube.com/watch?v=singleSong1", 50)
+	if err != nil || multi || len(tracks) != 1 {
+		t.Fatalf("expected single track for song-structure chapters, got multi=%v len=%d err=%v", multi, len(tracks), err)
+	}
+
+	// 5. Watch failure falls back cleanly to oEmbed single track.
+	tracks, multi, err = yr.ResolveVideoTracks(ctx, "https://www.youtube.com/watch?v=oembedOnly1", 50)
+	if err != nil || multi || len(tracks) != 1 || tracks[0].Title != "Fallback OEmbed Track" {
+		t.Fatalf("expected oEmbed fallback single track, got multi=%v len=%d (%+v) err=%v", multi, len(tracks), tracks, err)
+	}
+
+	// 6. Track number stripping preserves band name "311 - Amber" when not repeated dash-number pattern.
+	if got := stripChapterTrackNumber("311 - Amber", false); got != "311 - Amber" {
+		t.Fatalf("stripChapterTrackNumber(\"311 - Amber\", false) = %q, want \"311 - Amber\"", got)
+	}
+	if got := stripChapterTrackNumber("01 - First Track", false); got != "First Track" {
+		t.Fatalf("stripChapterTrackNumber(\"01 - First Track\", false) = %q, want \"First Track\"", got)
+	}
+}

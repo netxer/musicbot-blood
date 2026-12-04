@@ -1801,3 +1801,85 @@ func TestQueueCoordinator_LegacyYouTubeHandling(t *testing.T) {
 		t.Fatalf("MediaPlayer must not be invoked for YouTube URL, got %d", player.startCount())
 	}
 }
+
+func TestQueueCoordinator_YouTubeMultiSongVideoExpansion(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "yt_multi_video.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	sp := &queueFakeSpotify{
+		fakeSession: fakeSession{status: &spotify.Status{Connected: true, Stopped: true}},
+		sinkName:    "mb_yt_multi",
+		searchTrackFn: func(_ context.Context, title, artist string, _ int64) (*spotify.QueueResult, error) {
+			switch title {
+			case "Albibeno":
+				return &spotify.QueueResult{
+					URI:        "spotify:track:albibeno",
+					Title:      "Albibeno",
+					Artists:    []string{artist},
+					DurationMs: 421000,
+				}, nil
+			case "Elevation":
+				return &spotify.QueueResult{
+					URI:        "spotify:track:elevation",
+					Title:      "Elevation",
+					Artists:    []string{artist},
+					DurationMs: 317000,
+				}, nil
+			default:
+				return nil, spotify.ErrNoMatch
+			}
+		},
+	}
+	res := &fakeMediaResolver{
+		ytMeta: map[string][]media.ResolvedTrack{
+			"https://www.youtube.com/watch?v=OB6X1AZgyWo": {
+				{Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=OB6X1AZgyWo", Title: "Albibeno", Artist: "Infected Mushroom", DurationMs: 421000},
+				{Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=OB6X1AZgyWo", Title: "Hush Mail", Artist: "Infected Mushroom", DurationMs: 418000},
+				{Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=OB6X1AZgyWo", Title: "Elevation", Artist: "Infected Mushroom", DurationMs: 317000},
+			},
+		},
+		scSearch: map[string]*media.ResolvedTrack{
+			"Hush Mail Infected Mushroom": {
+				Source:     media.SourceSoundCloud,
+				URL:        "https://soundcloud.com/infectedmushroom/hush-mail",
+				Title:      "Hush Mail",
+				Artist:     "Infected Mushroom",
+				DurationMs: 418000,
+			},
+		},
+	}
+	player := &fakeExtPlayer{}
+	qc := newQueueCoordinator("g-yt-multi", 80, st, sp, res, player, slog.New(slog.DiscardHandler))
+	qc.tailDrainWait = 0
+	defer qc.Close()
+
+	addRes, err := qc.Enqueue(context.Background(), "https://www.youtube.com/watch?v=OB6X1AZgyWo", "u1", false)
+	if err != nil {
+		t.Fatalf("Enqueue multi-song YouTube video: %v", err)
+	}
+	if !addRes.MatchedFromYouTube || !addRes.IsPlaylist || addRes.TrackCount != 3 || !addRes.StartedNow {
+		t.Fatalf("unexpected multi-song QueueAddResult: %+v", addRes)
+	}
+	if addRes.Item.URL != "spotify:track:albibeno" {
+		t.Fatalf("expected first track to start on Spotify, got %+v", addRes.Item)
+	}
+
+	upcoming, err := st.ListQueue(context.Background(), "g-yt-multi")
+	if err != nil {
+		t.Fatalf("ListQueue: %v", err)
+	}
+	if len(upcoming) != 2 {
+		t.Fatalf("len(upcoming) = %d, want 2: %+v", len(upcoming), upcoming)
+	}
+	if upcoming[0].URL != "https://soundcloud.com/infectedmushroom/hush-mail" || upcoming[1].URL != "spotify:track:elevation" {
+		t.Fatalf("unexpected queued order: %+v", upcoming)
+	}
+
+	msg := formatQueueAddMessage(addRes)
+	if !strings.Contains(msg, "Loaded **3** tracks (matched from YouTube)") || !strings.Contains(msg, "with **2** more queued") {
+		t.Fatalf("formatQueueAddMessage = %q", msg)
+	}
+}

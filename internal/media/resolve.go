@@ -159,6 +159,11 @@ func isSCSearchTarget(s string) bool {
 	return strings.HasPrefix(lower, "scsearch:") || strings.HasPrefix(lower, "scsearch1:")
 }
 
+// IsYouTubeURL reports whether raw is a YouTube video or playlist URL.
+func IsYouTubeURL(raw string) bool {
+	return isYouTubeURL(raw)
+}
+
 func isYouTubeURL(raw string) bool {
 	cleaned := trimAngleBrackets(strings.TrimSpace(raw))
 	if cleaned == "" {
@@ -273,11 +278,11 @@ func (r *Resolver) ResolveYouTubeMetadata(ctx context.Context, rawURL string, ma
 		}
 		return tracks, true, nil
 	}
-	track, err := yr.ResolveTrack(ctx, cleaned)
+	track, multi, err := yr.ResolveVideoTracks(ctx, cleaned, maxPlaylist)
 	if err != nil {
 		return nil, false, err
 	}
-	return []ResolvedTrack{*track}, false, nil
+	return track, multi, nil
 }
 
 // ResolveSoundCloudSearch searches SoundCloud for query via yt-dlp (scsearch1:) and returns the top track.
