@@ -222,7 +222,7 @@ func (t *songBenchmarkTracker) OnState(st *spotify.Status) {
 		t.mu.Unlock()
 		return
 	}
-	// Do not let Spotify state notifications clobber an active YouTube/SoundCloud benchmark.
+	// Do not let Spotify state notifications clobber an active SoundCloud benchmark.
 	if t.current != nil && t.current.isExternal {
 		t.mu.Unlock()
 		return
@@ -291,7 +291,7 @@ func (t *songBenchmarkTracker) OnPositionTick(tick spotify.PositionTick) {
 	advanceProgressLocked(t.current, now, tick.PositionMs, isPlaying, tick.Paused)
 }
 
-// OnExternalStart begins benchmarking a YouTube or SoundCloud track.
+// OnExternalStart begins benchmarking a SoundCloud track.
 // Any active Spotify or prior external track benchmark is flushed cleanly first.
 func (t *songBenchmarkTracker) OnExternalStart(item state.QueueItem, startPosMs int64, paused bool) {
 	if item.URL == "" {
@@ -326,7 +326,7 @@ func (t *songBenchmarkTracker) OnExternalStart(item state.QueueItem, startPosMs 
 	}
 }
 
-// OnExternalProgress records a periodic position heartbeat for the active YouTube/SoundCloud track.
+// OnExternalProgress records a periodic position heartbeat for the active SoundCloud track.
 func (t *songBenchmarkTracker) OnExternalProgress(trackURL string, posMs int64) {
 	if trackURL == "" {
 		return
@@ -347,7 +347,7 @@ func (t *songBenchmarkTracker) OnExternalProgress(trackURL string, posMs int64) 
 	advanceProgressLocked(t.current, now, posMs, true, false)
 }
 
-// OnExternalPause records a pause on the active YouTube/SoundCloud track so paused wall time
+// OnExternalPause records a pause on the active SoundCloud track so paused wall time
 // is excluded from playback drift.
 func (t *songBenchmarkTracker) OnExternalPause(trackURL string, posMs int64) {
 	if trackURL == "" {
@@ -366,7 +366,7 @@ func (t *songBenchmarkTracker) OnExternalPause(trackURL string, posMs int64) {
 	advanceProgressLocked(t.current, now, posMs, false, true)
 }
 
-// OnExternalResume records resuming a paused YouTube/SoundCloud track without starting a duplicate row.
+// OnExternalResume records resuming a paused SoundCloud track without starting a duplicate row.
 func (t *songBenchmarkTracker) OnExternalResume(trackURL string, posMs int64) {
 	if trackURL == "" {
 		return
@@ -384,7 +384,7 @@ func (t *songBenchmarkTracker) OnExternalResume(trackURL string, posMs int64) {
 	advanceProgressLocked(t.current, now, posMs, true, false)
 }
 
-// OnExternalSeek records a user seek on the active YouTube/SoundCloud track without injecting fake drift
+// OnExternalSeek records a user seek on the active SoundCloud track without injecting fake drift
 // or creating a duplicate benchmark row.
 func (t *songBenchmarkTracker) OnExternalSeek(trackURL string, prevPosMs, newPosMs int64, isPlaying bool) {
 	if trackURL == "" {
@@ -465,7 +465,7 @@ func (t *songBenchmarkTracker) OnExternalDraining(trackURL string, eofPosMs int6
 	cur.lastWallAt = time.Time{}
 }
 
-// OnExternalEnd finalizes and persists the active YouTube/SoundCloud benchmark row.
+// OnExternalEnd finalizes and persists the active SoundCloud benchmark row.
 func (t *songBenchmarkTracker) OnExternalEnd(trackURL string, finalPosMs int64, reason string) {
 	if trackURL == "" {
 		return

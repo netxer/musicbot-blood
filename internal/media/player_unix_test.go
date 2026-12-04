@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -41,8 +42,9 @@ func TestPulsePlayerDirectStreamSuccessAndPositionOffset(t *testing.T) {
 	)
 	handle, err := player.StartWithOptions(context.Background(), StartOptions{
 		SinkName:          "test_sink",
-		TrackURL:          "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-		StreamURL:         "https://rr1.googlevideo.com/videoplayback?itag=251",
+		Source:            SourceSoundCloud,
+		TrackURL:          "https://soundcloud.com/artist/track-one",
+		StreamURL:         "https://cf-media.sndcdn.com/track-one.mp3",
 		HTTPHeaders:       map[string]string{"User-Agent": "TestUA"},
 		StartPosMs:        12000,
 		InitialVolume:     100,
@@ -107,8 +109,9 @@ esac
 	)
 	handle, err := player.StartWithOptions(context.Background(), StartOptions{
 		SinkName:          "test_sink",
-		TrackURL:          "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-		StreamURL:         "https://expired.googlevideo.com/videoplayback",
+		Source:            SourceSoundCloud,
+		TrackURL:          "https://soundcloud.com/artist/track-two",
+		StreamURL:         "https://cf-media.sndcdn.com/expired.mp3",
 		StartPosMs:        5000,
 		InitialVolume:     50,
 		NormalizeLoudness: true,
@@ -147,8 +150,9 @@ func TestPulsePlayerStopSuppressesOnFinish(t *testing.T) {
 	var finished atomic.Bool
 	handle, err := player.StartWithOptions(context.Background(), StartOptions{
 		SinkName:      "test_sink",
-		TrackURL:      "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-		StreamURL:     "https://rr1.googlevideo.com/videoplayback",
+		Source:        SourceSoundCloud,
+		TrackURL:      "https://soundcloud.com/artist/track-three",
+		StreamURL:     "https://cf-media.sndcdn.com/track-three.mp3",
 		StartPosMs:    1000,
 		InitialVolume: 100,
 	}, func(bool, error) {
@@ -161,5 +165,22 @@ func TestPulsePlayerStopSuppressesOnFinish(t *testing.T) {
 	handle.Stop()
 	if finished.Load() {
 		t.Fatalf("onFinish should not be called after Stop()")
+	}
+}
+
+func TestPulsePlayerUnixRejectsYouTubeBeforeStartingProcesses(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "pacat-called")
+	player := &PulsePlayer{
+		PacatBin: writeUnixScript(t, "pacat", fmt.Sprintf("touch %q; cat >/dev/null", marker)),
+	}
+	if _, err := player.StartWithOptions(context.Background(), StartOptions{
+		SinkName: "test_sink",
+		Source:   SourceYouTube,
+		TrackURL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+	}, nil); err == nil || !strings.Contains(err.Error(), "YouTube audio streaming is disabled") {
+		t.Fatalf("expected YouTube disabled error, got: %v", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("pacat should not be spawned when YouTube is rejected")
 	}
 }

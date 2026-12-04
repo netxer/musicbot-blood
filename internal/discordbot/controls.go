@@ -533,8 +533,6 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 		}
 	}
 
-	ytLinkText := b.youtubeLinkStatusText(ctx, userID)
-
 	var inviteURL string
 	if b.cfg == nil || len(b.cfg.GuildIDs) == 0 {
 		inviteURL = b.InviteURL()
@@ -545,7 +543,6 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 		idleFields := []discord.EmbedField{
 			{Name: "Server Session", Value: "Idle — run `/join` or `/rejoin` in a voice channel", Inline: &inlineTrue},
 			{Name: "Your Spotify", Value: linkText, Inline: &inlineTrue},
-			{Name: "Your YouTube", Value: ytLinkText, Inline: &inlineTrue},
 		}
 		if lpStore, ok := b.store.(LastPlaybackStore); ok && lpStore != nil {
 			if last, lpErr := lpStore.GetLastPlayback(ctx, guildID.String()); lpErr == nil && last != nil && last.HasTrack() {
@@ -596,7 +593,7 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 			playbackState = "Playing (" + media.Source(extNP.Item.Source).Label() + ")"
 		}
 	} else if isAudioOnly {
-		playbackState = "Idle (YouTube / SoundCloud Mode)"
+		playbackState = "Idle (SoundCloud Mode)"
 	} else if st != nil && st.Connected {
 		switch {
 		case st.Stopped || st.Track == nil:
@@ -615,7 +612,7 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 	if st != nil && st.DeviceName != "" {
 		deviceName = st.DeviceName
 	} else if isAudioOnly {
-		deviceName = "YouTube / SoundCloud Mode"
+		deviceName = "SoundCloud Mode"
 	}
 
 	deviceFieldName := "Spotify Device"
@@ -661,7 +658,6 @@ func (b *Bot) buildStatusMessage(ctx context.Context, guildID, userID snowflake.
 	}
 	fields = append(fields,
 		discord.EmbedField{Name: "Your Spotify", Value: linkText, Inline: &inlineTrue},
-		discord.EmbedField{Name: "Your YouTube", Value: ytLinkText, Inline: &inlineTrue},
 	)
 	if qc, ok := sess.spSession.(audioQualityController); ok {
 		qText := audio.QualityLabel(qc.AudioBitrate())
@@ -932,14 +928,14 @@ func (b *Bot) buildQueueMessage(ctx context.Context, guildID snowflake.ID) (disc
 			desc.WriteString("**Now Playing:** Idle\n\n")
 		}
 	} else {
-		desc.WriteString("**Now Playing:** Idle (YouTube / SoundCloud Mode)\n\n")
+		desc.WriteString("**Now Playing:** Idle (SoundCloud Mode)\n\n")
 	}
 
 	if len(view.Upcoming) == 0 {
 		if isAudioOnly {
-			desc.WriteString("*The queue is currently empty.* Use `/que` to add YouTube or SoundCloud songs and playlists.")
+			desc.WriteString("*The queue is currently empty.* Use `/que` to add SoundCloud songs, YouTube links (auto-matched), or search queries.")
 		} else {
-			desc.WriteString("*The queue is currently empty.* Use `/que` to add Spotify, YouTube, or SoundCloud songs.")
+			desc.WriteString("*The queue is currently empty.* Use `/que` to add Spotify or SoundCloud songs, YouTube links, or search queries.")
 		}
 	} else {
 		desc.WriteString(fmt.Sprintf("**Up Next (%d):**\n", len(view.Upcoming)))
@@ -990,7 +986,7 @@ func formatUserPlaybackError(err error) string {
 	case errors.Is(err, spotify.ErrPremiumRequired):
 		return "Spotify Premium is required to control Spotify playback."
 	case errors.Is(err, spotify.ErrNotLinked):
-		return "Spotify is not linked for this session. Run `/link` and `/join force:true` for Spotify Connect, or queue YouTube/SoundCloud tracks with `/que`."
+		return "Spotify is not linked for this session. Run `/link` and `/join force:true` for Spotify Connect, or queue SoundCloud tracks / YouTube links with `/que`."
 	default:
 		return err.Error()
 	}

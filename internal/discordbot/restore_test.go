@@ -464,7 +464,7 @@ func (m *fakeSpotifyManager) StartAudioOnlySession(_ context.Context, sessionKey
 		return fn(sessionKey), nil
 	}
 	return &queueFakeSpotify{
-		fakeSession: fakeSession{status: &spotify.Status{Stopped: true, DeviceName: "YouTube / SoundCloud Mode", Volume: 80, VolumeSteps: 100}},
+		fakeSession: fakeSession{status: &spotify.Status{Stopped: true, DeviceName: "SoundCloud Mode", Volume: 80, VolumeSteps: 100}},
 		sinkName:    "mb_ao_" + sessionKey,
 		audioOnly:   true,
 	}, nil
@@ -536,8 +536,8 @@ func TestBuildSavedSession_AudioOnlyAndExternalSnapshot(t *testing.T) {
 
 	if err := qc.RestoreExternalPlayback(context.Background(), state.SavedSession{
 		GuildID:       "111",
-		ExtSource:     "youtube",
-		ExtURL:        "https://www.youtube.com/watch?v=snap1",
+		ExtSource:     "soundcloud",
+		ExtURL:        "https://soundcloud.com/artist/snap1",
 		ExtTitle:      "Snap Track",
 		ExtArtist:     "Snap Artist",
 		ExtDurationMs: 180000,
@@ -556,7 +556,7 @@ func TestBuildSavedSession_AudioOnlyAndExternalSnapshot(t *testing.T) {
 		queue:       qc,
 	}
 	saved := buildSavedSession(sess, nil, 80)
-	if !saved.AudioOnly || saved.Volume != 60 || saved.ExtURL != "https://www.youtube.com/watch?v=snap1" ||
+	if !saved.AudioOnly || saved.Volume != 60 || saved.ExtURL != "https://soundcloud.com/artist/snap1" ||
 		saved.ExtPositionMs != 47000 || !saved.ExtWasPlaying || saved.ExtPaused {
 		t.Fatalf("unexpected audio-only playing snapshot: %+v", saved)
 	}
@@ -588,10 +588,10 @@ func TestTryRestoreGuild_AudioOnlyAndExternalPlayback(t *testing.T) {
 		OwnerUserID:   "9001",
 		Volume:        65,
 		AudioOnly:     true,
-		ExtSource:     "youtube",
-		ExtURL:        "https://www.youtube.com/watch?v=rest1",
-		ExtTitle:      "Restored YT",
-		ExtArtist:     "YT Author",
+		ExtSource:     "soundcloud",
+		ExtURL:        "https://soundcloud.com/author/rest1",
+		ExtTitle:      "Restored SC",
+		ExtArtist:     "SC Author",
 		ExtDurationMs: 200000,
 		ExtPositionMs: 92000,
 		ExtWasPlaying: true,
@@ -640,7 +640,7 @@ func TestTryRestoreGuild_AudioOnlyAndExternalPlayback(t *testing.T) {
 		},
 	}
 
-	// Restore playing audio-only guild session -> starts AudioOnlySession and resumes YT at 92s!
+	// Restore playing audio-only guild session -> starts AudioOnlySession and resumes SoundCloud at 92s!
 	b.tryRestoreGuild(guildPlaying)
 	sess1, ok := b.sessions.GetByGuild(guildPlaying)
 	if !ok {
@@ -650,10 +650,10 @@ func TestTryRestoreGuild_AudioOnlyAndExternalPlayback(t *testing.T) {
 	if !sess1.audioOnly {
 		t.Fatal("expected restored session to have audioOnly=true")
 	}
-	if ext := sess1.queue.ExternalStatus(); ext == nil || ext.Paused || ext.Item.URL != "https://www.youtube.com/watch?v=rest1" {
+	if ext := sess1.queue.ExternalStatus(); ext == nil || ext.Paused || ext.Item.URL != "https://soundcloud.com/author/rest1" {
 		t.Fatalf("unexpected restored playing external status: %+v", ext)
 	}
-	if opts := player.lastOpts(); opts.TrackURL != "https://www.youtube.com/watch?v=rest1" || opts.StartPosMs != 92000 || opts.InitialVolume != 65 {
+	if opts := player.lastOpts(); opts.TrackURL != "https://soundcloud.com/author/rest1" || opts.StartPosMs != 92000 || opts.InitialVolume != 65 {
 		t.Fatalf("unexpected restored player opts: %+v", opts)
 	}
 

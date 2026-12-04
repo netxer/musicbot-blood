@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-// PlaybackHandle tracks a running YouTube or SoundCloud audio stream targeting a PulseAudio sink.
+// PlaybackHandle tracks a running SoundCloud audio stream targeting a PulseAudio sink.
 type PlaybackHandle struct {
 	cancel    context.CancelFunc
 	done      chan struct{}
@@ -27,14 +27,14 @@ type PlaybackHandle struct {
 	posMs     atomic.Int64
 	startedAt time.Time
 
-	// Optional live-control hooks (populated by headless Chrome YouTube playback and tests).
+	// Optional live-control hooks (populated by live controllers and tests).
 	setVolFn func(percent int)
 	pauseFn  func(ctx context.Context) (int64, error)
 	resumeFn func(ctx context.Context) error
 	seekFn   func(ctx context.Context, posMs int64) error
 }
 
-// NewLivePlaybackHandle builds a PlaybackHandle backed by live controller callbacks (e.g., Chrome CDP).
+// NewLivePlaybackHandle builds a PlaybackHandle backed by live controller callbacks.
 func NewLivePlaybackHandle(
 	cancel context.CancelFunc,
 	done chan struct{},
@@ -147,14 +147,13 @@ func (h *PlaybackHandle) Done() <-chan struct{} {
 	return h.done
 }
 
-// PulsePlayer streams YouTube and SoundCloud audio into a guild's PulseAudio null sink.
+// PulsePlayer streams SoundCloud audio into a guild's PulseAudio null sink.
 type PulsePlayer struct {
-	YtDlpBin     string
-	FFmpegBin    string
-	PacatBin     string
-	CookiesPath  string
-	CookieLookup CookieLookup
-	Log          *slog.Logger
+	YtDlpBin    string
+	FFmpegBin   string
+	PacatBin    string
+	CookiesPath string
+	Log         *slog.Logger
 }
 
 // NewPulsePlayer creates a PulsePlayer using yt-dlp, ffmpeg, and pacat from PATH.
@@ -241,6 +240,9 @@ func (p *PulsePlayer) StartWithOptions(
 	if opts.SinkName == "" {
 		return nil, fmt.Errorf("missing PulseAudio sink name")
 	}
+	if isYouTubeTarget(opts.Source, opts.TrackURL) {
+		return nil, fmt.Errorf("YouTube audio streaming is disabled; use Spotify or SoundCloud")
+	}
 	if opts.TrackURL == "" && opts.StreamURL == "" {
 		return nil, fmt.Errorf("missing track URL")
 	}
@@ -282,13 +284,12 @@ func (p *PulsePlayer) StartWithOptions(
 
 	useDirect := opts.StreamURL != ""
 	var (
-		ytCmd        *exec.Cmd
-		ytOut        io.ReadCloser
-		ytStderr     bytes.Buffer
-		ytCookiesFin func()
-		ffCmd        *exec.Cmd
-		ffOut        io.ReadCloser
-		ffStderr     bytes.Buffer
+		ytCmd    *exec.Cmd
+		ytOut    io.ReadCloser
+		ytStderr bytes.Buffer
+		ffCmd    *exec.Cmd
+		ffOut    io.ReadCloser
+		ffStderr bytes.Buffer
 	)
 
 	if useDirect {
@@ -312,7 +313,7 @@ func (p *PulsePlayer) StartWithOptions(
 			return nil, fmt.Errorf("start ffmpeg: %w", err)
 		}
 	} else {
-		ytCmd, ytOut, ffCmd, ffOut, ytCookiesFin, err = p.startPipeStage(ctx, opts, &ytStderr, &ffStderr)
+		ytCmd, ytOut, ffCmd, ffOut, err = p.startPipeStage(opts, &ytStderr, &ffStderr)
 		if err != nil {
 			_ = paIn.Close()
 			killProcessGroup(paCmd)
@@ -325,9 +326,6 @@ func (p *PulsePlayer) StartWithOptions(
 	go func() {
 		defer close(handle.done)
 		defer cancel()
-		if ytCookiesFin != nil {
-			defer ytCookiesFin()
-		}
 
 		paWatcherDone := make(chan struct{})
 		paWatcherExited := make(chan struct{})
@@ -402,7 +400,7 @@ func (p *PulsePlayer) StartWithOptions(
 				ytStderr.Reset()
 				ffStderr.Reset()
 
-				fbYtCmd, fbYtOut, fbFfCmd, fbFfOut, fbCookiesFin, err := p.startPipeStage(ctx, opts, &ytStderr, &ffStderr)
+				fbYtCmd, fbYtOut, fbFfCmd, fbFfOut, err := p.startPipeStage(opts, &ytStderr, &ffStderr)
 				if err != nil {
 					stageErr = err
 				} else {
@@ -412,9 +410,6 @@ func (p *PulsePlayer) StartWithOptions(
 					_ = fbYtOut.Close()
 					ytErr = fbYtCmd.Wait()
 					stopFBWatch()
-					if fbCookiesFin != nil {
-						fbCookiesFin()
-					}
 				}
 			}
 		} else {
@@ -463,33 +458,12 @@ func (p *PulsePlayer) StartWithOptions(
 	return handle, nil
 }
 
-func (p *PulsePlayer) resolveCookiesFileForRun(ctx context.Context, opts StartOptions) (string, func()) {
-	if p != nil && p.CookieLookup != nil && len(opts.CookieUserIDs) > 0 {
-		isYT := opts.Source == SourceYouTube
-		if !isYT && opts.TrackURL != "" {
-			if src, _, _, err := ClassifyInput(opts.TrackURL); err == nil && src == SourceYouTube {
-				isYT = true
-			}
-		}
-		if isYT {
-			if _, cookies, _, err := p.CookieLookup.LoadUserYouTubeCookies(ctx, opts.CookieUserIDs...); err == nil && len(cookies) > 0 {
-				if tmpPath, cleanup, wErr := WriteTempNetscapeCookiesFile(cookies); wErr == nil && tmpPath != "" {
-					return tmpPath, cleanup
-				}
-			}
-		}
-	}
-	return p.cookiesPath(), func() {}
-}
-
 func (p *PulsePlayer) startPipeStage(
-	ctx context.Context,
 	opts StartOptions,
 	ytStderr *bytes.Buffer,
 	ffStderr *bytes.Buffer,
-) (*exec.Cmd, io.ReadCloser, *exec.Cmd, io.ReadCloser, func(), error) {
-	cookieFile, cleanupCookies := p.resolveCookiesFileForRun(ctx, opts)
-	ytCmd := exec.Command(p.ytDlpBin(), buildYtDlpStreamArgs(cookieFile, opts.TrackURL)...)
+) (*exec.Cmd, io.ReadCloser, *exec.Cmd, io.ReadCloser, error) {
+	ytCmd := exec.Command(p.ytDlpBin(), buildYtDlpStreamArgs(p.cookiesPath(), opts.TrackURL)...)
 	ytCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	ytCmd.Stderr = ytStderr
 
@@ -499,33 +473,29 @@ func (p *PulsePlayer) startPipeStage(
 
 	ytOut, err := ytCmd.StdoutPipe()
 	if err != nil {
-		cleanupCookies()
-		return nil, nil, nil, nil, nil, fmt.Errorf("yt-dlp stdout pipe: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("yt-dlp stdout pipe: %w", err)
 	}
 	ffCmd.Stdin = ytOut
 
 	ffOut, err := ffCmd.StdoutPipe()
 	if err != nil {
 		_ = ytOut.Close()
-		cleanupCookies()
-		return nil, nil, nil, nil, nil, fmt.Errorf("ffmpeg stdout pipe: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("ffmpeg stdout pipe: %w", err)
 	}
 
 	if err := ffCmd.Start(); err != nil {
 		_ = ytOut.Close()
 		_ = ffOut.Close()
-		cleanupCookies()
-		return nil, nil, nil, nil, nil, fmt.Errorf("start ffmpeg: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("start ffmpeg: %w", err)
 	}
 	if err := ytCmd.Start(); err != nil {
 		killProcessGroup(ffCmd)
 		_ = ffCmd.Wait()
 		_ = ytOut.Close()
-		cleanupCookies()
-		return nil, nil, nil, nil, nil, fmt.Errorf("start yt-dlp: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("start yt-dlp: %w", err)
 	}
 
-	return ytCmd, ytOut, ffCmd, ffOut, cleanupCookies, nil
+	return ytCmd, ytOut, ffCmd, ffOut, nil
 }
 
 func watchAndKill(ctx context.Context, cmds ...*exec.Cmd) func() {

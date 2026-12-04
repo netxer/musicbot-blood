@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -72,10 +75,10 @@ func TestClassifyInput(t *testing.T) {
 			wantQuery:  "https://on.soundcloud.com/xyz999",
 		},
 		{
-			name:       "plain text search defaults to youtube",
+			name:       "plain text search classifies as SourceSearch without ytsearch1 prefix",
 			raw:        "daft punk around the world",
-			wantSource: SourceYouTube,
-			wantQuery:  "ytsearch1:daft punk around the world",
+			wantSource: SourceSearch,
+			wantQuery:  "daft punk around the world",
 			wantSearch: true,
 		},
 		{
@@ -106,6 +109,10 @@ func TestClassifyInput(t *testing.T) {
 				t.Fatalf("got (%q, %q, %v), want (%q, %q, %v)", src, query, isSearch, tc.wantSource, tc.wantQuery, tc.wantSearch)
 			}
 		})
+	}
+
+	if SourceSearch.Label() != "Search" {
+		t.Fatalf("SourceSearch.Label() = %q, want Search", SourceSearch.Label())
 	}
 }
 
@@ -207,22 +214,22 @@ func TestIsPlaylistURL(t *testing.T) {
 }
 
 func TestParseYtDlpMetadata(t *testing.T) {
-	t.Run("direct youtube video without stream URL", func(t *testing.T) {
+	t.Run("soundcloud track without stream URL", func(t *testing.T) {
 		raw := []byte(`{
-			"title": "Never Gonna Give You Up",
-			"uploader": "Rick Astley",
-			"duration": 213.5,
-			"webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-			"thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
-			"extractor_key": "Youtube"
+			"title": "Midnight Vibes",
+			"uploader": "DJ Test",
+			"duration": 185.2,
+			"webpage_url": "https://soundcloud.com/djtest/midnight-vibes",
+			"thumbnail": "https://i1.sndcdn.com/artworks-test-t500x500.jpg",
+			"extractor_key": "Soundcloud"
 		}`)
-		got, err := parseYtDlpMetadata(raw, SourceYouTube)
+		got, err := parseYtDlpMetadata(raw, SourceSoundCloud)
 		if err != nil {
 			t.Fatalf("parseYtDlpMetadata error: %v", err)
 		}
-		if got.Source != SourceYouTube || got.Title != "Never Gonna Give You Up" ||
-			got.Artist != "Rick Astley" || got.DurationMs != 213500 ||
-			got.URL != "https://www.youtube.com/watch?v=dQw4w9WgXcQ" {
+		if got.Source != SourceSoundCloud || got.Title != "Midnight Vibes" ||
+			got.Artist != "DJ Test" || got.DurationMs != 185200 ||
+			got.URL != "https://soundcloud.com/djtest/midnight-vibes" {
 			t.Fatalf("unexpected track: %+v", got)
 		}
 		if got.StreamURL != "" || len(got.HTTPHeaders) != 0 || !got.ResolvedAt.IsZero() {
@@ -230,29 +237,29 @@ func TestParseYtDlpMetadata(t *testing.T) {
 		}
 	})
 
-	t.Run("direct youtube audio stream URL and HTTP headers", func(t *testing.T) {
+	t.Run("direct soundcloud audio stream URL and HTTP headers", func(t *testing.T) {
 		before := time.Now()
 		raw := []byte(`{
-			"title": "Never Gonna Give You Up",
-			"uploader": "Rick Astley",
-			"duration": 213.5,
-			"webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-			"url": "https://rr3---sn-test.googlevideo.com/videoplayback?itag=251&mime=audio%2Fwebm",
+			"title": "Midnight Vibes",
+			"uploader": "DJ Test",
+			"duration": 185.2,
+			"webpage_url": "https://soundcloud.com/djtest/midnight-vibes",
+			"url": "https://cf-media.sndcdn.com/track-128.mp3",
 			"protocol": "https",
-			"ext": "webm",
-			"acodec": "opus",
+			"ext": "mp3",
+			"acodec": "mp3",
 			"vcodec": "none",
 			"http_headers": {
 				"User-Agent": "Mozilla/5.0",
 				"Accept": "*/*"
 			},
-			"extractor_key": "Youtube"
+			"extractor_key": "Soundcloud"
 		}`)
-		got, err := parseYtDlpMetadata(raw, SourceYouTube)
+		got, err := parseYtDlpMetadata(raw, SourceSoundCloud)
 		if err != nil {
 			t.Fatalf("parseYtDlpMetadata error: %v", err)
 		}
-		if got.StreamURL != "https://rr3---sn-test.googlevideo.com/videoplayback?itag=251&mime=audio%2Fwebm" {
+		if got.StreamURL != "https://cf-media.sndcdn.com/track-128.mp3" {
 			t.Fatalf("StreamURL = %q", got.StreamURL)
 		}
 		if got.HTTPHeaders["User-Agent"] != "Mozilla/5.0" || got.HTTPHeaders["Accept"] != "*/*" {
@@ -260,47 +267,6 @@ func TestParseYtDlpMetadata(t *testing.T) {
 		}
 		if got.ResolvedAt.Before(before) || got.ResolvedAt.IsZero() {
 			t.Fatalf("ResolvedAt = %v, expected >= %v", got.ResolvedAt, before)
-		}
-	})
-
-	t.Run("extracts audio format from requested_formats with fallback headers", func(t *testing.T) {
-		raw := []byte(`{
-			"title": "Merged Track",
-			"uploader": "Artist",
-			"duration": 180,
-			"webpage_url": "https://www.youtube.com/watch?v=abc12345678",
-			"http_headers": {
-				"User-Agent": "TopLevelUA"
-			},
-			"requested_formats": [
-				{
-					"format_id": "137",
-					"url": "https://rr1.googlevideo.com/video-only",
-					"protocol": "https",
-					"acodec": "none",
-					"vcodec": "avc1",
-					"tbr": 3500
-				},
-				{
-					"format_id": "251",
-					"url": "https://rr1.googlevideo.com/audio-opus",
-					"protocol": "https",
-					"acodec": "opus",
-					"vcodec": "none",
-					"abr": 160
-				}
-			],
-			"extractor_key": "Youtube"
-		}`)
-		got, err := parseYtDlpMetadata(raw, SourceYouTube)
-		if err != nil {
-			t.Fatalf("parseYtDlpMetadata error: %v", err)
-		}
-		if got.StreamURL != "https://rr1.googlevideo.com/audio-opus" {
-			t.Fatalf("StreamURL = %q, want audio-opus", got.StreamURL)
-		}
-		if got.HTTPHeaders["User-Agent"] != "TopLevelUA" {
-			t.Fatalf("HTTPHeaders = %v, want fallback TopLevelUA", got.HTTPHeaders)
 		}
 	})
 
@@ -348,14 +314,6 @@ func TestParseYtDlpMetadata(t *testing.T) {
 					"http_headers": {
 						"Referer": "https://soundcloud.com/"
 					}
-				},
-				{
-					"format_id": "rtmp_bad",
-					"url": "rtmp://media.example.com/live",
-					"protocol": "rtmp",
-					"acodec": "aac",
-					"vcodec": "none",
-					"abr": 320
 				}
 			]
 		}`)
@@ -371,169 +329,66 @@ func TestParseYtDlpMetadata(t *testing.T) {
 		}
 	})
 
-	t.Run("does not treat webpage URL or m3u8-only as direct StreamURL", func(t *testing.T) {
+	t.Run("scsearch1 entries wrapper with leading null entry", func(t *testing.T) {
 		raw := []byte(`{
-			"title": "Live Stream",
-			"uploader": "Channel",
-			"webpage_url": "https://www.youtube.com/watch?v=live1234567",
-			"url": "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8",
-			"protocol": "m3u8_native",
-			"extractor_key": "Youtube"
-		}`)
-		got, err := parseYtDlpMetadata(raw, SourceYouTube)
-		if err != nil {
-			t.Fatalf("parseYtDlpMetadata error: %v", err)
-		}
-		if got.StreamURL != "" || !got.ResolvedAt.IsZero() {
-			t.Fatalf("expected empty StreamURL for m3u8-only track, got %q", got.StreamURL)
-		}
-	})
-
-	t.Run("ytsearch1 entries wrapper with leading null entry", func(t *testing.T) {
-		raw := []byte(`{
-			"extractor_key": "YoutubeSearch",
+			"extractor_key": "SoundcloudSearch",
 			"entries": [
 				null,
 				{
 					"title": "Around the World",
 					"artist": "Daft Punk",
 					"duration": 429,
-					"webpage_url": "https://www.youtube.com/watch?v=K0HSD_i2DvA",
-					"url": "https://rr2.googlevideo.com/videoplayback?itag=251",
+					"webpage_url": "https://soundcloud.com/daft-punk/around-the-world",
+					"url": "https://cf-media.sndcdn.com/around-the-world.mp3",
 					"protocol": "https",
 					"thumbnails": [
-						{"url": "https://i.ytimg.com/vi/K0HSD_i2DvA/default.jpg", "width": 120, "height": 90},
-						{"url": "https://i.ytimg.com/vi/K0HSD_i2DvA/hqdefault.jpg", "width": 480, "height": 360}
+						{"url": "https://i1.sndcdn.com/small.jpg", "width": 120, "height": 90},
+						{"url": "https://i1.sndcdn.com/large.jpg", "width": 500, "height": 500}
 					],
-					"extractor_key": "Youtube"
+					"extractor_key": "Soundcloud"
 				}
 			]
 		}`)
-		got, err := parseYtDlpMetadata(raw, SourceYouTube)
+		got, err := parseYtDlpMetadata(raw, SourceSoundCloud)
 		if err != nil {
 			t.Fatalf("parseYtDlpMetadata search error: %v", err)
 		}
-		if got.Source != SourceYouTube || got.Title != "Around the World" || got.Artist != "Daft Punk" || got.DurationMs != 429000 {
+		if got.Source != SourceSoundCloud || got.Title != "Around the World" || got.Artist != "Daft Punk" || got.DurationMs != 429000 {
 			t.Fatalf("unexpected search track: %+v", got)
 		}
-		if got.StreamURL != "https://rr2.googlevideo.com/videoplayback?itag=251" {
+		if got.StreamURL != "https://cf-media.sndcdn.com/around-the-world.mp3" {
 			t.Fatalf("StreamURL = %q", got.StreamURL)
 		}
-		if got.ThumbnailURL != "https://i.ytimg.com/vi/K0HSD_i2DvA/hqdefault.jpg" {
+		if got.ThumbnailURL != "https://i1.sndcdn.com/large.jpg" {
 			t.Fatalf("ThumbnailURL = %q", got.ThumbnailURL)
-		}
-	})
-
-	t.Run("soundcloud track", func(t *testing.T) {
-		raw := []byte(`{
-			"title": "Midnight Vibes",
-			"uploader": "DJ Test",
-			"duration": 185.2,
-			"webpage_url": "https://soundcloud.com/djtest/midnight-vibes",
-			"extractor_key": "Soundcloud"
-		}`)
-		got, err := parseYtDlpMetadata(raw, SourceSoundCloud)
-		if err != nil {
-			t.Fatalf("parseYtDlpMetadata soundcloud error: %v", err)
-		}
-		if got.Source != SourceSoundCloud || got.Artist != "DJ Test" || got.DurationMs != 185200 {
-			t.Fatalf("unexpected soundcloud track: %+v", got)
 		}
 	})
 
 	t.Run("empty playlist or zero-result search returns error", func(t *testing.T) {
 		emptyPlaylist := []byte(`{
 			"_type": "playlist",
-			"title": "Empty Playlist",
-			"webpage_url": "https://www.youtube.com/playlist?list=PLempty",
-			"extractor_key": "YoutubeTab",
+			"title": "Empty Set",
+			"webpage_url": "https://soundcloud.com/djtest/sets/empty",
+			"extractor_key": "SoundcloudSet",
 			"entries": []
 		}`)
-		if got, err := parseYtDlpMetadata(emptyPlaylist, SourceYouTube); err == nil {
+		if got, err := parseYtDlpMetadata(emptyPlaylist, SourceSoundCloud); err == nil {
 			t.Fatalf("expected error for empty playlist metadata, got %+v", got)
 		}
 
 		emptySearch := []byte(`{
 			"_type": "playlist",
-			"webpage_url": "ytsearch1:nonexistent query",
-			"extractor_key": "YoutubeSearch",
+			"webpage_url": "scsearch1:nonexistent query",
+			"extractor_key": "SoundcloudSearch",
 			"entries": []
 		}`)
-		if got, err := parseYtDlpMetadata(emptySearch, SourceYouTube); err == nil {
+		if got, err := parseYtDlpMetadata(emptySearch, SourceSoundCloud); err == nil {
 			t.Fatalf("expected error for zero-result search metadata, got %+v", got)
-		}
-
-		entriesEmptyOnly := []byte(`{
-			"webpage_url": "https://www.youtube.com/playlist?list=PLempty2",
-			"entries": []
-		}`)
-		if got, err := parseYtDlpMetadata(entriesEmptyOnly, SourceYouTube); err == nil {
-			t.Fatalf("expected error for empty entries slice, got %+v", got)
 		}
 	})
 }
 
 func TestParseYtDlpPlaylist(t *testing.T) {
-	t.Run("youtube flat playlist expands IDs and skips deleted entries", func(t *testing.T) {
-		raw := []byte(`{
-			"_type": "playlist",
-			"extractor_key": "YoutubeTab",
-			"entries": [
-				{
-					"ie_key": "Youtube",
-					"id": "dQw4w9WgXcQ",
-					"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-					"title": "Never Gonna Give You Up",
-					"channel": "Rick Astley",
-					"duration": 213,
-					"thumbnails": [{"url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", "width": 480, "height": 360}]
-				},
-				null,
-				{
-					"ie_key": "Youtube",
-					"id": "deadbeef123",
-					"url": "https://www.youtube.com/watch?v=deadbeef123",
-					"title": "[Deleted video]"
-				},
-				{
-					"ie_key": "Youtube",
-					"id": "priv1234567",
-					"url": "https://www.youtube.com/watch?v=priv1234567",
-					"title": "[Private video]"
-				},
-				{
-					"ie_key": "Youtube",
-					"id": "K0HSD_i2DvA",
-					"url": "K0HSD_i2DvA",
-					"title": "Around the World",
-					"uploader": "Daft Punk",
-					"duration": 429.5
-				}
-			]
-		}`)
-
-		tracks, err := parseYtDlpPlaylist(raw, SourceYouTube, 50)
-		if err != nil {
-			t.Fatalf("parseYtDlpPlaylist error: %v", err)
-		}
-		if len(tracks) != 2 {
-			t.Fatalf("len(tracks) = %d, want 2: %+v", len(tracks), tracks)
-		}
-		if tracks[0].Source != SourceYouTube || tracks[0].URL != "https://www.youtube.com/watch?v=dQw4w9WgXcQ" ||
-			tracks[0].Title != "Never Gonna Give You Up" || tracks[0].Artist != "Rick Astley" ||
-			tracks[0].DurationMs != 213000 || tracks[0].ThumbnailURL != "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" {
-			t.Fatalf("tracks[0] = %+v", tracks[0])
-		}
-		if tracks[1].URL != "https://www.youtube.com/watch?v=K0HSD_i2DvA" ||
-			tracks[1].Title != "Around the World" || tracks[1].Artist != "Daft Punk" ||
-			tracks[1].DurationMs != 429500 {
-			t.Fatalf("tracks[1] = %+v", tracks[1])
-		}
-		if tracks[0].StreamURL != "" || tracks[1].StreamURL != "" {
-			t.Fatalf("flat playlist entries should not populate StreamURL")
-		}
-	})
-
 	t.Run("soundcloud sets playlist parsing", func(t *testing.T) {
 		raw := []byte(`{
 			"_type": "playlist",
@@ -546,6 +401,7 @@ func TestParseYtDlpPlaylist(t *testing.T) {
 					"uploader": "Artist A",
 					"duration": 180.5
 				},
+				null,
 				{
 					"ie_key": "Soundcloud",
 					"webpage_url": "https://soundcloud.com/artist/track-two",
@@ -569,30 +425,32 @@ func TestParseYtDlpPlaylist(t *testing.T) {
 		if tracks[1].Source != SourceSoundCloud || tracks[1].URL != "https://soundcloud.com/artist/track-two" || tracks[1].Artist != "Artist B" {
 			t.Fatalf("tracks[1] = %+v", tracks[1])
 		}
+		if tracks[0].StreamURL != "" || tracks[1].StreamURL != "" {
+			t.Fatalf("flat playlist entries should not populate StreamURL")
+		}
 	})
 
 	t.Run("enforces 50-track default cap and custom maxPlaylist", func(t *testing.T) {
 		entries := make([]*ytDlpInfo, 0, 75)
 		for i := 1; i <= 75; i++ {
-			id := fmt.Sprintf("vid%08d", i)
 			entries = append(entries, &ytDlpInfo{
-				IEKey:    "Youtube",
-				ID:       id,
-				URL:      "https://www.youtube.com/watch?v=" + id,
+				IEKey:    "Soundcloud",
+				ID:       fmt.Sprintf("sc%08d", i),
+				URL:      fmt.Sprintf("https://soundcloud.com/artist/track-%d", i),
 				Title:    fmt.Sprintf("Track %d", i),
-				Uploader: "Channel",
+				Uploader: "Artist",
 				Duration: 120,
 			})
 		}
 		payload, err := json.Marshal(ytDlpInfo{
-			ExtractorKey: "YoutubeTab",
+			ExtractorKey: "SoundcloudSet",
 			Entries:      entries,
 		})
 		if err != nil {
 			t.Fatalf("marshal playlist: %v", err)
 		}
 
-		gotDefault, err := parseYtDlpPlaylist(payload, SourceYouTube, 0)
+		gotDefault, err := parseYtDlpPlaylist(payload, SourceSoundCloud, 0)
 		if err != nil {
 			t.Fatalf("parseYtDlpPlaylist default cap error: %v", err)
 		}
@@ -603,7 +461,7 @@ func TestParseYtDlpPlaylist(t *testing.T) {
 			t.Fatalf("unexpected boundary tracks: first=%q last=%q", gotDefault[0].Title, gotDefault[49].Title)
 		}
 
-		gotCustom, err := parseYtDlpPlaylist(payload, SourceYouTube, 5)
+		gotCustom, err := parseYtDlpPlaylist(payload, SourceSoundCloud, 5)
 		if err != nil {
 			t.Fatalf("parseYtDlpPlaylist custom cap error: %v", err)
 		}
@@ -612,37 +470,16 @@ func TestParseYtDlpPlaylist(t *testing.T) {
 		}
 	})
 
-	t.Run("all-deleted playlist returns error", func(t *testing.T) {
-		raw := []byte(`{
-			"extractor_key": "YoutubeTab",
-			"entries": [
-				{"id": "x", "url": "https://www.youtube.com/watch?v=x", "title": "[Deleted video]"}
-			]
-		}`)
-		if _, err := parseYtDlpPlaylist(raw, SourceYouTube, 50); err == nil {
-			t.Fatalf("expected error for playlist with no playable tracks")
-		}
-	})
-
-	t.Run("empty playlist with entries [] returns error instead of bogus track", func(t *testing.T) {
+	t.Run("empty playlist with entries [] returns error", func(t *testing.T) {
 		raw := []byte(`{
 			"_type": "playlist",
 			"title": "Empty Playlist",
-			"webpage_url": "https://www.youtube.com/playlist?list=PLempty123",
-			"extractor_key": "YoutubeTab",
+			"webpage_url": "https://soundcloud.com/artist/sets/empty",
+			"extractor_key": "SoundcloudSet",
 			"entries": []
 		}`)
-		if got, err := parseYtDlpPlaylist(raw, SourceYouTube, 50); err == nil {
+		if got, err := parseYtDlpPlaylist(raw, SourceSoundCloud, 50); err == nil {
 			t.Fatalf("expected error for empty playlist, got %+v", got)
-		}
-
-		typeOnly := []byte(`{
-			"_type": "playlist",
-			"webpage_url": "https://www.youtube.com/playlist?list=PLempty456",
-			"extractor_key": "YoutubeTab"
-		}`)
-		if got, err := parseYtDlpPlaylist(typeOnly, SourceYouTube, 50); err == nil {
-			t.Fatalf("expected error for playlist with omitted entries, got %+v", got)
 		}
 	})
 }
@@ -672,43 +509,124 @@ func writeFakeYtDlpScript(t *testing.T, argsDumpPath, jsonResponse string) strin
 	return scriptPath
 }
 
-func TestResolverResolveInputAndStream(t *testing.T) {
+func TestResolverResolveInputSearchAndStream(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("ResolveInput rejects spotify URL and empty input", func(t *testing.T) {
+	t.Run("ResolveInput rejects spotify URL, youtube URL, and empty input", func(t *testing.T) {
 		r := NewResolver("")
 		if _, _, err := r.ResolveInput(ctx, "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT", 50); err == nil {
 			t.Fatalf("expected error for Spotify URL")
+		}
+		if _, _, err := r.ResolveInput(ctx, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", 50); err == nil || !strings.Contains(err.Error(), "metadata matching") {
+			t.Fatalf("expected metadata matching error for YouTube URL, got: %v", err)
 		}
 		if _, _, err := r.ResolveInput(ctx, "   ", 50); err == nil {
 			t.Fatalf("expected error for empty input")
 		}
 	})
 
-	t.Run("ResolveInput single track populates StreamURL and HTTPHeaders", func(t *testing.T) {
+	t.Run("Resolve rejects YouTube URLs, ytsearch targets, and YouTube output", func(t *testing.T) {
+		argsDump := filepath.Join(t.TempDir(), "args.txt")
+		ytOutBin := writeFakeYtDlpScript(t, argsDump, `{
+			"title": "Sneaky YT",
+			"webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+			"extractor_key": "Youtube"
+		}`)
+		r := &Resolver{YtDlpBin: ytOutBin}
+
+		for _, target := range []string{
+			"https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+			"https://youtu.be/dQw4w9WgXcQ",
+			"ytsearch1:daft punk",
+			"ytsearch:daft punk",
+		} {
+			if _, err := r.Resolve(ctx, target, ""); err == nil || !strings.Contains(err.Error(), "YouTube audio streaming is disabled") {
+				t.Fatalf("Resolve(%q) = %v, want YouTube audio streaming disabled error", target, err)
+			}
+		}
+		if _, err := r.Resolve(ctx, "https://soundcloud.com/a/b", SourceYouTube); err == nil {
+			t.Fatalf("expected Resolve with SourceYouTube hint to fail")
+		}
+		if _, err := r.Resolve(ctx, "https://soundcloud.com/a/b", SourceSoundCloud); err == nil || !strings.Contains(err.Error(), "YouTube audio streaming is disabled") {
+			t.Fatalf("expected Resolve to reject YouTube metadata returned by yt-dlp, got: %v", err)
+		}
+	})
+
+	t.Run("ResolveInput plain text and scsearch prefix search SoundCloud via scsearch1:", func(t *testing.T) {
+		argsDump := filepath.Join(t.TempDir(), "args.txt")
+		bin := writeFakeYtDlpScript(t, argsDump, `{
+			"extractor_key": "SoundcloudSearch",
+			"entries": [{
+				"title": "Around the World",
+				"uploader": "Daft Punk",
+				"duration": 429,
+				"webpage_url": "https://soundcloud.com/daft-punk/around-the-world",
+				"url": "https://cf-media.sndcdn.com/around-the-world.mp3",
+				"protocol": "https",
+				"extractor_key": "Soundcloud"
+			}]
+		}`)
+
+		r := &Resolver{YtDlpBin: bin}
+		tracks, isPlaylist, err := r.ResolveInput(ctx, "daft punk around the world", 0)
+		if err != nil {
+			t.Fatalf("ResolveInput plain text error: %v", err)
+		}
+		if isPlaylist || len(tracks) != 1 || tracks[0].Source != SourceSoundCloud {
+			t.Fatalf("got isPlaylist=%v tracks=%+v", isPlaylist, tracks)
+		}
+		argBytes, err := os.ReadFile(argsDump)
+		if err != nil {
+			t.Fatalf("read args dump: %v", err)
+		}
+		argsStr := string(argBytes)
+		for _, want := range []string{"--default-search", "scsearch", "scsearch1:daft punk around the world"} {
+			if !strings.Contains(argsStr, want) {
+				t.Fatalf("yt-dlp args %q missing %q", argsStr, want)
+			}
+		}
+
+		// Explicit scsearch1: prefix strips duplicate prefix before calling Resolve.
+		if _, _, err := r.ResolveInput(ctx, "scsearch1:daft punk", 0); err != nil {
+			t.Fatalf("ResolveInput scsearch1 error: %v", err)
+		}
+		argBytes2, err := os.ReadFile(argsDump)
+		if err != nil {
+			t.Fatalf("read args dump 2: %v", err)
+		}
+		if !strings.Contains(string(argBytes2), "scsearch1:daft punk") || strings.Contains(string(argBytes2), "scsearch1:scsearch1:") {
+			t.Fatalf("unexpected args for scsearch1 input: %q", string(argBytes2))
+		}
+
+		if _, err := r.ResolveSoundCloudSearch(ctx, "scsearch1:   "); err == nil {
+			t.Fatalf("expected empty SoundCloud search query to fail")
+		}
+	})
+
+	t.Run("ResolveInput SoundCloud single track populates StreamURL and HTTPHeaders", func(t *testing.T) {
 		argsDump := filepath.Join(t.TempDir(), "args.txt")
 		bin := writeFakeYtDlpScript(t, argsDump, `{
 			"title": "Test Song",
 			"uploader": "Test Artist",
 			"duration": 200,
-			"webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-			"url": "https://rr1.googlevideo.com/videoplayback?itag=251",
+			"webpage_url": "https://soundcloud.com/testartist/test-song",
+			"url": "https://cf-media.sndcdn.com/test-song.mp3",
 			"protocol": "https",
-			"acodec": "opus",
+			"acodec": "mp3",
 			"vcodec": "none",
 			"http_headers": {"User-Agent": "TestUA"},
-			"extractor_key": "Youtube"
+			"extractor_key": "Soundcloud"
 		}`)
 
 		r := &Resolver{YtDlpBin: bin}
-		tracks, isPlaylist, err := r.ResolveInput(ctx, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", 0)
+		tracks, isPlaylist, err := r.ResolveInput(ctx, "https://soundcloud.com/testartist/test-song", 0)
 		if err != nil {
 			t.Fatalf("ResolveInput single error: %v", err)
 		}
 		if isPlaylist || len(tracks) != 1 {
 			t.Fatalf("got isPlaylist=%v len=%d, want false, 1", isPlaylist, len(tracks))
 		}
-		if tracks[0].StreamURL != "https://rr1.googlevideo.com/videoplayback?itag=251" || tracks[0].HTTPHeaders["User-Agent"] != "TestUA" {
+		if tracks[0].StreamURL != "https://cf-media.sndcdn.com/test-song.mp3" || tracks[0].HTTPHeaders["User-Agent"] != "TestUA" {
 			t.Fatalf("unexpected stream fields: %+v", tracks[0])
 		}
 		argBytes, err := os.ReadFile(argsDump)
@@ -716,26 +634,26 @@ func TestResolverResolveInputAndStream(t *testing.T) {
 			t.Fatalf("read args dump: %v", err)
 		}
 		argsStr := string(argBytes)
-		for _, want := range []string{"--dump-single-json", "--no-playlist", "-f", "bestaudio/best"} {
+		for _, want := range []string{"--dump-single-json", "--no-playlist", "-f", "bestaudio/best", "--default-search", "scsearch"} {
 			if !strings.Contains(argsStr, want) {
 				t.Fatalf("yt-dlp args %q missing %q", argsStr, want)
 			}
 		}
 	})
 
-	t.Run("ResolveInput playlist uses --flat-playlist and default --playlist-end 50", func(t *testing.T) {
+	t.Run("ResolveInput SoundCloud set playlist uses --flat-playlist and default --playlist-end 50", func(t *testing.T) {
 		argsDump := filepath.Join(t.TempDir(), "args.txt")
 		bin := writeFakeYtDlpScript(t, argsDump, `{
 			"_type": "playlist",
-			"extractor_key": "YoutubeTab",
+			"extractor_key": "SoundcloudSet",
 			"entries": [
-				{"ie_key": "Youtube", "id": "vid1", "url": "https://www.youtube.com/watch?v=vid1", "title": "One", "uploader": "Ch", "duration": 60},
-				{"ie_key": "Youtube", "id": "vid2", "url": "https://www.youtube.com/watch?v=vid2", "title": "Two", "uploader": "Ch", "duration": 90}
+				{"ie_key": "Soundcloud", "url": "https://soundcloud.com/dj/one", "title": "One", "uploader": "DJ", "duration": 60},
+				{"ie_key": "Soundcloud", "url": "https://soundcloud.com/dj/two", "title": "Two", "uploader": "DJ", "duration": 90}
 			]
 		}`)
 
 		r := &Resolver{YtDlpBin: bin}
-		tracks, isPlaylist, err := r.ResolveInput(ctx, "https://www.youtube.com/playlist?list=PLabc123", 0)
+		tracks, isPlaylist, err := r.ResolveInput(ctx, "https://soundcloud.com/dj/sets/late-night", 0)
 		if err != nil {
 			t.Fatalf("ResolveInput playlist error: %v", err)
 		}
@@ -754,23 +672,27 @@ func TestResolverResolveInputAndStream(t *testing.T) {
 		}
 	})
 
-	t.Run("ResolveStream returns direct StreamURL and headers", func(t *testing.T) {
+	t.Run("ResolveStream rejects YouTube URLs and resolves SoundCloud direct StreamURL", func(t *testing.T) {
 		argsDump := filepath.Join(t.TempDir(), "args.txt")
 		bin := writeFakeYtDlpScript(t, argsDump, `{
 			"title": "Next Track",
-			"webpage_url": "https://www.youtube.com/watch?v=next1234567",
-			"url": "https://rr5.googlevideo.com/videoplayback?itag=251",
+			"webpage_url": "https://soundcloud.com/artist/next-track",
+			"url": "https://cf-media.sndcdn.com/next-track.mp3",
 			"protocol": "https",
 			"http_headers": {"User-Agent": "WarmUA", "Accept-Language": "en-US"},
-			"extractor_key": "Youtube"
+			"extractor_key": "Soundcloud"
 		}`)
 
 		r := &Resolver{YtDlpBin: bin}
-		streamURL, headers, err := r.ResolveStream(ctx, "https://www.youtube.com/watch?v=next1234567")
+		if _, _, err := r.ResolveStream(ctx, "https://www.youtube.com/watch?v=next1234567"); err == nil || !strings.Contains(err.Error(), "YouTube audio streaming is disabled") {
+			t.Fatalf("expected ResolveStream to reject YouTube URL, got: %v", err)
+		}
+
+		streamURL, headers, err := r.ResolveStream(ctx, "https://soundcloud.com/artist/next-track")
 		if err != nil {
 			t.Fatalf("ResolveStream error: %v", err)
 		}
-		if streamURL != "https://rr5.googlevideo.com/videoplayback?itag=251" {
+		if streamURL != "https://cf-media.sndcdn.com/next-track.mp3" {
 			t.Fatalf("streamURL = %q", streamURL)
 		}
 		if headers["User-Agent"] != "WarmUA" || headers["Accept-Language"] != "en-US" {
@@ -782,17 +704,66 @@ func TestResolverResolveInputAndStream(t *testing.T) {
 		argsDump := filepath.Join(t.TempDir(), "args.txt")
 		bin := writeFakeYtDlpScript(t, argsDump, `{
 			"title": "HLS Only",
-			"webpage_url": "https://www.youtube.com/watch?v=hls12345678",
-			"url": "https://manifest.googlevideo.com/playlist.m3u8",
+			"webpage_url": "https://soundcloud.com/artist/hls-only",
+			"url": "https://cf-hls-media.sndcdn.com/playlist.m3u8",
 			"protocol": "m3u8_native",
-			"extractor_key": "Youtube"
+			"extractor_key": "Soundcloud"
 		}`)
 
 		r := &Resolver{YtDlpBin: bin}
-		if _, _, err := r.ResolveStream(ctx, "https://www.youtube.com/watch?v=hls12345678"); err == nil {
+		if _, _, err := r.ResolveStream(ctx, "https://soundcloud.com/artist/hls-only"); err == nil {
 			t.Fatalf("expected error when no direct HTTP stream URL exists")
 		}
 	})
+
+	t.Run("ResolveYouTubeMetadata uses HTTP resolver only and never invokes yt-dlp", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/oembed":
+				_, _ = w.Write([]byte(`{"title":"Daft Punk - One More Time (Official Video)","author_name":"Daft Punk"}`))
+			case "/playlist":
+				_, _ = w.Write([]byte(`<html><script>var ytInitialData = {"contents":{"items":[{"playlistVideoRenderer":{"videoId":"vid00000001","title":{"runs":[{"text":"Track 1"}]},"shortBylineText":{"runs":[{"text":"Artist 1"}]},"lengthSeconds":"90","isPlayable":true}}]}};</script></html>`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		r := &Resolver{
+			YtDlpBin: filepath.Join(t.TempDir(), "nonexistent-yt-dlp"),
+			YouTube: &YouTubeResolver{
+				HTTPClient: srv.Client(),
+				BaseURL:    srv.URL,
+			},
+		}
+
+		tracks, isPL, err := r.ResolveYouTubeMetadata(ctx, "https://www.youtube.com/watch?v=FGBhQbmPwH8", 50)
+		if err != nil {
+			t.Fatalf("ResolveYouTubeMetadata(track) error: %v", err)
+		}
+		if isPL || len(tracks) != 1 || tracks[0].Source != SourceYouTube || tracks[0].Title != "Daft Punk - One More Time (Official Video)" {
+			t.Fatalf("unexpected single metadata result: isPL=%v tracks=%+v", isPL, tracks)
+		}
+
+		plTracks, isPL, err := r.ResolveYouTubeMetadata(ctx, "https://www.youtube.com/playlist?list=PL1234", 50)
+		if err != nil {
+			t.Fatalf("ResolveYouTubeMetadata(playlist) error: %v", err)
+		}
+		if !isPL || len(plTracks) != 1 || plTracks[0].Title != "Track 1" {
+			t.Fatalf("unexpected playlist metadata result: isPL=%v tracks=%+v", isPL, plTracks)
+		}
+	})
+}
+
+func TestDedupeNonEmptyStrings(t *testing.T) {
+	got := DedupeNonEmptyStrings(" ", "u1", " u2 ", "u1", "", "u3", "u2")
+	want := []string{"u1", "u2", "u3"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("DedupeNonEmptyStrings = %v, want %v", got, want)
+	}
+	if got := DedupeNonEmptyStrings("  ", ""); got != nil {
+		t.Fatalf("DedupeNonEmptyStrings(blank) = %v, want nil", got)
+	}
 }
 
 func TestScaleFloat32PCMInPlace(t *testing.T) {

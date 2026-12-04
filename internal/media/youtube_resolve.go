@@ -7,32 +7,32 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
 	defaultYouTubeBaseURL = "https://www.youtube.com"
 	youtubeDesktopUA      = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	youtubeConsentCookies = "CONSENT=YES+cb.20210328-17-p0.en+FX+634; SOCS=CAI"
 	maxYouTubeHTMLBytes   = 8 * 1024 * 1024 // 8 MiB safety cap
 )
 
-// YouTubeResolver resolves YouTube tracks, plain-text searches, and playlists
-// directly over HTTP (using ytInitialPlayerResponse / ytInitialData / oEmbed)
-// without invoking yt-dlp.
+// YouTubeResolver resolves YouTube track and playlist metadata directly over HTTP
+// (using oEmbed, ytInitialPlayerResponse, and ytInitialData) without invoking yt-dlp.
 type YouTubeResolver struct {
-	HTTPClient   *http.Client
-	BaseURL      string
-	CookieLookup CookieLookup
+	HTTPClient *http.Client
+	BaseURL    string
 }
 
 // NewYouTubeResolver returns a YouTubeResolver with sensible HTTP defaults.
-func NewYouTubeResolver(cookieLookup CookieLookup) *YouTubeResolver {
+func NewYouTubeResolver() *YouTubeResolver {
 	return &YouTubeResolver{
-		HTTPClient:   &http.Client{Timeout: 15 * time.Second},
-		BaseURL:      defaultYouTubeBaseURL,
-		CookieLookup: cookieLookup,
+		HTTPClient: &http.Client{Timeout: 15 * time.Second},
+		BaseURL:    defaultYouTubeBaseURL,
 	}
 }
 
@@ -125,31 +125,15 @@ func isValidYouTubeID(id string) bool {
 	return true
 }
 
-func (r *YouTubeResolver) fetchPage(ctx context.Context, rawURL string, cookieUserIDs []string) ([]byte, int, error) {
+func (r *YouTubeResolver) fetchPage(ctx context.Context, rawURL string) ([]byte, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, 0, err
 	}
 	req.Header.Set("User-Agent", youtubeDesktopUA)
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-
-	cookies := BaselineYouTubeConsentCookies()
-	if r != nil && r.CookieLookup != nil && len(cookieUserIDs) > 0 {
-		if _, userCookies, _, cErr := r.CookieLookup.LoadUserYouTubeCookies(ctx, cookieUserIDs...); cErr == nil && len(userCookies) > 0 {
-			cookies = append(userCookies, cookies...)
-		}
-	}
-	if u, parseErr := url.Parse(rawURL); parseErr == nil {
-		host := u.Hostname()
-		if host == "127.0.0.1" || host == "localhost" {
-			// Match .youtube.com cookies during local httptest fixtures.
-			host = "www.youtube.com"
-		}
-		if hdr := FormatCookieHeader(cookies, host); hdr != "" {
-			req.Header.Set("Cookie", hdr)
-		}
-	}
+	req.Header.Set("Accept", "application/json,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Cookie", youtubeConsentCookies)
 
 	resp, err := r.httpClient().Do(req)
 	if err != nil {
@@ -165,69 +149,34 @@ func (r *YouTubeResolver) fetchPage(ctx context.Context, rawURL string, cookieUs
 }
 
 // ResolveTrack resolves metadata for a single YouTube video URL without yt-dlp.
-func (r *YouTubeResolver) ResolveTrack(ctx context.Context, rawURL string, cookieUserIDs ...string) (*ResolvedTrack, error) {
+// It queries YouTube oEmbed first (fast JSON, avoids bot-detection on VPS IPs) and
+// falls back to watch HTML parsing when oEmbed fails.
+func (r *YouTubeResolver) ResolveTrack(ctx context.Context, rawURL string) (*ResolvedTrack, error) {
 	videoID, ok := ExtractYouTubeVideoID(rawURL)
 	if !ok {
 		return nil, fmt.Errorf("invalid YouTube video URL %q", rawURL)
 	}
 	canonical := CanonicalYouTubeURL(videoID)
+
+	oembedURL := r.baseURL() + "/oembed?url=" + url.QueryEscape(canonical) + "&format=json"
+	if body, status, err := r.fetchPage(ctx, oembedURL); err == nil && status == http.StatusOK {
+		if parsed, parseErr := parseYouTubeOEmbed(body, canonical); parseErr == nil {
+			return parsed, nil
+		}
+	}
+
 	watchURL := r.baseURL() + "/watch?v=" + url.QueryEscape(videoID)
-
-	var track *ResolvedTrack
-	if body, status, err := r.fetchPage(ctx, watchURL, cookieUserIDs); err == nil && status >= 200 && status < 400 {
+	if body, status, err := r.fetchPage(ctx, watchURL); err == nil && status >= 200 && status < 400 {
 		if parsed, parseErr := parseYouTubeWatchHTML(body, videoID, canonical); parseErr == nil {
-			track = parsed
+			return parsed, nil
 		}
 	}
 
-	if track == nil {
-		oembedURL := r.baseURL() + "/oembed?url=" + url.QueryEscape(canonical) + "&format=json"
-		if body, status, err := r.fetchPage(ctx, oembedURL, cookieUserIDs); err == nil && status == http.StatusOK {
-			if parsed, parseErr := parseYouTubeOEmbed(body, canonical); parseErr == nil {
-				track = parsed
-			}
-		}
-	}
-
-	if track == nil {
-		return nil, fmt.Errorf("failed resolving YouTube track metadata for %s", canonical)
-	}
-	return track, nil
-}
-
-// ResolveSearch searches YouTube for query and returns the top matching video.
-func (r *YouTubeResolver) ResolveSearch(ctx context.Context, query string, cookieUserIDs ...string) (*ResolvedTrack, error) {
-	q := strings.TrimSpace(query)
-	lower := strings.ToLower(q)
-	switch {
-	case strings.HasPrefix(lower, "ytsearch1:"):
-		q = strings.TrimSpace(q[len("ytsearch1:"):])
-	case strings.HasPrefix(lower, "ytsearch:"):
-		q = strings.TrimSpace(q[len("ytsearch:"):])
-	}
-	if q == "" {
-		return nil, fmt.Errorf("empty YouTube search query")
-	}
-
-	// sp=EgIQAQ%3D%3D restricts results to videos.
-	searchURL := r.baseURL() + "/results?search_query=" + url.QueryEscape(q) + "&sp=EgIQAQ%253D%253D"
-	body, status, err := r.fetchPage(ctx, searchURL, cookieUserIDs)
-	if err != nil {
-		return nil, fmt.Errorf("youtube search request failed: %w", err)
-	}
-	if status < 200 || status >= 400 {
-		return nil, fmt.Errorf("youtube search returned HTTP %d", status)
-	}
-
-	track, err := parseYouTubeSearchHTML(body)
-	if err != nil {
-		return nil, err
-	}
-	return track, nil
+	return nil, fmt.Errorf("failed resolving YouTube track metadata for %s", canonical)
 }
 
 // ResolvePlaylist expands a YouTube playlist URL up to maxPlaylist tracks without yt-dlp.
-func (r *YouTubeResolver) ResolvePlaylist(ctx context.Context, rawURL string, maxPlaylist int, cookieUserIDs ...string) ([]ResolvedTrack, error) {
+func (r *YouTubeResolver) ResolvePlaylist(ctx context.Context, rawURL string, maxPlaylist int) ([]ResolvedTrack, error) {
 	listID, ok := ExtractYouTubePlaylistID(rawURL)
 	if !ok {
 		return nil, fmt.Errorf("invalid YouTube playlist URL %q", rawURL)
@@ -237,7 +186,7 @@ func (r *YouTubeResolver) ResolvePlaylist(ctx context.Context, rawURL string, ma
 	}
 
 	playlistURL := r.baseURL() + "/playlist?list=" + url.QueryEscape(listID)
-	body, status, err := r.fetchPage(ctx, playlistURL, cookieUserIDs)
+	body, status, err := r.fetchPage(ctx, playlistURL)
 	if err != nil {
 		return nil, fmt.Errorf("youtube playlist request failed: %w", err)
 	}
@@ -246,6 +195,223 @@ func (r *YouTubeResolver) ResolvePlaylist(ctx context.Context, rawURL string, ma
 	}
 
 	return parseYouTubePlaylistHTML(body, maxPlaylist)
+}
+
+var (
+	ytTitleTagRe       = regexp.MustCompile(`(\([^()]*\)|\[[^\[\]]*\])`)
+	ytTitleSeparators  = []string{" - ", " – ", " — "}
+	ytPreservedTagWord = map[string]struct{}{
+		"remix":        {},
+		"acoustic":     {},
+		"live":         {},
+		"feat":         {},
+		"feat.":        {},
+		"ft":           {},
+		"ft.":          {},
+		"featuring":    {},
+		"cover":        {},
+		"instrumental": {},
+		"slowed":       {},
+		"reverb":       {},
+		"nightcore":    {},
+		"unplugged":    {},
+		"demo":         {},
+		"edit":         {},
+		"session":      {},
+		"version":      {},
+		"mix":          {},
+		"dub":          {},
+		"extended":     {},
+		"radio":        {},
+		"vip":          {},
+		"sped":         {},
+	}
+	ytNoisyTagWord = map[string]struct{}{
+		"official":   {},
+		"music":      {},
+		"video":      {},
+		"audio":      {},
+		"lyric":      {},
+		"lyrics":     {},
+		"visualizer": {},
+		"visualiser": {},
+		"hd":         {},
+		"hq":         {},
+		"4k":         {},
+		"1080p":      {},
+		"720p":       {},
+		"mv":         {},
+		"only":       {},
+		"remaster":   {},
+		"remastered": {},
+		"full":       {},
+		"clip":       {},
+		"track":      {},
+	}
+	ytStrongNoisyTagWord = map[string]struct{}{
+		"official":   {},
+		"video":      {},
+		"audio":      {},
+		"lyric":      {},
+		"lyrics":     {},
+		"visualizer": {},
+		"visualiser": {},
+		"hd":         {},
+		"hq":         {},
+		"4k":         {},
+		"1080p":      {},
+		"720p":       {},
+		"mv":         {},
+	}
+)
+
+// CleanYouTubeMetadata strips YouTube-specific noise (e.g. " - Topic", "(Official Video)",
+// "[4K]", VEVO/Official channel suffixes) and extracts Artist - Song pairs when present,
+// returning normalized search queries suitable for Spotify or SoundCloud matching.
+func CleanYouTubeMetadata(rawTitle, rawArtist string) (cleanTitle, cleanArtist, primaryQuery, fallbackQuery string) {
+	artist, hadTopicSuffix := stripYouTubeTopicSuffix(collapseWhitespace(rawArtist))
+	title := stripNoisyYouTubeTitleTags(collapseWhitespace(rawTitle))
+
+	if !hadTopicSuffix {
+		if left, right, ok := splitArtistSongTitle(title); ok {
+			cleanArtist = left
+			cleanTitle = right
+			primaryQuery = collapseWhitespace(cleanArtist + " " + cleanTitle)
+			fallbackQuery = cleanTitle
+			return cleanTitle, cleanArtist, primaryQuery, fallbackQuery
+		}
+	}
+
+	cleanTitle = title
+	if hadTopicSuffix {
+		cleanArtist = artist
+	} else {
+		cleanArtist = stripGenericChannelSuffixes(artist)
+	}
+	if cleanTitle == "" {
+		return "", cleanArtist, cleanArtist, ""
+	}
+	if cleanArtist == "" || strings.Contains(strings.ToLower(cleanTitle), strings.ToLower(cleanArtist)) {
+		primaryQuery = cleanTitle
+	} else {
+		primaryQuery = collapseWhitespace(cleanTitle + " " + cleanArtist)
+	}
+	fallbackQuery = cleanTitle
+	return cleanTitle, cleanArtist, primaryQuery, fallbackQuery
+}
+
+func stripNoisyYouTubeTitleTags(title string) string {
+	cur := title
+	for i := 0; i < 4; i++ {
+		next := ytTitleTagRe.ReplaceAllStringFunc(cur, func(match string) string {
+			if len(match) < 2 {
+				return match
+			}
+			inner := match[1 : len(match)-1]
+			if isNoisyYouTubeTag(inner) {
+				return ""
+			}
+			return match
+		})
+		next = collapseWhitespace(next)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
+func isNoisyYouTubeTag(inner string) bool {
+	s := strings.ToLower(collapseWhitespace(inner))
+	if s == "" {
+		return true
+	}
+	s = strings.ReplaceAll(s, "m/v", "mv")
+	tokens := strings.FieldsFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '/' || r == '|' || r == ',' || r == '-' || r == '&' || r == '+'
+	})
+	if len(tokens) == 0 {
+		return true
+	}
+	hasStrongNoisy := false
+	for _, tok := range tokens {
+		if _, preserve := ytPreservedTagWord[tok]; preserve {
+			return false
+		}
+		if _, noisy := ytNoisyTagWord[tok]; !noisy {
+			return false
+		}
+		if _, strong := ytStrongNoisyTagWord[tok]; strong {
+			hasStrongNoisy = true
+		}
+	}
+	return hasStrongNoisy
+}
+
+func splitArtistSongTitle(title string) (artist, song string, ok bool) {
+	bestIdx := -1
+	bestSepLen := 0
+	for _, sep := range ytTitleSeparators {
+		if idx := strings.Index(title, sep); idx >= 0 {
+			if bestIdx < 0 || idx < bestIdx {
+				bestIdx = idx
+				bestSepLen = len(sep)
+			}
+		}
+	}
+	if bestIdx < 0 {
+		return "", "", false
+	}
+	left := collapseWhitespace(title[:bestIdx])
+	right := collapseWhitespace(title[bestIdx+bestSepLen:])
+	if left == "" || right == "" {
+		return "", "", false
+	}
+	return left, right, true
+}
+
+func stripYouTubeTopicSuffix(artist string) (string, bool) {
+	a := collapseWhitespace(artist)
+	const suffix = " - topic"
+	if len(a) >= len(suffix) && strings.EqualFold(a[len(a)-len(suffix):], suffix) {
+		return collapseWhitespace(a[:len(a)-len(suffix)]), true
+	}
+	return a, false
+}
+
+func stripGenericChannelSuffixes(artist string) string {
+	a, _ := stripYouTubeTopicSuffix(artist)
+	for {
+		next := a
+		lower := strings.ToLower(next)
+		switch {
+		case lower == "official" || lower == "vevo":
+			next = ""
+		case strings.HasSuffix(lower, " - official"):
+			next = next[:len(next)-len(" - official")]
+		case strings.HasSuffix(lower, " official channel"):
+			next = next[:len(next)-len(" official channel")]
+		case strings.HasSuffix(lower, " official music"):
+			next = next[:len(next)-len(" official music")]
+		case strings.HasSuffix(lower, " official"):
+			next = next[:len(next)-len(" official")]
+		case strings.HasSuffix(lower, " vevo"):
+			next = next[:len(next)-len(" vevo")]
+		case strings.HasSuffix(lower, "vevo"):
+			next = next[:len(next)-len("vevo")]
+		}
+		next = collapseWhitespace(next)
+		if next == a {
+			break
+		}
+		a = next
+	}
+	return a
+}
+
+func collapseWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 type ytPlayerResponse struct {
@@ -355,50 +521,6 @@ type ytVideoRenderer struct {
 	Thumbnail     struct {
 		Thumbnails []ytDlpThumbnail `json:"thumbnails"`
 	} `json:"thumbnail"`
-}
-
-func parseYouTubeSearchHTML(htmlBody []byte) (*ResolvedTrack, error) {
-	rawJSON, ok := extractAssignedJSON(string(htmlBody), "ytInitialData")
-	if !ok {
-		return nil, fmt.Errorf("no matching track found")
-	}
-	var root any
-	if err := json.Unmarshal([]byte(rawJSON), &root); err != nil {
-		return nil, fmt.Errorf("parse youtube search data: %w", err)
-	}
-
-	var found *ResolvedTrack
-	walkJSONForKey(root, "videoRenderer", func(val any) bool {
-		b, err := json.Marshal(val)
-		if err != nil {
-			return false
-		}
-		var vr ytVideoRenderer
-		if err := json.Unmarshal(b, &vr); err != nil {
-			return false
-		}
-		if !isValidYouTubeID(vr.VideoID) {
-			return false
-		}
-		title := vr.Title.String()
-		if title == "" {
-			return false
-		}
-		found = &ResolvedTrack{
-			Source:       SourceYouTube,
-			URL:          CanonicalYouTubeURL(vr.VideoID),
-			Title:        title,
-			Artist:       firstNonEmpty(vr.OwnerText.String(), vr.LongByline.String(), vr.ShortByline.String()),
-			DurationMs:   parseYouTubeLengthMs(vr.LengthSeconds, vr.LengthText.String()),
-			ThumbnailURL: pickThumbnail("", vr.Thumbnail.Thumbnails),
-		}
-		return true
-	})
-
-	if found == nil {
-		return nil, fmt.Errorf("no matching track found")
-	}
-	return found, nil
 }
 
 func parseYouTubePlaylistHTML(htmlBody []byte, maxPlaylist int) ([]ResolvedTrack, error) {

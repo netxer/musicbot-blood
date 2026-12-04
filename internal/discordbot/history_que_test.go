@@ -125,11 +125,11 @@ func TestPlayHistory_RecordedFromQueueAndSpotifyStateChanges(t *testing.T) {
 	}
 	resolver := &fakeMediaResolver{
 		results: map[string]*media.ResolvedTrack{
-			"https://www.youtube.com/watch?v=hist1": {
-				Source:     media.SourceYouTube,
-				URL:        "https://www.youtube.com/watch?v=hist1",
-				Title:      "Queued YT Song",
-				Artist:     "YT Artist",
+			"https://soundcloud.com/artist/hist1": {
+				Source:     media.SourceSoundCloud,
+				URL:        "https://soundcloud.com/artist/hist1",
+				Title:      "Queued SC Song",
+				Artist:     "SC Artist",
 				DurationMs: 210000,
 			},
 		},
@@ -153,14 +153,14 @@ func TestPlayHistory_RecordedFromQueueAndSpotifyStateChanges(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1) Enqueue a YouTube track -> starts immediately and records in play_history.
-	if _, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=hist1", "user-123", false); err != nil {
-		t.Fatalf("Enqueue YT: %v", err)
+	// 1) Enqueue a SoundCloud track -> starts immediately and records in play_history.
+	if _, err := qc.Enqueue(ctx, "https://soundcloud.com/artist/hist1", "user-123", false); err != nil {
+		t.Fatalf("Enqueue SC: %v", err)
 	}
 
-	// 2) Finish YT track so Spotify context mode resumes, then emit a Spotify OnStateChange.
+	// 2) Finish SC track so Spotify context mode resumes, then emit a Spotify OnStateChange.
 	if _, err := qc.Skip(ctx); err != nil {
-		t.Fatalf("Skip YT: %v", err)
+		t.Fatalf("Skip SC: %v", err)
 	}
 	spSess.onState(&spotify.Status{
 		Connected: true,
@@ -196,7 +196,7 @@ func TestPlayHistory_RecordedFromQueueAndSpotifyStateChanges(t *testing.T) {
 	if rows[0].Title != "Spotify Direct Track" || rows[0].URL != "https://open.spotify.com/track/spotHist1" || rows[0].Artist != "Artist One, Artist Two" {
 		t.Fatalf("unexpected newest history row: %+v", rows[0])
 	}
-	if rows[1].Title != "Queued YT Song" || rows[1].RequestedBy != "user-123" || rows[1].Source != "youtube" {
+	if rows[1].Title != "Queued SC Song" || rows[1].RequestedBy != "user-123" || rows[1].Source != "soundcloud" {
 		t.Fatalf("unexpected older history row: %+v", rows[1])
 	}
 }

@@ -21,7 +21,7 @@ Sink Input #11
 	Properties:
 		application.name = "Google Chrome"
 		application.process.id = "2002"
-		musicbot.role = "youtube"
+		musicbot.role = "external"
 
 Sink Input #12
 	Sink: 3

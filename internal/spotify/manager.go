@@ -102,7 +102,6 @@ type ManagerImpl struct {
 	pendingByState map[string]*pendingLink
 	sessions       map[string]*websdkSession
 	metricsFn      func() WebMetrics
-	ytLinkHandler  http.Handler
 }
 
 // NewManager initializes the Spotify OAuth2 callback server, internal player server, and session manager.
@@ -146,12 +145,11 @@ func NewManager(cfg *config.Config, log *slog.Logger) (Manager, error) {
 		sessions:        make(map[string]*websdkSession),
 	}
 
-	oauthHandler := newOAuthWebHandlerWithExtras(
+	oauthHandler := newOAuthWebHandler(
 		cfg.SpotifyDeviceName,
 		redirectPath,
 		m.currentMetrics,
 		m.handleOAuthCallback,
-		m.currentYouTubeLinkHandler,
 	)
 
 	internalMux := http.NewServeMux()
@@ -192,20 +190,6 @@ func (m *ManagerImpl) SetMetricsFunc(fn func() WebMetrics) {
 	m.mu.Lock()
 	m.metricsFn = fn
 	m.mu.Unlock()
-}
-
-// SetYouTubeLinkHandler mounts an HTTP handler for /ytlink routes on the existing public web server.
-func (m *ManagerImpl) SetYouTubeLinkHandler(h http.Handler) {
-	m.mu.Lock()
-	m.ytLinkHandler = h
-	m.mu.Unlock()
-}
-
-func (m *ManagerImpl) currentYouTubeLinkHandler() http.Handler {
-	m.mu.Lock()
-	h := m.ytLinkHandler
-	m.mu.Unlock()
-	return h
 }
 
 func (m *ManagerImpl) currentMetrics() WebMetrics {
@@ -1228,7 +1212,7 @@ func (s *websdkSession) IsAudioOnly() bool {
 }
 
 // PauseSpotifyOnly pauses Spotify playback without resetting the shared audio pipeline buffer
-// (safe to call while YouTube/SoundCloud is actively streaming into the same sink).
+// (safe to call while SoundCloud is actively streaming into the same sink).
 func (s *websdkSession) PauseSpotifyOnly(ctx context.Context) error {
 	if err := s.sendCommand(ctx, "pause", nil); err == nil {
 		return nil
@@ -1247,7 +1231,7 @@ func (s *websdkSession) PauseSpotifyOnly(ctx context.Context) error {
 }
 
 // SetSpotifyAudioMuted mutes or unmutes Chrome's PulseAudio sink-input(s) on this session's sink
-// so Spotify audio cannot bleed over YouTube/SoundCloud playback.
+// so Spotify audio cannot bleed over SoundCloud playback.
 func (s *websdkSession) SetSpotifyAudioMuted(ctx context.Context, muted bool) error {
 	var pid int
 	if s.chromeCmd != nil && s.chromeCmd.Process != nil {
@@ -1279,6 +1263,30 @@ func (s *websdkSession) ResolveSpotifyItem(ctx context.Context, rawInput string)
 		DurationMs:   durationMs,
 		ThumbnailURL: thumbURL,
 	}, nil
+}
+
+// SearchSpotifyTrack searches Spotify for a track matching the given title, artist, and expected duration.
+func (s *websdkSession) SearchSpotifyTrack(ctx context.Context, title, artist string, expectedDurationMs int64) (*QueueResult, error) {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return nil, fmt.Errorf("spotify session is closed")
+	}
+	if s.manager == nil || s.manager.playerAPI == nil || s.tokens == nil {
+		return nil, fmt.Errorf("spotify session unavailable for search")
+	}
+
+	var res *QueueResult
+	_, err := s.doWithTokenRetry(ctx, func(tok string) error {
+		var searchErr error
+		res, searchErr = s.manager.playerAPI.SearchTrack(ctx, tok, title, artist, expectedDurationMs)
+		return searchErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 // PlayTrackURI starts playback of a single Spotify track or episode URI on this session's device.

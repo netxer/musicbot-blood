@@ -44,6 +44,7 @@ func TestAudioOnlySession_BehaviorAndCleanup(t *testing.T) {
 		PauseSpotifyOnly(context.Context) error
 		SetSpotifyAudioMuted(context.Context, bool) error
 		ResolveSpotifyItem(context.Context, string) (*QueueResult, error)
+		SearchSpotifyTrack(context.Context, string, string, int64) (*QueueResult, error)
 		PlayTrackURI(context.Context, string) error
 		Seek(context.Context, int64) error
 	} = sess
@@ -54,8 +55,8 @@ func TestAudioOnlySession_BehaviorAndCleanup(t *testing.T) {
 	if sess.PulseSinkName() != "mb_ao_guild1_abcd" {
 		t.Fatalf("PulseSinkName() = %q, want mb_ao_guild1_abcd", sess.PulseSinkName())
 	}
-	if sess.DeviceName() != "YouTube / SoundCloud Mode" {
-		t.Fatalf("DeviceName() = %q, want YouTube / SoundCloud Mode", sess.DeviceName())
+	if sess.DeviceName() != "SoundCloud Mode" {
+		t.Fatalf("DeviceName() = %q, want SoundCloud Mode", sess.DeviceName())
 	}
 	if sess.AuthPrompt() != nil {
 		t.Fatalf("AuthPrompt() = %v, want nil", sess.AuthPrompt())
@@ -65,7 +66,7 @@ func TestAudioOnlySession_BehaviorAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Status error: %v", err)
 	}
-	if st.Connected || !st.Stopped || st.DeviceName != "YouTube / SoundCloud Mode" || st.Volume != 75 || st.VolumeSteps != 100 || st.Track != nil {
+	if st.Connected || !st.Stopped || st.DeviceName != "SoundCloud Mode" || st.Volume != 75 || st.VolumeSteps != 100 || st.Track != nil {
 		t.Fatalf("unexpected initial Status: %+v", st)
 	}
 
@@ -103,6 +104,9 @@ func TestAudioOnlySession_BehaviorAndCleanup(t *testing.T) {
 	// Spotify-only actions return ErrNotLinked.
 	if _, err := sess.ResolveSpotifyItem(ctx, "spotify:track:123"); !errors.Is(err, ErrNotLinked) {
 		t.Fatalf("ResolveSpotifyItem err = %v, want ErrNotLinked", err)
+	}
+	if _, err := sess.SearchSpotifyTrack(ctx, "Song Title", "Artist", 180000); !errors.Is(err, ErrNotLinked) {
+		t.Fatalf("SearchSpotifyTrack err = %v, want ErrNotLinked", err)
 	}
 	if err := sess.PlayTrackURI(ctx, "spotify:track:123"); !errors.Is(err, ErrNotLinked) {
 		t.Fatalf("PlayTrackURI err = %v, want ErrNotLinked", err)

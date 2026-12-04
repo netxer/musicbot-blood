@@ -419,15 +419,15 @@ func TestSongBenchmarkTracker_ExternalTrackLifecycleAndSpotifyIsolation(t *testi
 
 	item := state.QueueItem{
 		GuildID:    "guild-ext",
-		Source:     "youtube",
-		URL:        "https://www.youtube.com/watch?v=ext123",
-		Title:      "YT LoFi Stream",
-		Artist:     "", // should fall back to "YouTube"
+		Source:     "soundcloud",
+		URL:        "https://soundcloud.com/dj/ext123",
+		Title:      "SC LoFi Stream",
+		Artist:     "", // should fall back to "SoundCloud"
 		DurationMs: 90000,
 	}
 	tracker.OnExternalStart(item, 0, false)
 
-	// Stray Spotify state/ticks while YT is playing must NOT clobber or finalize the external benchmark!
+	// Stray Spotify state/ticks while SoundCloud is playing must NOT clobber or finalize the external benchmark!
 	now = now.Add(5 * time.Second)
 	tracker.OnState(newTrackStatus("", "", nil, 0, 0, false, false, true))
 	tracker.OnPositionTick(spotify.PositionTick{TrackURI: "spotify:track:stray", PositionMs: 1000, DurationMs: 180000})
@@ -463,7 +463,7 @@ func TestSongBenchmarkTracker_ExternalTrackLifecycleAndSpotifyIsolation(t *testi
 		t.Fatalf("got %d rows, want 1: %+v", len(rows), rows)
 	}
 	b := rows[0]
-	if b.TrackURI != item.URL || b.TrackName != item.Title || b.Artists != "YouTube" {
+	if b.TrackURI != item.URL || b.TrackName != item.Title || b.Artists != "SoundCloud" {
 		t.Fatalf("external benchmark metadata mismatch: %+v", b)
 	}
 	if b.ActualWallMs != 70000 || b.PlayedSpotifyMs != 70000 || b.DriftMs != 0 || b.PauseCount != 1 || b.SeekCount != 1 || b.EndReason != "completed" || b.Anomaly != "" {

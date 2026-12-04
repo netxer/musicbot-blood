@@ -26,6 +26,8 @@ type queueFakeSpotify struct {
 	prevCount      int
 	seekCalls      []int64
 	playTrackCalls []string
+	searchCalls    []string
+	searchTrackFn  func(ctx context.Context, title, artist string, expectedDurationMs int64) (*spotify.QueueResult, error)
 	resetCalls     int
 	stopResetCalls int
 	muted          bool
@@ -71,6 +73,20 @@ func (f *queueFakeSpotify) PlayTrackURI(_ context.Context, uri string) error {
 	f.playTrackCalls = append(f.playTrackCalls, uri)
 	f.mu.Unlock()
 	return nil
+}
+func (f *queueFakeSpotify) SearchSpotifyTrack(ctx context.Context, title, artist string, expectedDurationMs int64) (*spotify.QueueResult, error) {
+	f.mu.Lock()
+	f.searchCalls = append(f.searchCalls, fmt.Sprintf("%s|%s|%d", title, artist, expectedDurationMs))
+	fn := f.searchTrackFn
+	audioOnly := f.audioOnly
+	f.mu.Unlock()
+	if audioOnly {
+		return nil, spotify.ErrNotLinked
+	}
+	if fn != nil {
+		return fn(ctx, title, artist, expectedDurationMs)
+	}
+	return nil, spotify.ErrNoMatch
 }
 func (f *queueFakeSpotify) Pause(context.Context) error {
 	if f.audioOnly {
@@ -141,12 +157,16 @@ type fakeMediaResolver struct {
 	mu        sync.Mutex
 	results   map[string]*media.ResolvedTrack
 	playlists map[string][]media.ResolvedTrack
+	ytMeta    map[string][]media.ResolvedTrack
+	scSearch  map[string]*media.ResolvedTrack
 	streams   map[string]struct {
 		url     string
 		headers map[string]string
 	}
-	calls       []string
-	streamCalls []string
+	calls         []string
+	ytMetaCalls   []string
+	scSearchCalls []string
+	streamCalls   []string
 }
 
 func (r *fakeMediaResolver) Resolve(_ context.Context, target string, hintSource media.Source) (*media.ResolvedTrack, error) {
@@ -203,6 +223,50 @@ func (r *fakeMediaResolver) ResolveStream(_ context.Context, trackURL string) (s
 		return st.url, st.headers, nil
 	}
 	return "https://cdn.example/stream?u=" + trackURL, map[string]string{"User-Agent": "TestAgent"}, nil
+}
+
+func (r *fakeMediaResolver) ResolveYouTubeMetadata(_ context.Context, rawURL string, maxPlaylist int) ([]media.ResolvedTrack, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ytMetaCalls = append(r.ytMetaCalls, rawURL)
+	if tracks, ok := r.ytMeta[rawURL]; ok {
+		isPl := media.IsPlaylistURL(rawURL) || len(tracks) > 1
+		limit := maxPlaylist
+		if limit <= 0 {
+			limit = media.DefaultMaxPlaylistTracks
+		}
+		if len(tracks) > limit {
+			tracks = tracks[:limit]
+		}
+		out := make([]media.ResolvedTrack, len(tracks))
+		copy(out, tracks)
+		return out, isPl, nil
+	}
+	return nil, false, fmt.Errorf("no YouTube metadata mocked for %s", rawURL)
+}
+
+func (r *fakeMediaResolver) ResolveSoundCloudSearch(_ context.Context, query string) (*media.ResolvedTrack, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.scSearchCalls = append(r.scSearchCalls, query)
+	if rt, ok := r.scSearch[query]; ok {
+		if rt == nil {
+			return nil, fmt.Errorf("no SoundCloud search match for %q", query)
+		}
+		cp := *rt
+		return &cp, nil
+	}
+	// If scSearch map is configured explicitly, treat missing keys as miss.
+	if r.scSearch != nil {
+		return nil, fmt.Errorf("no SoundCloud search match for %q", query)
+	}
+	return &media.ResolvedTrack{
+		Source:     media.SourceSoundCloud,
+		URL:        "https://soundcloud.com/search/" + strings.ReplaceAll(strings.ToLower(strings.TrimSpace(query)), " ", "-"),
+		Title:      query,
+		Artist:     "SoundCloud Artist",
+		DurationMs: 180000,
+	}, nil
 }
 
 func (r *fakeMediaResolver) streamCallCount(trackURL string) int {
@@ -324,11 +388,11 @@ func TestQueueCoordinator_UnifiedFIFOAndSpotifyResume(t *testing.T) {
 
 	res := &fakeMediaResolver{
 		results: map[string]*media.ResolvedTrack{
-			"https://www.youtube.com/watch?v=yt1": {
-				Source:     media.SourceYouTube,
-				URL:        "https://www.youtube.com/watch?v=yt1",
-				Title:      "YT Track 1",
-				Artist:     "YT Channel",
+			"https://soundcloud.com/dj/sc1": {
+				Source:     media.SourceSoundCloud,
+				URL:        "https://soundcloud.com/dj/sc1",
+				Title:      "SC Track 1",
+				Artist:     "SC Channel",
 				DurationMs: 150000,
 			},
 			"https://soundcloud.com/dj/sc3": {
@@ -351,10 +415,10 @@ func TestQueueCoordinator_UnifiedFIFOAndSpotifyResume(t *testing.T) {
 	// Seed Spotify state so coordinator knows Song A is playing.
 	qc.OnSpotifyState(sp.status)
 
-	// Queue YT #1, Spotify #2, SoundCloud #3 while Song A is actively playing.
-	r1, err := qc.EnqueueInput(ctx, "https://www.youtube.com/watch?v=yt1", "u1")
+	// Queue SC #1, Spotify #2, SoundCloud #3 while Song A is actively playing.
+	r1, err := qc.EnqueueInput(ctx, "https://soundcloud.com/dj/sc1", "u1")
 	if err != nil || r1.StartedNow || r1.QueuePosition != 1 {
-		t.Fatalf("enqueue YT #1 = (%+v, %v), want queued at #1", r1, err)
+		t.Fatalf("enqueue SC #1 = (%+v, %v), want queued at #1", r1, err)
 	}
 	r2, err := qc.EnqueueInput(ctx, "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT", "u2")
 	if err != nil || r2.StartedNow || r2.QueuePosition != 2 {
@@ -384,24 +448,24 @@ func TestQueueCoordinator_UnifiedFIFOAndSpotifyResume(t *testing.T) {
 		},
 	})
 
-	// Coordinator must have paused Spotify and started YT #1!
+	// Coordinator must have paused Spotify and started SC #1!
 	if !qc.IsPlayingExternal() {
-		t.Fatal("expected coordinator to switch to YT #1 after Song A ended")
+		t.Fatal("expected coordinator to switch to SC #1 after Song A ended")
 	}
-	if opts := player.lastOpts(); opts.TrackURL != "https://www.youtube.com/watch?v=yt1" || !opts.NormalizeLoudness {
-		t.Fatalf("lastOpts = %+v, want yt1 with NormalizeLoudness=true", opts)
+	if opts := player.lastOpts(); opts.TrackURL != "https://soundcloud.com/dj/sc1" || !opts.NormalizeLoudness {
+		t.Fatalf("lastOpts = %+v, want sc1 with NormalizeLoudness=true", opts)
 	}
 	sp.mu.Lock()
 	if sp.pauseCount < 1 {
 		t.Fatalf("pauseCount = %d, want >= 1", sp.pauseCount)
 	}
 	if !sp.muted {
-		t.Fatal("expected Chrome/Spotify sink-input to be muted during YouTube playback")
+		t.Fatal("expected Chrome/Spotify sink-input to be muted during SoundCloud playback")
 	}
 	pausesBeforeAutoPlay := sp.pauseCount
 	sp.mu.Unlock()
 
-	// Simulate Spotify Web Playback SDK auto-playing Song B after track load finishes while YouTube is playing.
+	// Simulate Spotify Web Playback SDK auto-playing Song B after track load finishes while SoundCloud is playing.
 	qc.OnSpotifyState(&spotify.Status{
 		Connected:  true,
 		Stopped:    false,
@@ -416,14 +480,14 @@ func TestQueueCoordinator_UnifiedFIFOAndSpotifyResume(t *testing.T) {
 	})
 	sp.mu.Lock()
 	if sp.pauseCount <= pausesBeforeAutoPlay {
-		t.Fatalf("expected coordinator to re-pause Spotify when it reported unpaused during YouTube playback (pauseCount=%d)", sp.pauseCount)
+		t.Fatalf("expected coordinator to re-pause Spotify when it reported unpaused during SoundCloud playback (pauseCount=%d)", sp.pauseCount)
 	}
 	if !sp.muted {
-		t.Fatal("expected Spotify audio to remain muted during YouTube playback")
+		t.Fatal("expected Spotify audio to remain muted during SoundCloud playback")
 	}
 	sp.mu.Unlock()
 
-	// YT #1 finishes naturally -> coordinator pops Spotify #2, unmutes Chrome, and plays via PlayTrackURI.
+	// SC #1 finishes naturally -> coordinator pops Spotify #2, unmutes Chrome, and plays via PlayTrackURI.
 	player.finishLast(true, nil)
 	waitUntil(t, time.Second, func() bool {
 		sp.mu.Lock()
@@ -549,19 +613,19 @@ func TestQueueCoordinator_StreamCacheLoudnormAndPrewarm(t *testing.T) {
 	}
 	res := &fakeMediaResolver{
 		results: map[string]*media.ResolvedTrack{
-			"https://www.youtube.com/watch?v=first": {
-				Source:      media.SourceYouTube,
-				URL:         "https://www.youtube.com/watch?v=first",
+			"https://soundcloud.com/dj/first": {
+				Source:      media.SourceSoundCloud,
+				URL:         "https://soundcloud.com/dj/first",
 				Title:       "First Song",
 				Artist:      "Creator A",
 				DurationMs:  180000,
-				StreamURL:   "https://rr1.googlevideo.com/first",
-				HTTPHeaders: map[string]string{"Referer": "https://www.youtube.com/"},
+				StreamURL:   "https://cf-hls-media.sndcdn.com/first",
+				HTTPHeaders: map[string]string{"Referer": "https://soundcloud.com/"},
 				ResolvedAt:  time.Now(),
 			},
-			"https://www.youtube.com/watch?v=second": {
-				Source:     media.SourceYouTube,
-				URL:        "https://www.youtube.com/watch?v=second",
+			"https://soundcloud.com/dj/second": {
+				Source:     media.SourceSoundCloud,
+				URL:        "https://soundcloud.com/dj/second",
 				Title:      "Second Song",
 				Artist:     "Creator B",
 				DurationMs: 200000,
@@ -572,8 +636,8 @@ func TestQueueCoordinator_StreamCacheLoudnormAndPrewarm(t *testing.T) {
 			url     string
 			headers map[string]string
 		}{
-			"https://www.youtube.com/watch?v=second": {
-				url:     "https://rr2.googlevideo.com/prewarmed",
+			"https://soundcloud.com/dj/second": {
+				url:     "https://cf-hls-media.sndcdn.com/prewarmed",
 				headers: map[string]string{"User-Agent": "PrewarmUA"},
 			},
 		},
@@ -584,15 +648,15 @@ func TestQueueCoordinator_StreamCacheLoudnormAndPrewarm(t *testing.T) {
 	defer qc.Close()
 
 	ctx := context.Background()
-	if _, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=first", "u1", false); err != nil {
+	if _, err := qc.Enqueue(ctx, "https://soundcloud.com/dj/first", "u1", false); err != nil {
 		t.Fatalf("Enqueue first: %v", err)
 	}
 
 	opts1 := player.lastOpts()
-	if opts1.StreamURL != "https://rr1.googlevideo.com/first" {
+	if opts1.StreamURL != "https://cf-hls-media.sndcdn.com/first" {
 		t.Fatalf("first StreamURL = %q, want cached stream URL", opts1.StreamURL)
 	}
-	if opts1.HTTPHeaders["Referer"] != "https://www.youtube.com/" {
+	if opts1.HTTPHeaders["Referer"] != "https://soundcloud.com/" {
 		t.Fatalf("first HTTPHeaders = %v", opts1.HTTPHeaders)
 	}
 	if !opts1.NormalizeLoudness {
@@ -603,15 +667,15 @@ func TestQueueCoordinator_StreamCacheLoudnormAndPrewarm(t *testing.T) {
 	}
 
 	// Queue second track at #1 -> triggers background ResolveStream pre-warming!
-	if _, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=second", "u1", false); err != nil {
+	if _, err := qc.Enqueue(ctx, "https://soundcloud.com/dj/second", "u1", false); err != nil {
 		t.Fatalf("Enqueue second: %v", err)
 	}
 	waitUntil(t, time.Second, func() bool {
-		_, _, ok := qc.lookupCachedStream("https://www.youtube.com/watch?v=second")
+		_, _, ok := qc.lookupCachedStream("https://soundcloud.com/dj/second")
 		return ok
 	})
-	if res.streamCallCount("https://www.youtube.com/watch?v=second") != 1 {
-		t.Fatalf("expected 1 ResolveStream call for second track, got %d", res.streamCallCount("https://www.youtube.com/watch?v=second"))
+	if res.streamCallCount("https://soundcloud.com/dj/second") != 1 {
+		t.Fatalf("expected 1 ResolveStream call for second track, got %d", res.streamCallCount("https://soundcloud.com/dj/second"))
 	}
 
 	// Skip to second track -> must receive the pre-warmed StreamURL + HTTPHeaders!
@@ -619,8 +683,8 @@ func TestQueueCoordinator_StreamCacheLoudnormAndPrewarm(t *testing.T) {
 		t.Fatalf("Skip: %v", err)
 	}
 	opts2 := player.lastOpts()
-	if opts2.TrackURL != "https://www.youtube.com/watch?v=second" ||
-		opts2.StreamURL != "https://rr2.googlevideo.com/prewarmed" ||
+	if opts2.TrackURL != "https://soundcloud.com/dj/second" ||
+		opts2.StreamURL != "https://cf-hls-media.sndcdn.com/prewarmed" ||
 		opts2.HTTPHeaders["User-Agent"] != "PrewarmUA" ||
 		!opts2.NormalizeLoudness {
 		t.Fatalf("pre-warmed start options mismatch: %+v", opts2)
@@ -643,8 +707,8 @@ func TestQueueCoordinator_PlaylistExpansionPlayNextAndAudioOnlySpotifyError(t *t
 	fiftyTracks := make([]media.ResolvedTrack, 50)
 	for i := range fiftyTracks {
 		fiftyTracks[i] = media.ResolvedTrack{
-			Source:     media.SourceYouTube,
-			URL:        fmt.Sprintf("https://www.youtube.com/watch?v=big%02d", i+1),
+			Source:     media.SourceSoundCloud,
+			URL:        fmt.Sprintf("https://soundcloud.com/dj/big-%02d", i+1),
 			Title:      fmt.Sprintf("Big %02d", i+1),
 			Artist:     "Playlist Artist",
 			DurationMs: 120000,
@@ -653,20 +717,20 @@ func TestQueueCoordinator_PlaylistExpansionPlayNextAndAudioOnlySpotifyError(t *t
 
 	res := &fakeMediaResolver{
 		results: map[string]*media.ResolvedTrack{
-			"https://www.youtube.com/watch?v=seed": {
-				Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=seed", Title: "Seed", DurationMs: 100000,
+			"https://soundcloud.com/dj/seed": {
+				Source: media.SourceSoundCloud, URL: "https://soundcloud.com/dj/seed", Title: "Seed", DurationMs: 100000,
 			},
-			"https://www.youtube.com/watch?v=existing": {
-				Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=existing", Title: "Existing", DurationMs: 100000,
+			"https://soundcloud.com/dj/existing": {
+				Source: media.SourceSoundCloud, URL: "https://soundcloud.com/dj/existing", Title: "Existing", DurationMs: 100000,
 			},
 		},
 		playlists: map[string][]media.ResolvedTrack{
-			"https://www.youtube.com/playlist?list=PLsmall": {
-				{Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=p1", Title: "P1", DurationMs: 100000},
-				{Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=p2", Title: "P2", DurationMs: 110000},
-				{Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=p3", Title: "P3", DurationMs: 120000},
+			"https://soundcloud.com/dj/sets/small": {
+				{Source: media.SourceSoundCloud, URL: "https://soundcloud.com/dj/p1", Title: "P1", DurationMs: 100000},
+				{Source: media.SourceSoundCloud, URL: "https://soundcloud.com/dj/p2", Title: "P2", DurationMs: 110000},
+				{Source: media.SourceSoundCloud, URL: "https://soundcloud.com/dj/p3", Title: "P3", DurationMs: 120000},
 			},
-			"https://www.youtube.com/playlist?list=PLbig": fiftyTracks,
+			"https://soundcloud.com/dj/sets/big": fiftyTracks,
 		},
 	}
 	player := &fakeExtPlayer{}
@@ -682,15 +746,15 @@ func TestQueueCoordinator_PlaylistExpansionPlayNextAndAudioOnlySpotifyError(t *t
 	}
 
 	// Start Seed playing, queue Existing at #1.
-	if _, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=seed", "u1", false); err != nil {
+	if _, err := qc.Enqueue(ctx, "https://soundcloud.com/dj/seed", "u1", false); err != nil {
 		t.Fatalf("Enqueue seed: %v", err)
 	}
-	if _, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=existing", "u1", false); err != nil {
+	if _, err := qc.Enqueue(ctx, "https://soundcloud.com/dj/existing", "u1", false); err != nil {
 		t.Fatalf("Enqueue existing: %v", err)
 	}
 
 	// Enqueue 3-track playlist with play_next=true -> must preserve P1, P2, P3 order ahead of Existing!
-	plRes, err := qc.Enqueue(ctx, "https://www.youtube.com/playlist?list=PLsmall", "u2", true)
+	plRes, err := qc.Enqueue(ctx, "https://soundcloud.com/dj/sets/small", "u2", true)
 	if err != nil {
 		t.Fatalf("Enqueue play_next playlist: %v", err)
 	}
@@ -713,7 +777,7 @@ func TestQueueCoordinator_PlaylistExpansionPlayNextAndAudioOnlySpotifyError(t *t
 	}
 
 	// 50-track playlist sets Truncated=true.
-	bigRes, err := qc.Enqueue(ctx, "https://www.youtube.com/playlist?list=PLbig", "u3", false)
+	bigRes, err := qc.Enqueue(ctx, "https://soundcloud.com/dj/sets/big", "u3", false)
 	if err != nil {
 		t.Fatalf("Enqueue big playlist: %v", err)
 	}
@@ -750,9 +814,9 @@ func TestQueueCoordinator_PauseResumeSeekExternalAndSpotifyFallback(t *testing.T
 	}
 	res := &fakeMediaResolver{
 		results: map[string]*media.ResolvedTrack{
-			"https://www.youtube.com/watch?v=seekme": {
-				Source:     media.SourceYouTube,
-				URL:        "https://www.youtube.com/watch?v=seekme",
+			"https://soundcloud.com/dj/seekme": {
+				Source:     media.SourceSoundCloud,
+				URL:        "https://soundcloud.com/dj/seekme",
 				Title:      "Seekable Song",
 				Artist:     "Creator",
 				DurationMs: 120000,
@@ -783,7 +847,7 @@ func TestQueueCoordinator_PauseResumeSeekExternalAndSpotifyFallback(t *testing.T
 	sp.mu.Unlock()
 
 	// Start external track, advance simulated position to 42s, then Pause.
-	if _, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=seekme", "u1", false); err != nil {
+	if _, err := qc.Enqueue(ctx, "https://soundcloud.com/dj/seekme", "u1", false); err != nil {
 		t.Fatalf("Enqueue seekme: %v", err)
 	}
 	simPos.Store(42000)
@@ -804,7 +868,7 @@ func TestQueueCoordinator_PauseResumeSeekExternalAndSpotifyFallback(t *testing.T
 	}
 	// Verify persisted paused state in SQLite.
 	saved, _ := st.GetSession(ctx, "g-ctrl")
-	if saved == nil || !saved.ExtPaused || saved.ExtWasPlaying || saved.ExtPositionMs != 42000 || saved.ExtURL != "https://www.youtube.com/watch?v=seekme" {
+	if saved == nil || !saved.ExtPaused || saved.ExtWasPlaying || saved.ExtPositionMs != 42000 || saved.ExtURL != "https://soundcloud.com/dj/seekme" {
 		t.Fatalf("persisted paused state mismatch: %+v", saved)
 	}
 
@@ -870,10 +934,10 @@ func TestQueueCoordinator_MoveShuffleAndPrewarmRefresh(t *testing.T) {
 	}
 	res := &fakeMediaResolver{
 		results: map[string]*media.ResolvedTrack{
-			"https://www.youtube.com/watch?v=cur": {Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=cur", Title: "Current", StreamURL: "https://cdn/cur", ResolvedAt: time.Now()},
-			"https://www.youtube.com/watch?v=q1":  {Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=q1", Title: "Q1"},
-			"https://www.youtube.com/watch?v=q2":  {Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=q2", Title: "Q2"},
-			"https://www.youtube.com/watch?v=q3":  {Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=q3", Title: "Q3"},
+			"https://soundcloud.com/dj/cur": {Source: media.SourceSoundCloud, URL: "https://soundcloud.com/dj/cur", Title: "Current", StreamURL: "https://cdn/cur", ResolvedAt: time.Now()},
+			"https://soundcloud.com/dj/q1":  {Source: media.SourceSoundCloud, URL: "https://soundcloud.com/dj/q1", Title: "Q1"},
+			"https://soundcloud.com/dj/q2":  {Source: media.SourceSoundCloud, URL: "https://soundcloud.com/dj/q2", Title: "Q2"},
+			"https://soundcloud.com/dj/q3":  {Source: media.SourceSoundCloud, URL: "https://soundcloud.com/dj/q3", Title: "Q3"},
 		},
 	}
 	player := &fakeExtPlayer{}
@@ -882,10 +946,10 @@ func TestQueueCoordinator_MoveShuffleAndPrewarmRefresh(t *testing.T) {
 	defer qc.Close()
 
 	ctx := context.Background()
-	_, _ = qc.Enqueue(ctx, "https://www.youtube.com/watch?v=cur", "u1", false)
-	_, _ = qc.Enqueue(ctx, "https://www.youtube.com/watch?v=q1", "u1", false)
-	_, _ = qc.Enqueue(ctx, "https://www.youtube.com/watch?v=q2", "u1", false)
-	_, _ = qc.Enqueue(ctx, "https://www.youtube.com/watch?v=q3", "u1", false)
+	_, _ = qc.Enqueue(ctx, "https://soundcloud.com/dj/cur", "u1", false)
+	_, _ = qc.Enqueue(ctx, "https://soundcloud.com/dj/q1", "u1", false)
+	_, _ = qc.Enqueue(ctx, "https://soundcloud.com/dj/q2", "u1", false)
+	_, _ = qc.Enqueue(ctx, "https://soundcloud.com/dj/q3", "u1", false)
 
 	// Move #3 (Q3) to #1 -> Q3 becomes head and gets pre-warmed!
 	moved, err := qc.Move(ctx, 3, 1)
@@ -893,7 +957,7 @@ func TestQueueCoordinator_MoveShuffleAndPrewarmRefresh(t *testing.T) {
 		t.Fatalf("Move(3, 1) = (%+v, %v), want Q3", moved, err)
 	}
 	waitUntil(t, time.Second, func() bool {
-		_, _, ok := qc.lookupCachedStream("https://www.youtube.com/watch?v=q3")
+		_, _, ok := qc.lookupCachedStream("https://soundcloud.com/dj/q3")
 		return ok
 	})
 
@@ -937,9 +1001,9 @@ func TestQueueCoordinator_ExternalPersistenceTickerAndRestore(t *testing.T) {
 	}
 	res := &fakeMediaResolver{
 		results: map[string]*media.ResolvedTrack{
-			"https://www.youtube.com/watch?v=pers1": {
-				Source:     media.SourceYouTube,
-				URL:        "https://www.youtube.com/watch?v=pers1",
+			"https://soundcloud.com/dj/pers1": {
+				Source:     media.SourceSoundCloud,
+				URL:        "https://soundcloud.com/dj/pers1",
 				Title:      "Persist Song",
 				Artist:     "Persist Artist",
 				DurationMs: 240000,
@@ -954,7 +1018,7 @@ func TestQueueCoordinator_ExternalPersistenceTickerAndRestore(t *testing.T) {
 	simPos.Store(55000)
 	qc.extPosFn = func(*media.PlaybackHandle) int64 { return simPos.Load() }
 
-	if _, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=pers1", "u1", false); err != nil {
+	if _, err := qc.Enqueue(ctx, "https://soundcloud.com/dj/pers1", "u1", false); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 
@@ -980,8 +1044,8 @@ func TestQueueCoordinator_ExternalPersistenceTickerAndRestore(t *testing.T) {
 
 	if err := qc2.RestoreExternalPlayback(ctx, state.SavedSession{
 		GuildID:       "g-pers",
-		ExtSource:     "youtube",
-		ExtURL:        "https://www.youtube.com/watch?v=pers1",
+		ExtSource:     "soundcloud",
+		ExtURL:        "https://soundcloud.com/dj/pers1",
 		ExtTitle:      "Persist Song",
 		ExtArtist:     "Persist Artist",
 		ExtDurationMs: 240000,
@@ -990,7 +1054,7 @@ func TestQueueCoordinator_ExternalPersistenceTickerAndRestore(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RestoreExternalPlayback (playing): %v", err)
 	}
-	if opts := player2.lastOpts(); opts.StartPosMs != 88000 || opts.TrackURL != "https://www.youtube.com/watch?v=pers1" || !opts.NormalizeLoudness {
+	if opts := player2.lastOpts(); opts.StartPosMs != 88000 || opts.TrackURL != "https://soundcloud.com/dj/pers1" || !opts.NormalizeLoudness {
 		t.Fatalf("RestoreExternalPlayback playing opts = %+v", opts)
 	}
 	if extSt := qc2.ExternalStatus(); extSt == nil || extSt.Paused || extSt.PositionMs != 88000 {
@@ -1152,7 +1216,7 @@ func TestQueueCoordinator_EnqueueReturnsErrorWhenStartFails(t *testing.T) {
 	qc.tailDrainWait = 0
 	defer qc.Close()
 
-	res, err := qc.Enqueue(context.Background(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "u1", false)
+	res, err := qc.Enqueue(context.Background(), "https://soundcloud.com/dj/failstart", "u1", false)
 	if err == nil {
 		t.Fatalf("expected Enqueue to return startup error, got nil (res=%+v)", res)
 	}
@@ -1178,7 +1242,7 @@ func TestQueueCoordinator_AdvanceDoesNotWedgeAfterConsecutiveErrors(t *testing.T
 	defer qc.Close()
 
 	// Start an initial external track.
-	res, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=firsttrack1", "u1", false)
+	res, err := qc.Enqueue(ctx, "https://soundcloud.com/dj/firsttrack1", "u1", false)
 	if err != nil || !res.StartedNow {
 		t.Fatalf("initial Enqueue: res=%+v err=%v", res, err)
 	}
@@ -1206,8 +1270,8 @@ func TestQueueCoordinator_AdvanceDoesNotWedgeAfterConsecutiveErrors(t *testing.T
 		t.Fatal("coordinator remained wedged in queue-managing mode after consecutive advance failures")
 	}
 
-	// A subsequent valid YouTube enqueue must auto-start immediately.
-	res2, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=nextvalid12", "u1", false)
+	// A subsequent valid SoundCloud enqueue must auto-start immediately.
+	res2, err := qc.Enqueue(ctx, "https://soundcloud.com/dj/nextvalid12", "u1", false)
 	if err != nil {
 		t.Fatalf("follow-up Enqueue error: %v", err)
 	}
@@ -1267,7 +1331,7 @@ func TestQueueCoordinator_SeekFailureCleansUpBenchmarkAndPersistence(t *testing.
 	qc.SetBenchmarkTracker(tracker)
 	defer qc.Close()
 
-	res, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=seektrack01", "u1", false)
+	res, err := qc.Enqueue(ctx, "https://soundcloud.com/dj/seektrack01", "u1", false)
 	if err != nil || !res.StartedNow {
 		t.Fatalf("Enqueue: res=%+v err=%v", res, err)
 	}
@@ -1310,5 +1374,430 @@ func TestQueueCoordinator_SeekFailureCleansUpBenchmarkAndPersistence(t *testing.
 	}
 	if !foundSpotify {
 		t.Fatalf("expected Spotify benchmark after failed external seek to be recorded; rows=%+v", rows)
+	}
+}
+
+func TestQueueCoordinator_YouTubeSingleToSpotifyPriority(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "yt_sp.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	sp := &queueFakeSpotify{
+		fakeSession: fakeSession{status: &spotify.Status{Connected: true, Stopped: true}},
+		sinkName:    "mb_yt_sp",
+		searchTrackFn: func(_ context.Context, title, artist string, expectedDurationMs int64) (*spotify.QueueResult, error) {
+			if title != "Get Lucky" || artist != "Daft Punk" || expectedDurationMs != 248000 {
+				return nil, fmt.Errorf("unexpected cleaned query: title=%q artist=%q dur=%d", title, artist, expectedDurationMs)
+			}
+			return &spotify.QueueResult{
+				URI:        "spotify:track:69kOkLUCkxIZYexIgSG8rq",
+				Title:      "Get Lucky (Radio Edit)",
+				Artists:    []string{"Daft Punk", "Pharrell Williams"},
+				DurationMs: 248000,
+			}, nil
+		},
+	}
+	res := &fakeMediaResolver{
+		ytMeta: map[string][]media.ResolvedTrack{
+			"https://www.youtube.com/watch?v=5NV6Rdv1a3I": {
+				{
+					Source:     media.SourceYouTube,
+					URL:        "https://www.youtube.com/watch?v=5NV6Rdv1a3I",
+					Title:      "Daft Punk - Get Lucky (Official Audio) [4K]",
+					Artist:     "DaftPunkVEVO",
+					DurationMs: 248000,
+				},
+			},
+		},
+	}
+	player := &fakeExtPlayer{}
+	qc := newQueueCoordinator("g-yt-sp", 80, st, sp, res, player, slog.New(slog.DiscardHandler))
+	qc.tailDrainWait = 0
+	defer qc.Close()
+
+	addRes, err := qc.Enqueue(context.Background(), "https://www.youtube.com/watch?v=5NV6Rdv1a3I", "u1", false)
+	if err != nil {
+		t.Fatalf("Enqueue YouTube -> Spotify: %v", err)
+	}
+	if !addRes.MatchedFromYouTube || !addRes.StartedNow {
+		t.Fatalf("unexpected QueueAddResult: %+v", addRes)
+	}
+	if addRes.Item.Source != string(media.SourceSpotify) || addRes.Item.URL != "spotify:track:69kOkLUCkxIZYexIgSG8rq" {
+		t.Fatalf("expected bridged Spotify item, got %+v", addRes.Item)
+	}
+	if player.startCount() != 0 {
+		t.Fatalf("MediaPlayer must never be called for YouTube->Spotify bridge, got %d starts", player.startCount())
+	}
+	sp.mu.Lock()
+	playCalls := append([]string(nil), sp.playTrackCalls...)
+	sp.mu.Unlock()
+	if len(playCalls) != 1 || playCalls[0] != "spotify:track:69kOkLUCkxIZYexIgSG8rq" {
+		t.Fatalf("PlayTrackURI calls = %v", playCalls)
+	}
+	msg := formatQueueAddMessage(addRes)
+	if !strings.Contains(msg, "(Spotify, matched from YouTube)") {
+		t.Fatalf("formatQueueAddMessage = %q, expected '(Spotify, matched from YouTube)'", msg)
+	}
+}
+
+func TestQueueCoordinator_YouTubeSingleFallbackToSoundCloud(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "yt_sc_fb.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	sp := &queueFakeSpotify{
+		fakeSession: fakeSession{status: &spotify.Status{Connected: true, Stopped: true}},
+		sinkName:    "mb_yt_fb",
+		searchTrackFn: func(context.Context, string, string, int64) (*spotify.QueueResult, error) {
+			return nil, spotify.ErrNoMatch
+		},
+	}
+	res := &fakeMediaResolver{
+		ytMeta: map[string][]media.ResolvedTrack{
+			"https://youtu.be/rare12345": {
+				{
+					Source:     media.SourceYouTube,
+					URL:        "https://www.youtube.com/watch?v=rare12345",
+					Title:      "Rare Remix (Official Video)",
+					Artist:     "Underground Artist - Topic",
+					DurationMs: 195000,
+				},
+			},
+		},
+		scSearch: map[string]*media.ResolvedTrack{
+			"Rare Remix Underground Artist": {
+				Source:     media.SourceSoundCloud,
+				URL:        "https://soundcloud.com/underground/rare-remix",
+				Title:      "Rare Remix",
+				Artist:     "Underground Artist",
+				DurationMs: 195000,
+				StreamURL:  "https://cf.sndcdn.com/rare-remix",
+				ResolvedAt: time.Now(),
+			},
+		},
+	}
+	player := &fakeExtPlayer{}
+	qc := newQueueCoordinator("g-yt-fb", 80, st, sp, res, player, slog.New(slog.DiscardHandler))
+	qc.tailDrainWait = 0
+	defer qc.Close()
+
+	addRes, err := qc.Enqueue(context.Background(), "https://youtu.be/rare12345", "u1", false)
+	if err != nil {
+		t.Fatalf("Enqueue YouTube -> SoundCloud fallback: %v", err)
+	}
+	if !addRes.MatchedFromYouTube || !addRes.StartedNow {
+		t.Fatalf("unexpected QueueAddResult: %+v", addRes)
+	}
+	if addRes.Item.Source != string(media.SourceSoundCloud) || addRes.Item.URL != "https://soundcloud.com/underground/rare-remix" {
+		t.Fatalf("expected SoundCloud fallback item, got %+v", addRes.Item)
+	}
+	if opts := player.lastOpts(); opts.TrackURL != "https://soundcloud.com/underground/rare-remix" || opts.Source != media.SourceSoundCloud {
+		t.Fatalf("expected MediaPlayer to stream SoundCloud URL, got %+v", opts)
+	}
+	msg := formatQueueAddMessage(addRes)
+	if !strings.Contains(msg, "(SoundCloud, matched from YouTube)") {
+		t.Fatalf("formatQueueAddMessage = %q, expected '(SoundCloud, matched from YouTube)'", msg)
+	}
+}
+
+func TestQueueCoordinator_YouTubeSingleAudioOnlySkipsSpotify(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "yt_ao.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	sp := &queueFakeSpotify{
+		fakeSession: fakeSession{status: &spotify.Status{Stopped: true}},
+		sinkName:    "mb_yt_ao",
+		audioOnly:   true,
+	}
+	res := &fakeMediaResolver{
+		ytMeta: map[string][]media.ResolvedTrack{
+			"https://www.youtube.com/watch?v=aoTrack11": {
+				{
+					Source:     media.SourceYouTube,
+					URL:        "https://www.youtube.com/watch?v=aoTrack11",
+					Title:      "Artist X - Midnight Drive (Lyrics)",
+					Artist:     "Uploader",
+					DurationMs: 210000,
+				},
+			},
+		},
+		scSearch: map[string]*media.ResolvedTrack{
+			"Artist X Midnight Drive": {
+				Source:     media.SourceSoundCloud,
+				URL:        "https://soundcloud.com/artistx/midnight-drive",
+				Title:      "Midnight Drive",
+				Artist:     "Artist X",
+				DurationMs: 210000,
+			},
+		},
+	}
+	player := &fakeExtPlayer{}
+	qc := newQueueCoordinator("g-yt-ao", 80, st, sp, res, player, slog.New(slog.DiscardHandler))
+	qc.tailDrainWait = 0
+	defer qc.Close()
+
+	addRes, err := qc.Enqueue(context.Background(), "https://www.youtube.com/watch?v=aoTrack11", "u1", false)
+	if err != nil {
+		t.Fatalf("Enqueue YouTube audio-only: %v", err)
+	}
+	sp.mu.Lock()
+	searchCalls := len(sp.searchCalls)
+	sp.mu.Unlock()
+	if searchCalls != 0 {
+		t.Fatalf("expected audio-only session to skip Spotify search, got %d calls", searchCalls)
+	}
+	if !addRes.MatchedFromYouTube || addRes.Item.Source != string(media.SourceSoundCloud) ||
+		addRes.Item.URL != "https://soundcloud.com/artistx/midnight-drive" {
+		t.Fatalf("unexpected audio-only bridged result: %+v", addRes)
+	}
+	if opts := player.lastOpts(); opts.TrackURL != "https://soundcloud.com/artistx/midnight-drive" {
+		t.Fatalf("expected SoundCloud stream, got %+v", opts)
+	}
+}
+
+func TestQueueCoordinator_YouTubePlaylistBridgesOrderAndSkipsUnmatched(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "yt_pl.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	sp := &queueFakeSpotify{
+		fakeSession: fakeSession{status: &spotify.Status{Connected: true, Stopped: true}},
+		sinkName:    "mb_yt_pl",
+		searchTrackFn: func(_ context.Context, title, _ string, _ int64) (*spotify.QueueResult, error) {
+			switch title {
+			case "First Song":
+				return &spotify.QueueResult{URI: "spotify:track:sp1", Title: "First Song", Artists: []string{"Art1"}, DurationMs: 180000}, nil
+			case "Third Song":
+				return &spotify.QueueResult{URI: "spotify:track:sp3", Title: "Third Song", Artists: []string{"Art3"}, DurationMs: 200000}, nil
+			default:
+				return nil, spotify.ErrNoMatch
+			}
+		},
+	}
+	res := &fakeMediaResolver{
+		ytMeta: map[string][]media.ResolvedTrack{
+			"https://www.youtube.com/playlist?list=PLbridge": {
+				{Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=v1", Title: "First Song", Artist: "Art1", DurationMs: 180000},
+				{Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=v2", Title: "Second Song", Artist: "Art2", DurationMs: 190000},
+				{Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=vmiss", Title: "Unmatchable Noise", Artist: "Nobody", DurationMs: 60000},
+				{Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=v3", Title: "Third Song", Artist: "Art3", DurationMs: 200000},
+			},
+		},
+		scSearch: map[string]*media.ResolvedTrack{
+			"Second Song Art2": {
+				Source:     media.SourceSoundCloud,
+				URL:        "https://soundcloud.com/art2/second-song",
+				Title:      "Second Song",
+				Artist:     "Art2",
+				DurationMs: 190000,
+			},
+		},
+	}
+	player := &fakeExtPlayer{}
+	qc := newQueueCoordinator("g-yt-pl", 80, st, sp, res, player, slog.New(slog.DiscardHandler))
+	qc.tailDrainWait = 0
+	defer qc.Close()
+
+	addRes, err := qc.Enqueue(context.Background(), "https://www.youtube.com/playlist?list=PLbridge", "u1", false)
+	if err != nil {
+		t.Fatalf("Enqueue YouTube playlist: %v", err)
+	}
+	if !addRes.MatchedFromYouTube || !addRes.IsPlaylist || addRes.TrackCount != 3 || addRes.SkippedCount != 1 || !addRes.StartedNow {
+		t.Fatalf("unexpected playlist QueueAddResult: %+v", addRes)
+	}
+	if addRes.Item.URL != "spotify:track:sp1" {
+		t.Fatalf("expected first track to be spotify:track:sp1, got %+v", addRes.Item)
+	}
+
+	upcoming, err := st.ListQueue(context.Background(), "g-yt-pl")
+	if err != nil {
+		t.Fatalf("ListQueue: %v", err)
+	}
+	if len(upcoming) != 2 {
+		t.Fatalf("len(upcoming) = %d, want 2: %+v", len(upcoming), upcoming)
+	}
+	if upcoming[0].URL != "https://soundcloud.com/art2/second-song" || upcoming[1].URL != "spotify:track:sp3" {
+		t.Fatalf("playlist order mismatch: %+v", upcoming)
+	}
+	msg := formatQueueAddMessage(addRes)
+	if !strings.Contains(msg, "Loaded **3** tracks (matched from YouTube)") || !strings.Contains(msg, "1 skipped — no match") {
+		t.Fatalf("formatQueueAddMessage = %q", msg)
+	}
+}
+
+func TestQueueCoordinator_PlainTextSearchSpotifyPriorityAndSoundCloudFallback(t *testing.T) {
+	ctx := context.Background()
+
+	// 1) Linked Spotify session matches plain-text search on Spotify first.
+	st1, err := state.Open(filepath.Join(t.TempDir(), "search_sp.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st1.Close() }()
+
+	sp1 := &queueFakeSpotify{
+		fakeSession: fakeSession{status: &spotify.Status{Connected: true, Stopped: true}},
+		sinkName:    "mb_search1",
+		searchTrackFn: func(_ context.Context, title, artist string, _ int64) (*spotify.QueueResult, error) {
+			if title != "daft punk get lucky" || artist != "" {
+				return nil, fmt.Errorf("unexpected search args title=%q artist=%q", title, artist)
+			}
+			return &spotify.QueueResult{
+				URI:        "spotify:track:searchHit1",
+				Title:      "Get Lucky",
+				Artists:    []string{"Daft Punk"},
+				DurationMs: 248000,
+			}, nil
+		},
+	}
+	res1 := &fakeMediaResolver{scSearch: map[string]*media.ResolvedTrack{}}
+	player1 := &fakeExtPlayer{}
+	qc1 := newQueueCoordinator("g-s1", 80, st1, sp1, res1, player1, slog.New(slog.DiscardHandler))
+	qc1.tailDrainWait = 0
+	defer qc1.Close()
+
+	r1, err := qc1.Enqueue(ctx, "daft punk get lucky", "u1", false)
+	if err != nil {
+		t.Fatalf("Enqueue search (Spotify hit): %v", err)
+	}
+	if r1.MatchedFromYouTube || r1.Item.Source != string(media.SourceSpotify) || r1.Item.URL != "spotify:track:searchHit1" {
+		t.Fatalf("unexpected search Spotify hit: %+v", r1)
+	}
+
+	// 2) Linked Spotify misses -> falls back to SoundCloud search.
+	st2, err := state.Open(filepath.Join(t.TempDir(), "search_sc.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	sp2 := &queueFakeSpotify{
+		fakeSession: fakeSession{status: &spotify.Status{Connected: true, Stopped: true}},
+		sinkName:    "mb_search2",
+		searchTrackFn: func(context.Context, string, string, int64) (*spotify.QueueResult, error) {
+			return nil, spotify.ErrNoMatch
+		},
+	}
+	res2 := &fakeMediaResolver{
+		scSearch: map[string]*media.ResolvedTrack{
+			"obscure soundcloud mix": {
+				Source:     media.SourceSoundCloud,
+				URL:        "https://soundcloud.com/dj/obscure-mix",
+				Title:      "Obscure Mix",
+				Artist:     "DJ",
+				DurationMs: 300000,
+			},
+		},
+	}
+	player2 := &fakeExtPlayer{}
+	qc2 := newQueueCoordinator("g-s2", 80, st2, sp2, res2, player2, slog.New(slog.DiscardHandler))
+	qc2.tailDrainWait = 0
+	defer qc2.Close()
+
+	r2, err := qc2.Enqueue(ctx, "obscure soundcloud mix", "u1", false)
+	if err != nil {
+		t.Fatalf("Enqueue search (SoundCloud fallback): %v", err)
+	}
+	if r2.MatchedFromYouTube || r2.Item.Source != string(media.SourceSoundCloud) || r2.Item.URL != "https://soundcloud.com/dj/obscure-mix" {
+		t.Fatalf("unexpected search SoundCloud fallback: %+v", r2)
+	}
+
+	// 3) Audio-only mode -> skips Spotify and searches SoundCloud directly.
+	sp3 := &queueFakeSpotify{
+		fakeSession: fakeSession{status: &spotify.Status{Stopped: true}},
+		sinkName:    "mb_search3",
+		audioOnly:   true,
+	}
+	qc3 := newQueueCoordinator("g-s3", 80, st2, sp3, res2, player2, slog.New(slog.DiscardHandler))
+	qc3.tailDrainWait = 0
+	defer qc3.Close()
+
+	r3, err := qc3.Enqueue(ctx, "obscure soundcloud mix", "u1", false)
+	if err != nil || r3.Item.Source != string(media.SourceSoundCloud) {
+		t.Fatalf("Enqueue search (audio-only): res=%+v err=%v", r3, err)
+	}
+	sp3.mu.Lock()
+	s3Calls := len(sp3.searchCalls)
+	sp3.mu.Unlock()
+	if s3Calls != 0 {
+		t.Fatalf("expected 0 Spotify search calls in audio-only mode, got %d", s3Calls)
+	}
+}
+
+func TestQueueCoordinator_LegacyYouTubeHandling(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "legacy_yt.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	sp := &queueFakeSpotify{
+		fakeSession: fakeSession{status: &spotify.Status{Connected: true, Stopped: true}},
+		sinkName:    "mb_legacy",
+		searchTrackFn: func(_ context.Context, title, _ string, _ int64) (*spotify.QueueResult, error) {
+			return &spotify.QueueResult{
+				URI:        "spotify:track:legacyBridged",
+				Title:      title,
+				Artists:    []string{"Legacy Artist"},
+				DurationMs: 180000,
+			}, nil
+		},
+	}
+	player := &fakeExtPlayer{}
+	qc := newQueueCoordinator("g-legacy", 80, st, sp, &fakeMediaResolver{}, player, slog.New(slog.DiscardHandler))
+	qc.tailDrainWait = 0
+	defer qc.Close()
+
+	// RestoreExternalPlayback rejects legacy ExtSource="youtube" without calling MediaPlayer.
+	if err := qc.RestoreExternalPlayback(ctx, state.SavedSession{
+		GuildID:       "g-legacy",
+		ExtSource:     "youtube",
+		ExtURL:        "https://www.youtube.com/watch?v=old1",
+		ExtTitle:      "Old YT",
+		ExtPositionMs: 10000,
+		ExtWasPlaying: true,
+	}); err == nil {
+		t.Fatal("expected RestoreExternalPlayback to reject legacy YouTube item")
+	}
+	if player.startCount() != 0 {
+		t.Fatalf("MediaPlayer must not be invoked for legacy YouTube restore, got %d", player.startCount())
+	}
+
+	// Legacy SourceYouTube item popped from SQLite play_queue is bridged on the fly.
+	if _, err := st.Enqueue(ctx, state.QueueItem{
+		GuildID:     "g-legacy",
+		Source:      string(media.SourceYouTube),
+		URL:         "https://www.youtube.com/watch?v=old2",
+		Title:       "Legacy Song",
+		Artist:      "Legacy Artist",
+		DurationMs:  180000,
+		RequestedBy: "u1",
+	}); err != nil {
+		t.Fatalf("st.Enqueue: %v", err)
+	}
+	qc.transitionMu.Lock()
+	err = qc.startNextFromQueueLocked(ctx)
+	qc.transitionMu.Unlock()
+	if err != nil {
+		t.Fatalf("startNextFromQueueLocked legacy YouTube bridge error: %v", err)
+	}
+	sp.mu.Lock()
+	playCalls := append([]string(nil), sp.playTrackCalls...)
+	sp.mu.Unlock()
+	if len(playCalls) != 1 || playCalls[0] != "spotify:track:legacyBridged" {
+		t.Fatalf("expected legacy queue item to bridge to Spotify, playCalls=%v", playCalls)
+	}
+	if player.startCount() != 0 {
+		t.Fatalf("MediaPlayer must not be invoked for YouTube URL, got %d", player.startCount())
 	}
 }

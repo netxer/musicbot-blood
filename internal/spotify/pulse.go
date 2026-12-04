@@ -50,8 +50,8 @@ func unloadModule(ctx context.Context, moduleID int) error {
 }
 
 // setSinkSpotifyInputsMute mutes or unmutes only Spotify Chrome's PulseAudio sink-input(s)
-// routed to sinkName, guaranteeing Spotify audio cannot bleed over YouTube/SoundCloud playback
-// while never muting pacat ("musicbot-ext") or YouTube Chrome ("musicbot.role=youtube").
+// routed to sinkName, guaranteeing Spotify audio cannot bleed over SoundCloud playback
+// while never muting pacat ("musicbot-ext").
 func setSinkSpotifyInputsMute(ctx context.Context, sinkName string, spotifyPID int, mute bool) error {
 	if strings.TrimSpace(sinkName) == "" {
 		return nil
@@ -118,7 +118,7 @@ func selectSpotifySinkInputs(
 		if curID == "" || curSink != sinkIdx {
 			return
 		}
-		if curApp == "musicbot-ext" || curRole == "youtube" {
+		if curApp == "musicbot-ext" {
 			return
 		}
 		if curRole == "spotify" {

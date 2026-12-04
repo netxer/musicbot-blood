@@ -996,7 +996,7 @@
                     </h1>
 
                     <p class="hero-lead">
-                        Stream Spotify Connect, YouTube, and SoundCloud directly into your voice channels with 48 kHz stereo Opus audio and end-to-end voice encryption.
+                        Stream Spotify Connect and SoundCloud directly into your voice channels (with YouTube links automatically matched to Spotify or SoundCloud) using 48 kHz stereo Opus audio and end-to-end voice encryption.
                     </p>
 
                     <div class="quality-header">
@@ -1069,7 +1069,7 @@
                         <button type="button" class="pill-btn pill-emerald" data-copy-cmd="/link">/link</button>
                     </div>
                     <p class="step-body">
-                        Run <code class="inline-code code-emerald">/link</code> in Discord to connect your Spotify Premium account (optional for YouTube/SoundCloud).
+                        Run <code class="inline-code code-emerald">/link</code> in Discord to connect your Spotify Premium account (optional for SoundCloud).
                     </p>
                 </div>
 
@@ -1200,21 +1200,21 @@
         const COMMANDS_DATA = [
             { cmd: '/link', args: '[callback_url]', cat: 'session', desc: 'Generate a private Spotify OAuth link (or finish linking with a pasted callback_url)' },
             { cmd: '/unlink', args: '', cat: 'session', desc: 'Disconnect and delete your saved Spotify credentials' },
-            { cmd: '/join', args: '[force]', cat: 'session', desc: 'Join your voice channel (uses your linked Spotify account if connected, or starts in YouTube/SoundCloud-only mode; force:true switches host or moves your stream from another server)' },
+            { cmd: '/join', args: '[force]', cat: 'session', desc: 'Join your voice channel (uses your linked Spotify account if connected, or starts in SoundCloud-only mode; force:true switches host or moves your stream from another server)' },
             { cmd: '/rejoin', args: '', cat: 'session', desc: 'Rejoin your voice channel and resume the last song played before the bot left (remembered in SQLite for 24 hours, then automatically deleted)' },
             { cmd: '/leave', args: '', cat: 'session', desc: "Leave this server's voice channel and tear down the active playback session" },
-            { cmd: '/que', args: '<song> [play_next]', cat: 'playback', desc: 'Add a Spotify link/URI, YouTube link/playlist/search query, or SoundCloud track/set (playlists expanded up to 50 tracks) to the queue; set play_next:true to insert at the front' },
+            { cmd: '/que', args: '<song> [play_next]', cat: 'playback', desc: 'Add a Spotify link/URI, SoundCloud track/set, search query, or YouTube link/playlist (automatically matched to Spotify or SoundCloud; playlists expanded up to 50 tracks) to the queue; set play_next:true to insert at the front' },
             { cmd: '/queue', args: '', cat: 'playback', desc: 'View the currently playing song and upcoming queue (with interactive control buttons)' },
             { cmd: '/remove', args: '<position>', cat: 'playback', desc: 'Remove a song from the queue by its 1-based position number from /queue' },
             { cmd: '/move', args: '<from> <to>', cat: 'playback', desc: 'Reorder a queued song from one 1-based position to another' },
             { cmd: '/shuffle', args: '', cat: 'playback', desc: "Randomly shuffle all upcoming songs in this server's queue" },
             { cmd: '/clear', args: '', cat: 'playback', desc: "Clear all upcoming songs from this server's queue" },
-            { cmd: '/pause', args: '', cat: 'playback', desc: 'Pause the currently playing Spotify, YouTube, or SoundCloud track' },
-            { cmd: '/resume', args: '', cat: 'playback', desc: 'Resume a paused Spotify, YouTube, or SoundCloud track' },
+            { cmd: '/pause', args: '', cat: 'playback', desc: 'Pause the currently playing Spotify or SoundCloud track' },
+            { cmd: '/resume', args: '', cat: 'playback', desc: 'Resume a paused Spotify or SoundCloud track' },
             { cmd: '/seek', args: '<position>', cat: 'playback', desc: 'Seek within the current track (e.g., 1:30 or seconds)' },
             { cmd: '/next', args: '', cat: 'playback', desc: 'Skip to the next song in the queue (or next Spotify track)' },
             { cmd: '/previous', args: '', cat: 'playback', desc: 'Go back to the previous song' },
-            { cmd: '/volume', args: '<percent>', cat: 'audio', desc: 'Set playback volume (0–100) for this server (applies live to both Spotify and YouTube/SoundCloud)' },
+            { cmd: '/volume', args: '<percent>', cat: 'audio', desc: 'Set playback volume (0–100) for this server (applies live to both Spotify and SoundCloud)' },
             { cmd: '/quality', args: '[level]', cat: 'audio', desc: 'View or switch the Opus encoder bitrate preset live mid-song (max 510 kbps, ultra 384 kbps, very_high 256 kbps, high 128 kbps, standard 96 kbps, low 64 kbps)' },
             { cmd: '/status', args: '', cat: 'audio', desc: "Show this server's active voice/playback status, audio quality, and your personal Spotify link status (with interactive control buttons)" },
             { cmd: '/benchmarks', args: '[count]', cat: 'audio', desc: 'Show recent per-song playback duration, drift, jitter/send gaps, underruns, and CPU benchmarks (1–10, default 5)' },
@@ -1384,7 +1384,7 @@
                     </div>
                     <div class="legal-block rack-recess">
                         <h3>3. Third-Party Services</h3>
-                        <p>Playback requests interact directly with <strong style="color:#E2E8F0;">Discord</strong>, <strong style="color:#E2E8F0;">Spotify</strong> (when linked), <strong style="color:#E2E8F0;">YouTube</strong>, and <strong style="color:#E2E8F0;">SoundCloud</strong>. We do not sell, rent, or share any user data with third-party advertisers or data brokers.</p>
+                        <p>Playback and metadata requests interact directly with <strong style="color:#E2E8F0;">Discord</strong>, <strong style="color:#E2E8F0;">Spotify</strong> (when linked), <strong style="color:#E2E8F0;">SoundCloud</strong>, and <strong style="color:#E2E8F0;">YouTube</strong> (metadata matching). We do not sell, rent, or share any user data with third-party advertisers or data brokers.</p>
                     </div>
                 `
             },
@@ -1406,7 +1406,7 @@
                     </div>
                     <div class="legal-block rack-recess">
                         <h3>3. Availability &amp; Disclaimer</h3>
-                        <p>${escapeHtml(DEVICE_NAME)} is provided on an <strong style="color:#E2E8F0;">"as-is"</strong> and <strong style="color:#E2E8F0;">"as-available"</strong> basis. While we strive for uninterrupted 48 kHz Opus streaming, uptime and third-party source availability (Spotify, YouTube, SoundCloud) are not guaranteed, and features may be updated or modified at any time.</p>
+                        <p>${escapeHtml(DEVICE_NAME)} is provided on an <strong style="color:#E2E8F0;">"as-is"</strong> and <strong style="color:#E2E8F0;">"as-available"</strong> basis. While we strive for uninterrupted 48 kHz Opus streaming, uptime and third-party source availability (Spotify, SoundCloud, and YouTube metadata) are not guaranteed, and features may be updated or modified at any time.</p>
                     </div>
                 `
             }

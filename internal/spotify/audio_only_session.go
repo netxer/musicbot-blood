@@ -13,14 +13,14 @@ import (
 )
 
 const (
-	audioOnlyDeviceName  = "YouTube / SoundCloud Mode"
+	audioOnlyDeviceName  = "SoundCloud Mode"
 	audioOnlyStopTimeout = 3 * time.Second
 )
 
 var _ Session = (*audioOnlySession)(nil)
 
 // audioOnlySession implements a Spotify-free voice session backed solely by a PulseAudio null sink,
-// parec capture, and Opus audio pipeline for YouTube/SoundCloud playback without linking Spotify.
+// parec capture, and Opus audio pipeline for SoundCloud playback without linking Spotify.
 type audioOnlySession struct {
 	pipeline     *audio.Pipeline
 	sinkName     string
@@ -104,6 +104,10 @@ func (s *audioOnlySession) ResumePlayback(_ context.Context, _, _ string, _ int6
 }
 
 func (s *audioOnlySession) ResolveSpotifyItem(_ context.Context, _ string) (*QueueResult, error) {
+	return nil, ErrNotLinked
+}
+
+func (s *audioOnlySession) SearchSpotifyTrack(_ context.Context, _, _ string, _ int64) (*QueueResult, error) {
 	return nil, ErrNotLinked
 }
 

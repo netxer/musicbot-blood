@@ -314,3 +314,175 @@ func TestPlayerAPIClient_Seek(t *testing.T) {
 		t.Fatalf("expected errNoActiveDevice on 404, got %v", err)
 	}
 }
+
+func TestPlayerAPIClient_SearchTrack(t *testing.T) {
+	t.Run("exact_match_and_query_params", func(t *testing.T) {
+		var gotAuth, gotPath, gotQ, gotType, gotLimit string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			gotPath = r.URL.Path
+			gotQ = r.URL.Query().Get("q")
+			gotType = r.URL.Query().Get("type")
+			gotLimit = r.URL.Query().Get("limit")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tracks": map[string]any{
+					"items": []map[string]any{
+						{
+							"uri":         "spotify:track:exact1",
+							"name":        "Midnight City",
+							"duration_ms": 243000,
+							"artists":     []map[string]string{{"name": "M83"}},
+							"album": map[string]any{
+								"images": []map[string]string{{"url": "https://i.scdn.co/image/m83.jpg"}},
+							},
+						},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		c := newPlayerAPIClient(srv.Client())
+		c.apiBaseURL = srv.URL
+
+		res, err := c.SearchTrack(context.Background(), "tok-search", "Midnight City", "M83", 244000)
+		if err != nil {
+			t.Fatalf("SearchTrack error: %v", err)
+		}
+		if gotAuth != "Bearer tok-search" || gotPath != "/v1/search" || gotQ != "Midnight City M83" || gotType != "track" || gotLimit != "5" {
+			t.Fatalf("unexpected request: auth=%q path=%q q=%q type=%q limit=%q", gotAuth, gotPath, gotQ, gotType, gotLimit)
+		}
+		if res.URI != "spotify:track:exact1" || res.Title != "Midnight City" || len(res.Artists) != 1 || res.Artists[0] != "M83" || res.DurationMs != 243000 || res.ThumbnailURL != "https://i.scdn.co/image/m83.jpg" {
+			t.Fatalf("unexpected QueueResult: %+v", res)
+		}
+	})
+
+	t.Run("title_artist_fallback_to_title_only", func(t *testing.T) {
+		var queries []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query().Get("q")
+			queries = append(queries, q)
+			if q == "Blinding Lights TheWeekndOfficialVEVO" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"tracks": map[string]any{"items": []any{}}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tracks": map[string]any{
+					"items": []map[string]any{
+						{
+							"uri":         "spotify:track:blinding1",
+							"name":        "Blinding Lights",
+							"duration_ms": 200040,
+							"artists":     []map[string]string{{"name": "The Weeknd"}},
+						},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		c := newPlayerAPIClient(srv.Client())
+		c.apiBaseURL = srv.URL
+
+		res, err := c.SearchTrack(context.Background(), "tok", "Blinding Lights", "TheWeekndOfficialVEVO", 200000)
+		if err != nil {
+			t.Fatalf("SearchTrack fallback error: %v", err)
+		}
+		if len(queries) != 2 || queries[0] != "Blinding Lights TheWeekndOfficialVEVO" || queries[1] != "Blinding Lights" {
+			t.Fatalf("expected 2 queries [combined, title], got %v", queries)
+		}
+		if res.URI != "spotify:track:blinding1" {
+			t.Fatalf("unexpected URI %q", res.URI)
+		}
+	})
+
+	t.Run("scoring_prefers_original_over_remix_and_snippet", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tracks": map[string]any{
+					"items": []map[string]any{
+						{
+							// Rank 0: remix with far duration
+							"uri":         "spotify:track:remix",
+							"name":        "Bohemian Rhapsody - Club Remix",
+							"duration_ms": 480000,
+							"artists":     []map[string]string{{"name": "Queen"}},
+						},
+						{
+							// Rank 1: 30s snippet (penalized >90s diff)
+							"uri":         "spotify:track:snippet",
+							"name":        "Bohemian Rhapsody",
+							"duration_ms": 30000,
+							"artists":     []map[string]string{{"name": "Queen"}},
+						},
+						{
+							// Rank 2: exact title + artist + matching duration
+							"uri":         "spotify:track:original",
+							"name":        "Bohemian Rhapsody",
+							"duration_ms": 354000,
+							"artists":     []map[string]string{{"name": "Queen"}},
+						},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		c := newPlayerAPIClient(srv.Client())
+		c.apiBaseURL = srv.URL
+
+		res, err := c.SearchTrack(context.Background(), "tok", "Bohemian Rhapsody", "Queen", 355000)
+		if err != nil {
+			t.Fatalf("SearchTrack error: %v", err)
+		}
+		if res.URI != "spotify:track:original" {
+			t.Fatalf("picked %q (%q), want spotify:track:original", res.URI, res.Title)
+		}
+	})
+
+	t.Run("errors_and_empty_results", func(t *testing.T) {
+		statusCode := http.StatusUnauthorized
+		body := `{"error":{"status":401,"message":"The access token expired"}}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(statusCode)
+			_, _ = io.WriteString(w, body)
+		}))
+		defer srv.Close()
+
+		c := newPlayerAPIClient(srv.Client())
+		c.apiBaseURL = srv.URL
+		ctx := context.Background()
+
+		// Empty title and artist short-circuits with ErrNoMatch.
+		if _, err := c.SearchTrack(ctx, "tok", "   ", "", 0); !errors.Is(err, ErrNoMatch) {
+			t.Fatalf("empty input err = %v, want ErrNoMatch", err)
+		}
+
+		// 401 -> ErrAuthExpired.
+		if _, err := c.SearchTrack(ctx, "bad-tok", "Song", "Artist", 0); !errors.Is(err, ErrAuthExpired) {
+			t.Fatalf("401 err = %v, want ErrAuthExpired", err)
+		}
+
+		// 429 -> apiStatusError.
+		statusCode = http.StatusTooManyRequests
+		body = `{"error":{"status":429,"message":"API rate limit exceeded"}}`
+		_, err := c.SearchTrack(ctx, "tok", "Song", "Artist", 0)
+		var apiErr *apiStatusError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("429 err = %v, want *apiStatusError with 429", err)
+		}
+
+		// Empty items (or items missing uri/name) -> ErrNoMatch.
+		statusCode = http.StatusOK
+		body = `{"tracks":{"items":[{"uri":"","name":"No URI"},{"uri":"spotify:track:noname","name":""}]}}`
+		if _, err := c.SearchTrack(ctx, "tok", "Song", "", 0); !errors.Is(err, ErrNoMatch) {
+			t.Fatalf("empty items err = %v, want ErrNoMatch", err)
+		}
+
+		// Non-matching candidate with zero title-token overlap -> ErrNoMatch (allows SoundCloud fallback).
+		body = `{"tracks":{"items":[{"uri":"spotify:track:unrelated","name":"Completely Different Track","duration_ms":180000,"artists":[{"name":"Random Artist"}]}]}}`
+		if _, err := c.SearchTrack(ctx, "tok", "Gameplay Commentary Vlog", "GamerChannel", 180000); !errors.Is(err, ErrNoMatch) {
+			t.Fatalf("unrelated track err = %v, want ErrNoMatch", err)
+		}
+	})
+}

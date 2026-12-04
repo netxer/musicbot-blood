@@ -47,8 +47,8 @@ func newTestExternalQueueCoordinator(paused bool) *queueCoordinator {
 		cancel: cancel,
 		mode:   modeQueueExternal,
 		currentItem: &state.QueueItem{
-			Source: "youtube",
-			URL:    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+			Source: "soundcloud",
+			URL:    "https://soundcloud.com/dj/test-track",
 			Title:  "Test Track",
 		},
 		volume:         80,
@@ -386,16 +386,16 @@ func TestBot_IdleDisconnect_ClearsPersistedQueue(t *testing.T) {
 
 	if _, err := st.Enqueue(ctx, state.QueueItem{
 		GuildID: guildID.String(),
-		Source:  "youtube",
-		URL:     "https://www.youtube.com/watch?v=idleQueue001",
+		Source:  "soundcloud",
+		URL:     "https://soundcloud.com/dj/idleQueue001",
 		Title:   "Queued Track 1",
 	}); err != nil {
 		t.Fatalf("Enqueue guild track: %v", err)
 	}
 	if _, err := st.Enqueue(ctx, state.QueueItem{
 		GuildID: otherGuildID.String(),
-		Source:  "youtube",
-		URL:     "https://www.youtube.com/watch?v=otherGuild01",
+		Source:  "soundcloud",
+		URL:     "https://soundcloud.com/dj/otherGuild01",
 		Title:   "Other Guild Track",
 	}); err != nil {
 		t.Fatalf("Enqueue other guild track: %v", err)
@@ -408,8 +408,8 @@ func TestBot_IdleDisconnect_ClearsPersistedQueue(t *testing.T) {
 	qc.mode = modeQueueExternal
 	qc.currentItem = &state.QueueItem{
 		GuildID: guildID.String(),
-		Source:  "youtube",
-		URL:     "https://www.youtube.com/watch?v=pausedTrack1",
+		Source:  "soundcloud",
+		URL:     "https://soundcloud.com/dj/pausedTrack1",
 		Title:   "Paused Track",
 	}
 	qc.externalPaused = true
@@ -464,16 +464,16 @@ func TestBot_EmptyChannelAutoLeave_ClearsPersistedQueue(t *testing.T) {
 
 	if _, err := st.Enqueue(ctx, state.QueueItem{
 		GuildID: guildID.String(),
-		Source:  "youtube",
-		URL:     "https://www.youtube.com/watch?v=emptyLeave01",
+		Source:  "soundcloud",
+		URL:     "https://soundcloud.com/dj/emptyLeave01",
 		Title:   "Stale Track",
 	}); err != nil {
 		t.Fatalf("Enqueue guild track: %v", err)
 	}
 	if _, err := st.Enqueue(ctx, state.QueueItem{
 		GuildID: otherGuildID.String(),
-		Source:  "youtube",
-		URL:     "https://www.youtube.com/watch?v=otherGuild02",
+		Source:  "soundcloud",
+		URL:     "https://soundcloud.com/dj/otherGuild02",
 		Title:   "Other Guild Track",
 	}); err != nil {
 		t.Fatalf("Enqueue other guild track: %v", err)

@@ -131,13 +131,6 @@ ON play_history (guild_id, played_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS bot_metrics (
 	key   TEXT PRIMARY KEY,
 	value INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS youtube_cookies (
-	discord_user_id TEXT PRIMARY KEY,
-	account_label   TEXT NOT NULL DEFAULT '',
-	cookies_json    TEXT NOT NULL,
-	updated_at      INTEGER NOT NULL
 );`
 
 var addColumnMigrations = []string{
@@ -159,11 +152,11 @@ var postMigrationStmts = []string{
 	`CREATE INDEX IF NOT EXISTS idx_play_queue_guild_sort ON play_queue (guild_id, sort_order ASC, id ASC);`,
 }
 
-// QueueItem represents one track waiting in a server's unified playback queue (Spotify, YouTube, or SoundCloud).
+// QueueItem represents one track waiting in a server's unified playback queue (Spotify or SoundCloud).
 type QueueItem struct {
 	ID           int64
 	GuildID      string
-	Source       string // "spotify", "youtube", "soundcloud"
+	Source       string // "spotify", "soundcloud"
 	URL          string // canonical URL or Spotify URI
 	Title        string
 	Artist       string
@@ -255,7 +248,7 @@ type LastPlayback struct {
 	ExpiresAt       time.Time
 }
 
-// HasTrack reports whether this snapshot contains a resumable Spotify or YouTube/SoundCloud track.
+// HasTrack reports whether this snapshot contains a resumable Spotify or SoundCloud track.
 func (l LastPlayback) HasTrack() bool {
 	return l.ExtURL != "" || l.TrackURI != "" || l.ContextURI != ""
 }
@@ -263,11 +256,11 @@ func (l LastPlayback) HasTrack() bool {
 // MaxPlayHistoryPerGuild caps how many played track records are kept per server.
 const MaxPlayHistoryPerGuild = 200
 
-// PlayHistoryItem represents one track that played in a server (Spotify, YouTube, or SoundCloud).
+// PlayHistoryItem represents one track that played in a server (Spotify or SoundCloud).
 type PlayHistoryItem struct {
 	ID          int64
 	GuildID     string
-	Source      string // "spotify", "youtube", "soundcloud"
+	Source      string // "spotify", "soundcloud"
 	URL         string // canonical web URL or URI
 	Title       string
 	Artist      string
@@ -515,7 +508,7 @@ func (s *Store) UpdatePosition(ctx context.Context, guildID string, positionMs i
 	return nil
 }
 
-// UpdateExternalPlayback persists active YouTube/SoundCloud playback metadata and position for guildID.
+// UpdateExternalPlayback persists active SoundCloud playback metadata and position for guildID.
 // Passing item == nil clears all ext_* columns.
 func (s *Store) UpdateExternalPlayback(
 	ctx context.Context,
@@ -1487,100 +1480,5 @@ func (s *Store) GetTotalSongsPlayed(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("query total songs played: %w", err)
 	}
 	return total, nil
-}
-
-// YouTubeCookieRecord stores a Discord user's linked YouTube browser cookies in SQLite.
-type YouTubeCookieRecord struct {
-	DiscordUserID string
-	AccountLabel  string
-	CookiesJSON   string
-	UpdatedAt     time.Time
-}
-
-// SaveYouTubeCookies upserts a Discord user's YouTube cookies into SQLite.
-func (s *Store) SaveYouTubeCookies(ctx context.Context, rec YouTubeCookieRecord) error {
-	userID := strings.TrimSpace(rec.DiscordUserID)
-	if userID == "" {
-		return fmt.Errorf("discord_user_id is required")
-	}
-	if strings.TrimSpace(rec.CookiesJSON) == "" {
-		return fmt.Errorf("cookies_json is required")
-	}
-	updatedAt := rec.UpdatedAt
-	if updatedAt.IsZero() {
-		updatedAt = time.Now().UTC()
-	}
-
-	const q = `
-INSERT INTO youtube_cookies (discord_user_id, account_label, cookies_json, updated_at)
-VALUES (?, ?, ?, ?)
-ON CONFLICT(discord_user_id) DO UPDATE SET
-	account_label = excluded.account_label,
-	cookies_json  = excluded.cookies_json,
-	updated_at    = excluded.updated_at;`
-
-	_, err := s.db.ExecContext(ctx, q, userID, strings.TrimSpace(rec.AccountLabel), rec.CookiesJSON, updatedAt.UnixMilli())
-	if err != nil {
-		return fmt.Errorf("save youtube cookies for user %s: %w", userID, err)
-	}
-	return nil
-}
-
-// GetYouTubeCookies retrieves a Discord user's linked YouTube cookies, or (nil, nil) if not linked.
-func (s *Store) GetYouTubeCookies(ctx context.Context, discordUserID string) (*YouTubeCookieRecord, error) {
-	userID := strings.TrimSpace(discordUserID)
-	if userID == "" {
-		return nil, nil
-	}
-
-	const q = `
-SELECT discord_user_id, account_label, cookies_json, updated_at
-FROM youtube_cookies
-WHERE discord_user_id = ?;`
-
-	var (
-		rec       YouTubeCookieRecord
-		updatedMs int64
-	)
-	err := s.db.QueryRowContext(ctx, q, userID).Scan(&rec.DiscordUserID, &rec.AccountLabel, &rec.CookiesJSON, &updatedMs)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("get youtube cookies for user %s: %w", userID, err)
-	}
-	rec.UpdatedAt = time.UnixMilli(updatedMs).UTC()
-	return &rec, nil
-}
-
-// YouTubeLinkStatus reports whether a Discord user has linked YouTube cookies in SQLite.
-func (s *Store) YouTubeLinkStatus(ctx context.Context, discordUserID string) (linked bool, accountLabel string, updatedAt time.Time, err error) {
-	userID := strings.TrimSpace(discordUserID)
-	if userID == "" {
-		return false, "", time.Time{}, nil
-	}
-	const q = `SELECT account_label, updated_at FROM youtube_cookies WHERE discord_user_id = ?;`
-	var updatedMs int64
-	scanErr := s.db.QueryRowContext(ctx, q, userID).Scan(&accountLabel, &updatedMs)
-	if errors.Is(scanErr, sql.ErrNoRows) {
-		return false, "", time.Time{}, nil
-	}
-	if scanErr != nil {
-		return false, "", time.Time{}, fmt.Errorf("query youtube link status for user %s: %w", userID, scanErr)
-	}
-	return true, accountLabel, time.UnixMilli(updatedMs).UTC(), nil
-}
-
-// DeleteYouTubeCookies removes a Discord user's linked YouTube cookies from SQLite.
-func (s *Store) DeleteYouTubeCookies(ctx context.Context, discordUserID string) error {
-	userID := strings.TrimSpace(discordUserID)
-	if userID == "" {
-		return nil
-	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM youtube_cookies WHERE discord_user_id = ?;`, userID)
-	if err != nil {
-		return fmt.Errorf("delete youtube cookies for user %s: %w", userID, err)
-	}
-	return nil
 }
 

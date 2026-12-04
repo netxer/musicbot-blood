@@ -31,9 +31,10 @@ import (
 )
 
 const (
-	voiceConnectTimeout   = 15 * time.Second
-	spotifyCallTimeout    = 5 * time.Second
-	spotifyQueueTimeout   = 30 * time.Second
+	voiceConnectTimeout         = 15 * time.Second
+	spotifyCallTimeout          = 5 * time.Second
+	spotifyQueueTimeout         = 30 * time.Second
+	spotifyPlaylistQueueTimeout = 2 * time.Minute
 	spotifyStartTimeout   = 35 * time.Second
 	spotifyResumeTimeout     = 20 * time.Second
 	spotifyLinkTimeout       = 20 * time.Second
@@ -103,7 +104,6 @@ type Bot struct {
 	store     SessionStore
 	resolver  MediaResolver
 	extPlayer MediaPlayer
-	ytLink    *media.YouTubeLinkManager
 	log       *slog.Logger
 	client    *bot.Client
 	sessions  *sessionRegistry
@@ -155,32 +155,8 @@ func New(cfg *config.Config, spManager spotify.Manager, store SessionStore, log 
 	if cfg.DataDir != "" {
 		cookiesPath = filepath.Join(cfg.DataDir, "cookies.txt")
 	}
-	ytCookieStore := newStateYouTubeCookieAdapter(store)
-	resolver := media.NewResolverWithOptions(cookiesPath, cfg.YouTubeBackend, ytCookieStore)
+	resolver := media.NewResolver(cookiesPath)
 	pulsePlayer := media.NewPulsePlayer(cookiesPath, log)
-	pulsePlayer.CookieLookup = ytCookieStore
-	browserPlayer := media.NewYouTubeBrowserPlayer(media.YouTubeBrowserConfig{
-		ChromeBin:     cfg.ChromeBin,
-		ChromeDisplay: cfg.ChromeDisplay,
-		IdleTimeout:   cfg.YouTubeChromeIdleTimeout,
-		CookieLookup:  ytCookieStore,
-		Log:           log,
-	})
-	hybridPlayer := media.NewHybridPlayer(cfg.YouTubeBackend, pulsePlayer, browserPlayer, log)
-
-	var ytLinkMgr *media.YouTubeLinkManager
-	if ytCookieStore != nil {
-		ytLinkMgr = media.NewYouTubeLinkManager(media.YouTubeLinkConfig{
-			PublicBaseURL: cfg.PublicBaseURL,
-			DeviceName:    cfg.SpotifyDeviceName,
-			Store:         ytCookieStore,
-			OnUnlink:      hybridPlayer.ClearUserCookies,
-			Log:           log,
-		})
-		if spYT, ok := spManager.(spotify.YouTubeLinkHandlerManager); ok && spYT != nil {
-			spYT.SetYouTubeLinkHandler(ytLinkMgr)
-		}
-	}
 
 	b := &Bot{
 		cfg:                  cfg,
@@ -188,8 +164,7 @@ func New(cfg *config.Config, spManager spotify.Manager, store SessionStore, log 
 		spotify:              spManager,
 		store:                store,
 		resolver:             resolver,
-		extPlayer:            hybridPlayer,
-		ytLink:               ytLinkMgr,
+		extPlayer:            pulsePlayer,
 		log:                  log.With("component", "discordbot"),
 		sessions:             newSessionRegistry(),
 		restoreCtx:           restoreCtx,
@@ -329,9 +304,6 @@ func (b *Bot) Close(ctx context.Context) {
 	}
 	b.opMu.Unlock()
 
-	if b.ytLink != nil {
-		_ = b.ytLink.Close()
-	}
 	if closer, ok := b.extPlayer.(io.Closer); ok && closer != nil {
 		_ = closer.Close()
 	}
@@ -364,23 +336,8 @@ func slashCommands() []discord.ApplicationCommandCreate {
 			Description: "Disconnect and delete your saved Spotify account credentials",
 		},
 		discord.SlashCommandCreate{
-			Name:        "ytlink",
-			Description: "Link your YouTube session cookies into SQLite (proxied HTTPS login or cookies.txt upload)",
-			Options: []discord.ApplicationCommandOption{
-				discord.ApplicationCommandOptionAttachment{
-					Name:        "cookies_file",
-					Description: "Optional: upload a Netscape cookies.txt directly into SQLite instead of browser login",
-					Required:    false,
-				},
-			},
-		},
-		discord.SlashCommandCreate{
-			Name:        "ytunlink",
-			Description: "Delete your saved YouTube session cookies from SQLite",
-		},
-		discord.SlashCommandCreate{
 			Name:        "join",
-			Description: "Join your voice channel (Spotify if linked, or YouTube/SoundCloud mode)",
+			Description: "Join your voice channel (Spotify if linked, or SoundCloud mode)",
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionBool{
 					Name:        "force",
@@ -399,11 +356,11 @@ func slashCommands() []discord.ApplicationCommandCreate {
 		},
 		discord.SlashCommandCreate{
 			Name:        "que",
-			Description: "Add a Spotify, YouTube, or SoundCloud song/playlist (or search query) to the queue",
+			Description: "Add a Spotify/SoundCloud song, YouTube link (matched to Spotify/SoundCloud), or search query",
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionString{
 					Name:        "song",
-					Description: "Spotify, YouTube, or SoundCloud URL/playlist, or a YouTube search query",
+					Description: "Spotify or SoundCloud URL/playlist, YouTube link/playlist, or a search query",
 					Required:    true,
 				},
 				discord.ApplicationCommandOptionBool{
@@ -475,11 +432,11 @@ func slashCommands() []discord.ApplicationCommandCreate {
 		},
 		discord.SlashCommandCreate{
 			Name:        "pause",
-			Description: "Pause the currently playing Spotify, YouTube, or SoundCloud track",
+			Description: "Pause the currently playing Spotify or SoundCloud track",
 		},
 		discord.SlashCommandCreate{
 			Name:        "resume",
-			Description: "Resume a paused Spotify, YouTube, or SoundCloud track",
+			Description: "Resume a paused Spotify or SoundCloud track",
 		},
 		discord.SlashCommandCreate{
 			Name:        "seek",
@@ -683,10 +640,6 @@ func (b *Bot) onApplicationCommand(e *events.ApplicationCommandInteractionCreate
 		go b.handleLink(e, userID, roleIDs)
 	case "unlink":
 		go b.handleUnlink(e, userID, roleIDs)
-	case "ytlink":
-		go b.handleYTLink(e, userID, roleIDs)
-	case "ytunlink":
-		go b.handleYTUnlink(e, userID, roleIDs)
 	case "join":
 		go b.handleJoin(e, guildID, userID, roleIDs, perms)
 	case "rejoin":
@@ -917,7 +870,7 @@ func (b *Bot) handleJoin(
 		if guildSess.ownerUserID == userID && !upgradingAudioOnly {
 			if guildSess.channelID == targetChannelID {
 				if guildSess.audioOnly && !wantAudioOnly {
-					b.replyEphemeral(e, fmt.Sprintf("Already connected to <#%s> in YouTube/SoundCloud mode. Run `/join force:true` to upgrade this session to your linked Spotify account.", targetChannelID))
+					b.replyEphemeral(e, fmt.Sprintf("Already connected to <#%s> in SoundCloud mode. Run `/join force:true` to upgrade this session to your linked Spotify account.", targetChannelID))
 					return
 				}
 				b.replyEphemeral(e, fmt.Sprintf("Already connected to <#%s>.", targetChannelID))
@@ -927,9 +880,9 @@ func (b *Bot) handleJoin(
 			if !force {
 				if guildSess.audioOnly {
 					if !wantAudioOnly {
-						b.replyEphemeral(e, fmt.Sprintf("This server already has an active YouTube/SoundCloud session hosted by <@%s>. Run `/join force:true` to upgrade to your Spotify account.", guildSess.ownerUserID))
+						b.replyEphemeral(e, fmt.Sprintf("This server already has an active SoundCloud session hosted by <@%s>. Run `/join force:true` to upgrade to your Spotify account.", guildSess.ownerUserID))
 					} else {
-						b.replyEphemeral(e, fmt.Sprintf("This server already has an active YouTube/SoundCloud session hosted by <@%s>. Wait until it ends, or run `/join force:true` to take over.", guildSess.ownerUserID))
+						b.replyEphemeral(e, fmt.Sprintf("This server already has an active SoundCloud session hosted by <@%s>. Wait until it ends, or run `/join force:true` to take over.", guildSess.ownerUserID))
 					}
 					return
 				}
@@ -973,7 +926,7 @@ func (b *Bot) handleJoin(
 	if hasGuild && guildSess.ownerUserID == userID && !upgradingAudioOnly {
 		if guildSess.channelID == targetChannelID {
 			if guildSess.audioOnly && !wantAudioOnly {
-				b.updateDeferredText(e, fmt.Sprintf("Already connected to <#%s> in YouTube/SoundCloud mode. Run `/join force:true` to upgrade this session to your linked Spotify account.", targetChannelID))
+				b.updateDeferredText(e, fmt.Sprintf("Already connected to <#%s> in SoundCloud mode. Run `/join force:true` to upgrade this session to your linked Spotify account.", targetChannelID))
 				return
 			}
 			b.updateDeferredText(e, fmt.Sprintf("Already connected to <#%s>.", targetChannelID))
@@ -997,7 +950,7 @@ func (b *Bot) handleJoin(
 	if hasGuild && guildSess.ownerUserID != userID {
 		if !force {
 			if guildSess.audioOnly {
-				b.updateDeferredText(e, fmt.Sprintf("This server already has an active YouTube/SoundCloud session hosted by <@%s>. Run `/join force:true` to take over.", guildSess.ownerUserID))
+				b.updateDeferredText(e, fmt.Sprintf("This server already has an active SoundCloud session hosted by <@%s>. Run `/join force:true` to take over.", guildSess.ownerUserID))
 			} else {
 				b.updateDeferredText(e, fmt.Sprintf("This server already has an active Spotify session hosted by <@%s>. Wait until it ends, or run `/join force:true` to switch to your Spotify account.", guildSess.ownerUserID))
 			}
@@ -1063,7 +1016,7 @@ func (b *Bot) handleJoin(
 			b.updateDeferredText(e, "Run `/link` first to connect your Spotify account.")
 		default:
 			if wantAudioOnly {
-				b.updateDeferredText(e, fmt.Sprintf("Failed to start YouTube/SoundCloud audio session: %v", err))
+				b.updateDeferredText(e, fmt.Sprintf("Failed to start SoundCloud audio session: %v", err))
 			} else {
 				b.updateDeferredText(e, fmt.Sprintf("Failed to start Spotify Connect session: %v", err))
 			}
@@ -1111,7 +1064,7 @@ func (b *Bot) handleJoin(
 			e,
 			guildID,
 			userID,
-			fmt.Sprintf("Joined <#%s> in **YouTube / SoundCloud mode**! Queue songs, playlists, or searches with `/que` (`/link` is optional — link anytime and run `/join force:true` to enable Spotify Connect).", targetChannelID),
+			fmt.Sprintf("Joined <#%s> in **SoundCloud mode**! Queue SoundCloud links, YouTube links (auto-matched to SoundCloud), or searches with `/que` (`/link` is optional — link anytime and run `/join force:true` to enable Spotify Connect).", targetChannelID),
 		)
 		return
 	}
@@ -1120,7 +1073,7 @@ func (b *Bot) handleJoin(
 			e,
 			guildID,
 			userID,
-			fmt.Sprintf("Upgraded <#%s> to <@%s>'s Spotify! Select **%s** in Spotify to start streaming (YouTube & SoundCloud `/que` continues to work too).", targetChannelID, userID, spSess.DeviceName()),
+			fmt.Sprintf("Upgraded <#%s> to <@%s>'s Spotify! Select **%s** in Spotify to start streaming (SoundCloud & YouTube-matched `/que` continues to work too).", targetChannelID, userID, spSess.DeviceName()),
 		)
 		return
 	}
@@ -1191,7 +1144,7 @@ func (b *Bot) handleRejoin(
 			return
 		}
 		if !ls.Linked {
-			b.replyEphemeral(e, "The last song was on Spotify — run `/link` to connect your Spotify Premium account, or `/join` for YouTube/SoundCloud mode.")
+			b.replyEphemeral(e, "The last song was on Spotify — run `/link` to connect your Spotify Premium account, or `/join` for SoundCloud mode.")
 			return
 		}
 		if userSess, hasUser := b.sessions.GetByUser(userID); hasUser && userSess.guildID != guildID {
@@ -1241,7 +1194,7 @@ func (b *Bot) rejoinGuildFromLastPlayback(
 		if !ok {
 			startCancel()
 			b.opMu.Unlock()
-			return "", fmt.Errorf("YouTube/SoundCloud-only mode is unavailable.")
+			return "", fmt.Errorf("SoundCloud-only mode is unavailable.")
 		}
 		spSess, err = aoMgr.StartAudioOnlySession(startCtx, guildID.String())
 	} else {
@@ -1443,7 +1396,11 @@ func (b *Bot) handleQue(
 
 	song := e.SlashCommandInteractionData().String("song")
 	playNext := e.SlashCommandInteractionData().Bool("play_next")
-	ctx, cancel := context.WithTimeout(context.Background(), spotifyQueueTimeout)
+	queueTimeout := spotifyQueueTimeout
+	if media.IsPlaylistURL(song) {
+		queueTimeout = spotifyPlaylistQueueTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), queueTimeout)
 	defer cancel()
 
 	if sess.queue != nil {
@@ -1487,11 +1444,29 @@ func formatQueueAddMessage(res *QueueAddResult) string {
 	}
 	label := formatQueueItemDisplay(&res.Item)
 	srcLabel := media.Source(res.Item.Source).Label()
+	if res.MatchedFromYouTube {
+		srcLabel += ", matched from YouTube"
+	}
 
 	if res.IsPlaylist && res.TrackCount > 1 {
 		truncNote := ""
 		if res.Truncated {
 			truncNote = fmt.Sprintf(" (capped at %d tracks)", media.DefaultMaxPlaylistTracks)
+		}
+		if res.SkippedCount > 0 {
+			truncNote += fmt.Sprintf(" (%d skipped — no match)", res.SkippedCount)
+		}
+		if res.MatchedFromYouTube {
+			if res.StartedNow {
+				return fmt.Sprintf("Loaded **%d** tracks (matched from YouTube)%s! Now playing %s (%s), with **%d** more queued.",
+					res.TrackCount, truncNote, label, media.Source(res.Item.Source).Label(), res.TrackCount-1)
+			}
+			if res.PlayNext {
+				return fmt.Sprintf("Queued **%d** tracks (matched from YouTube)%s to **play next** (starting with %s at **#1**).",
+					res.TrackCount, truncNote, label)
+			}
+			return fmt.Sprintf("Queued **%d** tracks (matched from YouTube)%s starting at position **#%d** (first: %s).",
+				res.TrackCount, truncNote, res.QueuePosition, label)
 		}
 		if res.StartedNow {
 			return fmt.Sprintf("Loaded **%d** tracks from %s playlist%s! Now playing %s, with **%d** more queued.",
@@ -2574,9 +2549,6 @@ func (b *Bot) effectiveIdleCheckInterval(timeout time.Duration) time.Duration {
 }
 
 func (b *Bot) registerSession(sess guildSession) {
-	if sess.queue != nil && sess.ownerUserID != 0 {
-		sess.queue.SetHostUserID(sess.ownerUserID.String())
-	}
 	timeout := b.effectiveIdleLeaveTimeout()
 	var (
 		mon      *idleMonitor

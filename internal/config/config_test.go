@@ -65,15 +65,6 @@ func TestLoadFromLookup_Defaults(t *testing.T) {
 	if cfg.IdleLeaveTimeout != 2*time.Minute {
 		t.Fatalf("IdleLeaveTimeout = %v, want 2m", cfg.IdleLeaveTimeout)
 	}
-	if cfg.YouTubeBackend != "ytdlp" {
-		t.Fatalf("YouTubeBackend = %q, want ytdlp", cfg.YouTubeBackend)
-	}
-	if cfg.YouTubeChromeIdleTimeout != 5*time.Minute {
-		t.Fatalf("YouTubeChromeIdleTimeout = %v, want 5m", cfg.YouTubeChromeIdleTimeout)
-	}
-	if cfg.PublicBaseURL != "http://127.0.0.1:8080" {
-		t.Fatalf("PublicBaseURL = %q, want http://127.0.0.1:8080", cfg.PublicBaseURL)
-	}
 }
 
 func TestLoadFromLookup_MissingRequiredVars(t *testing.T) {
@@ -241,74 +232,14 @@ func TestLoadFromLookup_IdleLeaveTimeout(t *testing.T) {
 	}
 }
 
-func TestLoadFromLookup_YouTubeSettings(t *testing.T) {
-	backends := []struct {
-		raw  string
-		want string
-	}{
-		{"ytdlp", "ytdlp"},
-		{"YT-DLP", "ytdlp"},
-		{"browser", "browser"},
-		{"chrome", "browser"},
-		{"auto", "auto"},
+func TestLoadFromLookup_IgnoresRemovedYouTubeEnvVars(t *testing.T) {
+	env := baseValidEnv()
+	env["YOUTUBE_BACKEND"] = "browser"
+	env["YOUTUBE_CHROME_IDLE_TIMEOUT"] = "10m"
+	env["PUBLIC_BASE_URL"] = "http://invalid-non-https.example.com"
+
+	if _, err := LoadFromLookup(mapLookup(env)); err != nil {
+		t.Fatalf("expected removed YouTube env vars to be silently ignored, got error: %v", err)
 	}
-	for _, tc := range backends {
-		t.Run("backend_"+tc.raw, func(t *testing.T) {
-			env := baseValidEnv()
-			env["YOUTUBE_BACKEND"] = tc.raw
-			cfg, err := LoadFromLookup(mapLookup(env))
-			if err != nil {
-				t.Fatalf("unexpected error for %q: %v", tc.raw, err)
-			}
-			if cfg.YouTubeBackend != tc.want {
-				t.Fatalf("YouTubeBackend = %q, want %q", cfg.YouTubeBackend, tc.want)
-			}
-		})
-	}
-
-	t.Run("invalid backend", func(t *testing.T) {
-		env := baseValidEnv()
-		env["YOUTUBE_BACKEND"] = "selenium"
-		if _, err := LoadFromLookup(mapLookup(env)); err == nil {
-			t.Fatalf("expected error for invalid YOUTUBE_BACKEND")
-		}
-	})
-
-	t.Run("chrome idle timeout", func(t *testing.T) {
-		env := baseValidEnv()
-		env["YOUTUBE_CHROME_IDLE_TIMEOUT"] = "0"
-		cfg, err := LoadFromLookup(mapLookup(env))
-		if err != nil || cfg.YouTubeChromeIdleTimeout != 0 {
-			t.Fatalf("got (%v, %v), want (0, nil)", cfg, err)
-		}
-
-		env["YOUTUBE_CHROME_IDLE_TIMEOUT"] = "10m"
-		cfg, err = LoadFromLookup(mapLookup(env))
-		if err != nil || cfg.YouTubeChromeIdleTimeout != 10*time.Minute {
-			t.Fatalf("got (%v, %v), want (10m, nil)", cfg, err)
-		}
-
-		env["YOUTUBE_CHROME_IDLE_TIMEOUT"] = "-5s"
-		if _, err := LoadFromLookup(mapLookup(env)); err == nil {
-			t.Fatalf("expected error for negative YOUTUBE_CHROME_IDLE_TIMEOUT")
-		}
-	})
-
-	t.Run("public base url", func(t *testing.T) {
-		env := baseValidEnv()
-		env["PUBLIC_BASE_URL"] = "https://music.example.com/"
-		cfg, err := LoadFromLookup(mapLookup(env))
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if cfg.PublicBaseURL != "https://music.example.com" {
-			t.Fatalf("PublicBaseURL = %q, want https://music.example.com", cfg.PublicBaseURL)
-		}
-
-		env["PUBLIC_BASE_URL"] = "http://music.example.com"
-		if _, err := LoadFromLookup(mapLookup(env)); err == nil {
-			t.Fatalf("expected non-loopback http PUBLIC_BASE_URL to be rejected")
-		}
-	})
 }
 

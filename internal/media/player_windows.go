@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 )
 
-// PlaybackHandle tracks an active YouTube or SoundCloud audio stream.
+// PlaybackHandle tracks an active SoundCloud audio stream.
 type PlaybackHandle struct {
 	done     chan struct{}
 	stopOnce sync.Once
@@ -123,9 +123,8 @@ func (h *PlaybackHandle) Done() <-chan struct{} {
 
 // PulsePlayer is unsupported on Windows (intended for the Linux Docker container).
 type PulsePlayer struct {
-	CookiesPath  string
-	CookieLookup CookieLookup
-	Log          *slog.Logger
+	CookiesPath string
+	Log         *slog.Logger
 }
 
 func NewPulsePlayer(cookiesPath string, log *slog.Logger) *PulsePlayer {
@@ -149,8 +148,11 @@ func (p *PulsePlayer) Start(
 
 func (p *PulsePlayer) StartWithOptions(
 	_ context.Context,
-	_ StartOptions,
+	opts StartOptions,
 	_ func(naturalEOF bool, err error),
 ) (*PlaybackHandle, error) {
+	if isYouTubeTarget(opts.Source, opts.TrackURL) {
+		return nil, fmt.Errorf("YouTube audio streaming is disabled; use Spotify or SoundCloud")
+	}
 	return nil, fmt.Errorf("external PulseAudio playback is only supported in the Linux container")
 }

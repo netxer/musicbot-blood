@@ -171,7 +171,7 @@ func TestBuildStatusAndQueueMessages_WithLiveButtonsAndControlExecution(t *testi
 			status: &spotify.Status{
 				Connected:   false,
 				Stopped:     true,
-				DeviceName:  "YouTube / SoundCloud Mode",
+				DeviceName:  "SoundCloud Mode",
 				Volume:      75,
 				VolumeSteps: 100,
 			},
@@ -181,23 +181,23 @@ func TestBuildStatusAndQueueMessages_WithLiveButtonsAndControlExecution(t *testi
 	}
 	res := &fakeMediaResolver{
 		results: map[string]*media.ResolvedTrack{
-			"https://www.youtube.com/watch?v=ui1": {
-				Source:     media.SourceYouTube,
-				URL:        "https://www.youtube.com/watch?v=ui1",
+			"https://soundcloud.com/artist/ui1": {
+				Source:     media.SourceSoundCloud,
+				URL:        "https://soundcloud.com/artist/ui1",
 				Title:      "UI Song 1",
 				Artist:     "Artist 1",
 				DurationMs: 180000,
 			},
-			"https://www.youtube.com/watch?v=ui2": {
-				Source:     media.SourceYouTube,
-				URL:        "https://www.youtube.com/watch?v=ui2",
+			"https://soundcloud.com/artist/ui2": {
+				Source:     media.SourceSoundCloud,
+				URL:        "https://soundcloud.com/artist/ui2",
 				Title:      "UI Song 2",
 				Artist:     "Artist 2",
 				DurationMs: 150000,
 			},
-			"https://www.youtube.com/watch?v=ui3": {
-				Source:     media.SourceYouTube,
-				URL:        "https://www.youtube.com/watch?v=ui3",
+			"https://soundcloud.com/artist/ui3": {
+				Source:     media.SourceSoundCloud,
+				URL:        "https://soundcloud.com/artist/ui3",
 				Title:      "UI Song 3",
 				Artist:     "Artist 3",
 				DurationMs: 140000,
@@ -240,9 +240,9 @@ func TestBuildStatusAndQueueMessages_WithLiveButtonsAndControlExecution(t *testi
 	}
 	b.sessions.Set(sess)
 
-	_, _ = qc.Enqueue(ctx, "https://www.youtube.com/watch?v=ui1", userID.String(), false)
-	_, _ = qc.Enqueue(ctx, "https://www.youtube.com/watch?v=ui2", userID.String(), false)
-	_, _ = qc.Enqueue(ctx, "https://www.youtube.com/watch?v=ui3", userID.String(), false)
+	_, _ = qc.Enqueue(ctx, "https://soundcloud.com/artist/ui1", userID.String(), false)
+	_, _ = qc.Enqueue(ctx, "https://soundcloud.com/artist/ui2", userID.String(), false)
+	_, _ = qc.Enqueue(ctx, "https://soundcloud.com/artist/ui3", userID.String(), false)
 
 	// Playing state -> Main Menu has 2 action rows (playback + volume/shuffle/leave) and Up Next preview.
 	statusEmbed, statusComps, err := b.buildStatusMessage(ctx, guildID, userID)
@@ -305,13 +305,13 @@ func TestBuildStatusAndQueueMessages_WithLiveButtonsAndControlExecution(t *testi
 	}
 }
 
-func TestSlashCommands_All24CommandsRegistered(t *testing.T) {
+func TestSlashCommands_All22CommandsRegistered(t *testing.T) {
 	cmds := slashCommands()
-	if len(cmds) != 24 {
-		t.Fatalf("len(slashCommands()) = %d, want 24", len(cmds))
+	if len(cmds) != 22 {
+		t.Fatalf("len(slashCommands()) = %d, want 22", len(cmds))
 	}
 	want := map[string]bool{
-		"link": true, "unlink": true, "ytlink": true, "ytunlink": true,
+		"link": true, "unlink": true,
 		"join": true, "rejoin": true, "leave": true,
 		"que": true, "queue": true, "history": true, "remove": true, "move": true,
 		"shuffle": true, "clear": true, "pause": true, "resume": true,
@@ -380,7 +380,7 @@ func TestFormatDurationMsAndQueueAddMessages(t *testing.T) {
 	}
 
 	single := formatQueueAddMessage(&QueueAddResult{
-		Item:          state.QueueItem{Source: "youtube", Title: "LoFi", Artist: "ChilledCow", DurationMs: 120000},
+		Item:          state.QueueItem{Source: "soundcloud", Title: "LoFi", Artist: "ChilledCow", DurationMs: 120000},
 		TrackCount:    1,
 		PlayNext:      true,
 		QueuePosition: 1,
@@ -390,7 +390,7 @@ func TestFormatDurationMsAndQueueAddMessages(t *testing.T) {
 	}
 
 	pl := formatQueueAddMessage(&QueueAddResult{
-		Item:       state.QueueItem{Source: "youtube", Title: "Track 1", DurationMs: 180000},
+		Item:       state.QueueItem{Source: "soundcloud", Title: "Track 1", DurationMs: 180000},
 		TrackCount: 50,
 		IsPlaylist: true,
 		Truncated:  true,
@@ -398,6 +398,27 @@ func TestFormatDurationMsAndQueueAddMessages(t *testing.T) {
 	})
 	if !strings.Contains(pl, "50") || !strings.Contains(pl, "capped at 50") || !strings.Contains(pl, "49") {
 		t.Fatalf("unexpected truncated playlist message: %q", pl)
+	}
+
+	ytMatchedSingle := formatQueueAddMessage(&QueueAddResult{
+		Item:               state.QueueItem{Source: "spotify", Title: "Get Lucky", Artist: "Daft Punk", DurationMs: 248000},
+		TrackCount:         1,
+		MatchedFromYouTube: true,
+		StartedNow:         true,
+	})
+	if !strings.Contains(ytMatchedSingle, "Spotify, matched from YouTube") {
+		t.Fatalf("expected matched from YouTube indicator in single message, got: %q", ytMatchedSingle)
+	}
+
+	ytMatchedPlaylist := formatQueueAddMessage(&QueueAddResult{
+		Item:               state.QueueItem{Source: "spotify", Title: "Track 1", DurationMs: 180000},
+		TrackCount:         3,
+		IsPlaylist:         true,
+		MatchedFromYouTube: true,
+		StartedNow:         true,
+	})
+	if !strings.Contains(ytMatchedPlaylist, "Loaded **3** tracks (matched from YouTube)") {
+		t.Fatalf("expected matched from YouTube indicator in playlist message, got: %q", ytMatchedPlaylist)
 	}
 }
 
@@ -616,12 +637,12 @@ func TestLiveStatusMenu_AutoUpdatesOnQueVolumeAndLeave(t *testing.T) {
 	}
 	res := &fakeMediaResolver{
 		results: map[string]*media.ResolvedTrack{
-			"https://www.youtube.com/watch?v=m1": {
-				Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=m1",
+			"https://soundcloud.com/band/m1": {
+				Source: media.SourceSoundCloud, URL: "https://soundcloud.com/band/m1",
 				Title: "Menu Song 1", Artist: "Band A", DurationMs: 180000,
 			},
-			"https://www.youtube.com/watch?v=m2": {
-				Source: media.SourceYouTube, URL: "https://www.youtube.com/watch?v=m2",
+			"https://soundcloud.com/band/m2": {
+				Source: media.SourceSoundCloud, URL: "https://soundcloud.com/band/m2",
 				Title: "Menu Song 2", Artist: "Band B", DurationMs: 210000,
 			},
 		},
@@ -667,7 +688,7 @@ func TestLiveStatusMenu_AutoUpdatesOnQueVolumeAndLeave(t *testing.T) {
 
 	ctx := context.Background()
 	// Enqueue first song -> starts playing & triggers live Main Menu update.
-	if _, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=m1", userID.String(), false); err != nil {
+	if _, err := qc.Enqueue(ctx, "https://soundcloud.com/band/m1", userID.String(), false); err != nil {
 		t.Fatalf("Enqueue m1: %v", err)
 	}
 	select {
@@ -680,7 +701,7 @@ func TestLiveStatusMenu_AutoUpdatesOnQueVolumeAndLeave(t *testing.T) {
 	}
 
 	// Enqueue second song + refresh -> Main Menu shows Menu Song 2 in Up Next!
-	if _, err := qc.Enqueue(ctx, "https://www.youtube.com/watch?v=m2", userID.String(), false); err != nil {
+	if _, err := qc.Enqueue(ctx, "https://soundcloud.com/band/m2", userID.String(), false); err != nil {
 		t.Fatalf("Enqueue m2: %v", err)
 	}
 	b.refreshStatusMenu(ctx, guildID)
@@ -717,7 +738,7 @@ func TestLiveStatusMenu_AutoUpdatesOnQueVolumeAndLeave(t *testing.T) {
 		t.Fatal("expected session removed after Leave button")
 	}
 	last, err := st.GetLastPlayback(ctx, guildID.String())
-	if err != nil || last == nil || last.ExtURL != "https://www.youtube.com/watch?v=m1" {
+	if err != nil || last == nil || last.ExtURL != "https://soundcloud.com/band/m1" {
 		t.Fatalf("expected LastPlayback saved on Leave with m1, got (%+v, %v)", last, err)
 	}
 	select {
@@ -752,7 +773,7 @@ func TestRejoin_ResumesSavedExternalAndSpotifyPlayback(t *testing.T) {
 	voiceChanID := snowflake.ID(7202)
 	userID := snowflake.ID(7203)
 
-	// 1) Audio-only YouTube rejoin.
+	// 1) Audio-only SoundCloud rejoin.
 	aoSess := &queueFakeSpotify{
 		fakeSession: fakeSession{status: &spotify.Status{Stopped: true}},
 		sinkName:    "mb_rejoin_ao",
@@ -794,8 +815,8 @@ func TestRejoin_ResumesSavedExternalAndSpotifyPlayback(t *testing.T) {
 		OwnerUserID:   userID.String(),
 		Volume:        65,
 		AudioOnly:     true,
-		ExtSource:     "youtube",
-		ExtURL:        "https://www.youtube.com/watch?v=rejoinYT",
+		ExtSource:     "soundcloud",
+		ExtURL:        "https://soundcloud.com/ch/rejoin-sc",
 		ExtTitle:      "Rejoin Song",
 		ExtArtist:     "Channel",
 		ExtDurationMs: 240000,
@@ -846,14 +867,14 @@ func TestRejoin_ResumesSavedExternalAndSpotifyPlayback(t *testing.T) {
 	}
 	b.leaveGuildSession(guildID, "cleanup")
 
-	// 3) Completed YouTube track moved to history before idle disconnect is still saved for /rejoin at 0ms.
+	// 3) Completed SoundCloud track moved to history before idle disconnect is still saved for /rejoin at 0ms.
 	qc := newQueueCoordinator(guildID.String(), 72, st, aoSess, nil, player, slog.New(slog.DiscardHandler))
 	defer qc.Close()
 	qc.mu.Lock()
 	qc.history = append(qc.history, state.QueueItem{
 		GuildID:    guildID.String(),
-		Source:     "youtube",
-		URL:        "https://www.youtube.com/watch?v=finishedYT",
+		Source:     "soundcloud",
+		URL:        "https://soundcloud.com/ch/finished-sc",
 		Title:      "Finished Song",
 		Artist:     "Finished Band",
 		DurationMs: 185000,
@@ -871,7 +892,7 @@ func TestRejoin_ResumesSavedExternalAndSpotifyPlayback(t *testing.T) {
 	if err != nil || gotHist == nil {
 		t.Fatalf("GetLastPlayback after completed track = (%+v, %v)", gotHist, err)
 	}
-	if gotHist.ExtURL != "https://www.youtube.com/watch?v=finishedYT" || gotHist.ExtPositionMs != 0 || gotHist.Volume != 72 {
+	if gotHist.ExtURL != "https://soundcloud.com/ch/finished-sc" || gotHist.ExtPositionMs != 0 || gotHist.Volume != 72 {
 		t.Fatalf("unexpected LastPlayback from completed history: %+v", gotHist)
 	}
 }

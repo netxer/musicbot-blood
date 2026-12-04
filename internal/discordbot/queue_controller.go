@@ -23,7 +23,7 @@ const (
 	extStatePersistTimeout = 2 * time.Second
 )
 
-const errSpotifyAudioOnlyMsg = "Spotify tracks require a linked Spotify Premium account. Run `/link` and `/join force:true` to enable Spotify playback — YouTube and SoundCloud links or search queries work without linking."
+const errSpotifyAudioOnlyMsg = "Spotify tracks require a linked Spotify Premium account. Run `/link` and `/join force:true` to enable Spotify playback — SoundCloud links, YouTube links (auto-matched to SoundCloud), or search queries work without linking."
 
 // QueueStore persists per-guild unified playback queue items and external playback state in SQLite.
 type QueueStore interface {
@@ -40,14 +40,14 @@ type QueueStore interface {
 	UpdateExternalPosition(ctx context.Context, guildID string, positionMs int64) error
 }
 
-// MediaResolver resolves YouTube and SoundCloud tracks, playlists, and direct stream URLs.
+// MediaResolver resolves SoundCloud tracks/playlists, YouTube metadata, and direct stream URLs.
 type MediaResolver interface {
 	Resolve(ctx context.Context, target string, hintSource media.Source) (*media.ResolvedTrack, error)
 	ResolveInput(ctx context.Context, rawInput string, maxPlaylist int) ([]media.ResolvedTrack, bool, error)
 	ResolveStream(ctx context.Context, trackURL string) (string, map[string]string, error)
 }
 
-// MediaPlayer streams YouTube and SoundCloud audio into a PulseAudio sink.
+// MediaPlayer streams SoundCloud audio into a PulseAudio sink.
 type MediaPlayer interface {
 	Start(
 		parentCtx context.Context,
@@ -63,13 +63,16 @@ type MediaPlayer interface {
 	) (*media.PlaybackHandle, error)
 }
 
-type userMediaResolver interface {
-	ResolveInputForUser(ctx context.Context, rawInput string, maxPlaylist int, cookieUserIDs ...string) ([]media.ResolvedTrack, bool, error)
-	ResolveStreamForUser(ctx context.Context, trackURL string, cookieUserIDs ...string) (string, map[string]string, error)
+type youtubeMetadataResolver interface {
+	ResolveYouTubeMetadata(ctx context.Context, rawURL string, maxPlaylist int) ([]media.ResolvedTrack, bool, error)
 }
 
-type sinkCloserPlayer interface {
-	CloseSink(sinkName string)
+type soundCloudSearchResolver interface {
+	ResolveSoundCloudSearch(ctx context.Context, query string) (*media.ResolvedTrack, error)
+}
+
+type spotifySearchSession interface {
+	SearchSpotifyTrack(ctx context.Context, title, artist string, expectedDurationMs int64) (*spotify.QueueResult, error)
 }
 
 type spotifyQueueSession interface {
@@ -141,7 +144,7 @@ type cachedStreamEntry struct {
 	resolvedAt  time.Time
 }
 
-// ExternalNowPlaying describes the currently active (playing or paused) YouTube or SoundCloud track.
+// ExternalNowPlaying describes the currently active (playing or paused) SoundCloud track.
 type ExternalNowPlaying struct {
 	Item       state.QueueItem
 	PositionMs int64
@@ -151,13 +154,15 @@ type ExternalNowPlaying struct {
 
 // QueueAddResult describes the outcome of a /que command (single track or expanded playlist).
 type QueueAddResult struct {
-	Item          state.QueueItem
-	TrackCount    int
-	IsPlaylist    bool
-	Truncated     bool
-	PlayNext      bool
-	StartedNow    bool
-	QueuePosition int // 1-based position if queued; 0 if started immediately
+	Item               state.QueueItem
+	TrackCount         int
+	SkippedCount       int
+	IsPlaylist         bool
+	Truncated          bool
+	MatchedFromYouTube bool
+	PlayNext           bool
+	StartedNow         bool
+	QueuePosition      int // 1-based position if queued; 0 if started immediately
 }
 
 // QueueView holds the live queue snapshot for /queue.
@@ -197,7 +202,6 @@ type queueCoordinator struct {
 	prewarmURL    string
 
 	mu                  sync.Mutex // protects state fields below
-	hostUserID          string
 	closed              bool
 	mode                playbackMode
 	volume              int
@@ -260,7 +264,7 @@ func newQueueCoordinator(
 	}
 }
 
-// SetBenchmarkTracker wires per-track playback benchmarking for YouTube/SoundCloud tracks.
+// SetBenchmarkTracker wires per-track playback benchmarking for SoundCloud tracks.
 func (q *queueCoordinator) SetBenchmarkTracker(bench externalBenchmarkHooks) {
 	q.mu.Lock()
 	q.bench = bench
@@ -306,20 +310,6 @@ func (q *queueCoordinator) notifyTrackPlay(item state.QueueItem) {
 	}
 }
 
-// SetHostUserID records the voice session's host Discord user ID as the fallback YouTube cookie owner.
-func (q *queueCoordinator) SetHostUserID(userID string) {
-	q.mu.Lock()
-	q.hostUserID = strings.TrimSpace(userID)
-	q.mu.Unlock()
-}
-
-func (q *queueCoordinator) cookieUserIDs(requestedBy string) []string {
-	q.mu.Lock()
-	hostID := q.hostUserID
-	q.mu.Unlock()
-	return media.DedupeNonEmptyStrings(requestedBy, hostID)
-}
-
 // Close stops any active external player, cancels background pre-warming/persistence loops,
 // and prevents further transitions. Shutdown snapshots saved before Close are preserved.
 func (q *queueCoordinator) Close() {
@@ -348,18 +338,13 @@ func (q *queueCoordinator) Close() {
 	if handle != nil {
 		handle.Stop()
 	}
-	if sc, ok := q.player.(sinkCloserPlayer); ok && sc != nil {
-		if sq, ok := q.spSess.(spotifyQueueSession); ok && sq != nil && sq.PulseSinkName() != "" {
-			sc.CloseSink(sq.PulseSinkName())
-		}
-	}
 	q.setSpotifyAudioMuted(false)
 
 	q.transitionMu.Unlock()
 	q.bgWG.Wait()
 }
 
-// IsPlayingExternal returns true if a YouTube or SoundCloud track is active (playing or paused).
+// IsPlayingExternal returns true if a SoundCloud track is active (playing or paused).
 func (q *queueCoordinator) IsPlayingExternal() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -544,9 +529,11 @@ func (q *queueCoordinator) Enqueue(ctx context.Context, rawInput, requestedBy st
 	}
 
 	var (
-		items      []state.QueueItem
-		isPlaylist bool
-		truncated  bool
+		items              []state.QueueItem
+		isPlaylist         bool
+		truncated          bool
+		matchedFromYouTube bool
+		skippedCount       int
 	)
 
 	switch src {
@@ -601,20 +588,11 @@ func (q *queueCoordinator) Enqueue(ctx context.Context, rawInput, requestedBy st
 		}
 		items = []state.QueueItem{item}
 
-	case media.SourceYouTube, media.SourceSoundCloud:
+	case media.SourceSoundCloud:
 		if q.resolver == nil {
-			return nil, fmt.Errorf("YouTube/SoundCloud resolver is unavailable")
+			return nil, fmt.Errorf("SoundCloud resolver is unavailable")
 		}
-		var (
-			resolvedTracks []media.ResolvedTrack
-			playlistFlag   bool
-			rErr           error
-		)
-		if ur, ok := q.resolver.(userMediaResolver); ok && ur != nil {
-			resolvedTracks, playlistFlag, rErr = ur.ResolveInputForUser(ctx, rawInput, media.DefaultMaxPlaylistTracks, q.cookieUserIDs(requestedBy)...)
-		} else {
-			resolvedTracks, playlistFlag, rErr = q.resolver.ResolveInput(ctx, rawInput, media.DefaultMaxPlaylistTracks)
-		}
+		resolvedTracks, playlistFlag, rErr := q.resolver.ResolveInput(ctx, rawInput, media.DefaultMaxPlaylistTracks)
 		if rErr != nil {
 			return nil, rErr
 		}
@@ -630,7 +608,7 @@ func (q *queueCoordinator) Enqueue(ctx context.Context, rawInput, requestedBy st
 			}
 			trackSource := rt.Source
 			if trackSource == "" {
-				trackSource = src
+				trackSource = media.SourceSoundCloud
 			}
 			items = append(items, state.QueueItem{
 				GuildID:      q.guildID,
@@ -642,6 +620,45 @@ func (q *queueCoordinator) Enqueue(ctx context.Context, rawInput, requestedBy st
 				ThumbnailURL: rt.ThumbnailURL,
 				RequestedBy:  requestedBy,
 			})
+		}
+
+	case media.SourceSearch:
+		item, rErr := q.resolveToNonYouTubeTrack(ctx, normalized, "", 0, requestedBy, false)
+		if rErr != nil {
+			return nil, rErr
+		}
+		items = []state.QueueItem{*item}
+
+	case media.SourceYouTube:
+		if q.resolver == nil {
+			return nil, fmt.Errorf("YouTube metadata resolver is unavailable")
+		}
+		ytMeta, ok := q.resolver.(youtubeMetadataResolver)
+		if !ok || ytMeta == nil {
+			return nil, fmt.Errorf("YouTube metadata resolver is unavailable")
+		}
+		ytTracks, playlistFlag, rErr := ytMeta.ResolveYouTubeMetadata(ctx, normalized, media.DefaultMaxPlaylistTracks)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if len(ytTracks) == 0 {
+			return nil, fmt.Errorf("no tracks found for YouTube link")
+		}
+		matchedFromYouTube = true
+		isPlaylist = playlistFlag
+		truncated = isPlaylist && len(ytTracks) >= media.DefaultMaxPlaylistTracks
+
+		if len(ytTracks) == 1 {
+			item, bErr := q.resolveYouTubeTrackToNonYouTube(ctx, ytTracks[0], requestedBy)
+			if bErr != nil {
+				return nil, bErr
+			}
+			items = []state.QueueItem{*item}
+		} else {
+			items, skippedCount = q.resolveYouTubePlaylistTracks(ctx, ytTracks, requestedBy)
+			if len(items) == 0 {
+				return nil, fmt.Errorf("could not match any tracks from YouTube playlist on Spotify or SoundCloud")
+			}
 		}
 
 	default:
@@ -659,13 +676,16 @@ func (q *queueCoordinator) Enqueue(ctx context.Context, rawInput, requestedBy st
 	curMode := q.mode
 	q.mu.Unlock()
 
-	beforeCount, _ := q.store.QueueCount(ctx, q.guildID)
+	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer persistCancel()
+
+	beforeCount, _ := q.store.QueueCount(persistCtx, q.guildID)
 
 	var firstSaved state.QueueItem
 	if playNext {
 		// Insert in reverse order via EnqueueFront so multi-track playlists preserve their original order at the front.
 		for i := len(items) - 1; i >= 0; i-- {
-			saved, err := q.store.EnqueueFront(ctx, items[i])
+			saved, err := q.store.EnqueueFront(persistCtx, items[i])
 			if err != nil {
 				return nil, err
 			}
@@ -675,7 +695,7 @@ func (q *queueCoordinator) Enqueue(ctx context.Context, rawInput, requestedBy st
 		}
 	} else {
 		for i := 0; i < len(items); i++ {
-			saved, err := q.store.Enqueue(ctx, items[i])
+			saved, err := q.store.Enqueue(persistCtx, items[i])
 			if err != nil {
 				return nil, err
 			}
@@ -687,9 +707,9 @@ func (q *queueCoordinator) Enqueue(ctx context.Context, rawInput, requestedBy st
 
 	// If idle (nothing playing on Spotify and not already managing a queue item), start immediately.
 	if curMode == modeSpotifyContext {
-		spotifyActive := q.isSpotifyActivelyPlaying(ctx)
+		spotifyActive := q.isSpotifyActivelyPlaying(persistCtx)
 		if !spotifyActive {
-			if startErr := q.startNextFromQueueLocked(ctx); startErr != nil {
+			if startErr := q.startNextFromQueueLocked(persistCtx); startErr != nil {
 				return nil, startErr
 			}
 			q.mu.Lock()
@@ -704,13 +724,15 @@ func (q *queueCoordinator) Enqueue(ctx context.Context, rawInput, requestedBy st
 				}
 			}
 			return &QueueAddResult{
-				Item:          firstSaved,
-				TrackCount:    len(items),
-				IsPlaylist:    isPlaylist,
-				Truncated:     truncated,
-				PlayNext:      playNext,
-				StartedNow:    startedFirst,
-				QueuePosition: queuePos,
+				Item:               firstSaved,
+				TrackCount:         len(items),
+				SkippedCount:       skippedCount,
+				IsPlaylist:         isPlaylist,
+				Truncated:          truncated,
+				MatchedFromYouTube: matchedFromYouTube,
+				PlayNext:           playNext,
+				StartedNow:         startedFirst,
+				QueuePosition:      queuePos,
 			}, nil
 		}
 	}
@@ -724,14 +746,181 @@ func (q *queueCoordinator) Enqueue(ctx context.Context, rawInput, requestedBy st
 	}
 
 	return &QueueAddResult{
-		Item:          firstSaved,
-		TrackCount:    len(items),
-		IsPlaylist:    isPlaylist,
-		Truncated:     truncated,
-		PlayNext:      playNext,
-		StartedNow:    false,
-		QueuePosition: queuePos,
+		Item:               firstSaved,
+		TrackCount:         len(items),
+		SkippedCount:       skippedCount,
+		IsPlaylist:         isPlaylist,
+		Truncated:          truncated,
+		MatchedFromYouTube: matchedFromYouTube,
+		PlayNext:           playNext,
+		StartedNow:         false,
+		QueuePosition:      queuePos,
 	}, nil
+}
+
+func nonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (q *queueCoordinator) resolveYouTubeTrackToNonYouTube(ctx context.Context, yt media.ResolvedTrack, requestedBy string) (*state.QueueItem, error) {
+	return q.resolveToNonYouTubeTrack(ctx, yt.Title, yt.Artist, yt.DurationMs, requestedBy, true)
+}
+
+func (q *queueCoordinator) resolveYouTubePlaylistTracks(ctx context.Context, ytTracks []media.ResolvedTrack, requestedBy string) ([]state.QueueItem, int) {
+	const (
+		maxConcurrent   = 4
+		perTrackTimeout = 15 * time.Second
+	)
+	results := make([]*state.QueueItem, len(ytTracks))
+	sem := make(chan struct{}, maxConcurrent)
+	var wg sync.WaitGroup
+
+	for i, yt := range ytTracks {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(idx int, track media.ResolvedTrack) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+
+			trackCtx, trackCancel := context.WithTimeout(ctx, perTrackTimeout)
+			resolved, err := q.resolveYouTubeTrackToNonYouTube(trackCtx, track, requestedBy)
+			trackCancel()
+			if err != nil {
+				q.log.Warn("failed matching YouTube playlist track; skipping",
+					slog.Int("index", idx),
+					slog.String("title", track.Title),
+					slog.Any("err", err),
+				)
+				return
+			}
+			results[idx] = resolved
+		}(i, yt)
+	}
+	wg.Wait()
+
+	items := make([]state.QueueItem, 0, len(ytTracks))
+	for _, it := range results {
+		if it != nil {
+			items = append(items, *it)
+		}
+	}
+	return items, len(ytTracks) - len(items)
+}
+
+func (q *queueCoordinator) resolveToNonYouTubeTrack(
+	ctx context.Context,
+	title, artist string,
+	durationMs int64,
+	requestedBy string,
+	fromYouTube bool,
+) (*state.QueueItem, error) {
+	var cleanTitle, cleanArtist, primaryQuery, fallbackQuery string
+	if fromYouTube {
+		cleanTitle, cleanArtist, primaryQuery, fallbackQuery = media.CleanYouTubeMetadata(title, artist)
+	} else {
+		cleanTitle = strings.TrimSpace(title)
+		cleanArtist = strings.TrimSpace(artist)
+		if cleanArtist == "" {
+			primaryQuery = cleanTitle
+			fallbackQuery = ""
+		} else {
+			primaryQuery = strings.TrimSpace(cleanTitle + " " + cleanArtist)
+			fallbackQuery = cleanTitle
+		}
+	}
+
+	if primaryQuery == "" && cleanTitle == "" {
+		return nil, fmt.Errorf("no searchable track title or query")
+	}
+
+	// Priority 1 — Spotify (when session is linked and supports track search).
+	audioOnly := isAudioOnlySession(q.spSess)
+	spotifyTried := false
+	if !audioOnly {
+		if spSearcher, ok := q.spSess.(spotifySearchSession); ok && spSearcher != nil {
+			spotifyTried = true
+			res, err := spSearcher.SearchSpotifyTrack(ctx, cleanTitle, cleanArtist, durationMs)
+			if err == nil && res != nil && res.URI != "" {
+				return &state.QueueItem{
+					GuildID:      q.guildID,
+					Source:       string(media.SourceSpotify),
+					URL:          res.URI,
+					Title:        nonEmpty(res.Title, res.URI),
+					Artist:       strings.Join(res.Artists, ", "),
+					DurationMs:   res.DurationMs,
+					ThumbnailURL: res.ThumbnailURL,
+					RequestedBy:  requestedBy,
+				}, nil
+			}
+			if err != nil {
+				q.log.Debug("Spotify search did not match; falling back to SoundCloud",
+					slog.String("title", cleanTitle),
+					slog.String("artist", cleanArtist),
+					slog.Any("err", err),
+				)
+			}
+		}
+	}
+
+	// Priority 2 — SoundCloud fallback.
+	queryLabel := nonEmpty(primaryQuery, cleanTitle)
+	if q.resolver != nil {
+		scQuery := queryLabel
+		rt, err := q.searchSoundCloud(ctx, scQuery)
+		if (err != nil || rt == nil || rt.URL == "") && fallbackQuery != "" && fallbackQuery != scQuery {
+			rt, err = q.searchSoundCloud(ctx, fallbackQuery)
+		}
+		if err == nil && rt != nil && rt.URL != "" {
+			if rt.StreamURL != "" {
+				q.cacheStream(rt.URL, rt.StreamURL, rt.HTTPHeaders, rt.ResolvedAt)
+			}
+			return &state.QueueItem{
+				GuildID:      q.guildID,
+				Source:       string(media.SourceSoundCloud),
+				URL:          rt.URL,
+				Title:        rt.Title,
+				Artist:       rt.Artist,
+				DurationMs:   rt.DurationMs,
+				ThumbnailURL: rt.ThumbnailURL,
+				RequestedBy:  requestedBy,
+			}, nil
+		}
+		if spotifyTried {
+			return nil, fmt.Errorf("could not find a matching track for %q on Spotify or SoundCloud", queryLabel)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("could not find a matching track for %q on SoundCloud: %w", queryLabel, err)
+		}
+		return nil, fmt.Errorf("could not find a matching track for %q on SoundCloud", queryLabel)
+	}
+
+	if spotifyTried {
+		return nil, fmt.Errorf("could not find a matching track for %q on Spotify or SoundCloud", queryLabel)
+	}
+	return nil, fmt.Errorf("could not find a matching track for %q on SoundCloud (resolver unavailable)", queryLabel)
+}
+
+func (q *queueCoordinator) searchSoundCloud(ctx context.Context, query string) (*media.ResolvedTrack, error) {
+	qStr := strings.TrimSpace(query)
+	if qStr == "" {
+		return nil, fmt.Errorf("empty SoundCloud search query")
+	}
+	if sc, ok := q.resolver.(soundCloudSearchResolver); ok && sc != nil {
+		return sc.ResolveSoundCloudSearch(ctx, qStr)
+	}
+	return q.resolver.Resolve(ctx, "scsearch1:"+qStr, media.SourceSoundCloud)
 }
 
 // Pause pauses the currently playing YouTube/SoundCloud or Spotify track without advancing the queue.
@@ -994,6 +1183,10 @@ func (q *queueCoordinator) RestoreExternalPlayback(ctx context.Context, saved st
 		if classified, _, _, err := media.ClassifyInput(saved.ExtURL); err == nil {
 			src = string(classified)
 		}
+	}
+	if src == string(media.SourceYouTube) {
+		q.clearExternalPersistence(ctx)
+		return fmt.Errorf("cannot resume legacy YouTube playback; queue the link again with `/que` to match on Spotify or SoundCloud")
 	}
 	item := state.QueueItem{
 		GuildID:      q.guildID,
@@ -1663,7 +1856,23 @@ func (q *queueCoordinator) playQueueItemLocked(ctx context.Context, item state.Q
 		q.log.Info("started queued Spotify track", slog.String("title", item.Title), slog.String("uri", item.URL))
 		return nil
 
-	case media.SourceYouTube, media.SourceSoundCloud:
+	case media.SourceYouTube:
+		if strings.TrimSpace(item.Title) == "" {
+			return fmt.Errorf("legacy YouTube track %q has no title and cannot be matched on Spotify or SoundCloud", item.URL)
+		}
+		bridged, err := q.resolveYouTubeTrackToNonYouTube(ctx, media.ResolvedTrack{
+			Source:     media.SourceYouTube,
+			URL:        item.URL,
+			Title:      item.Title,
+			Artist:     item.Artist,
+			DurationMs: item.DurationMs,
+		}, item.RequestedBy)
+		if err != nil {
+			return fmt.Errorf("cannot match legacy YouTube track %q on Spotify or SoundCloud: %w", item.Title, err)
+		}
+		return q.playQueueItemLocked(ctx, *bridged)
+
+	case media.SourceSoundCloud:
 		return q.startExternalStreamLocked(ctx, item, 0, extStartFresh, 0)
 
 	default:
@@ -1678,12 +1887,15 @@ func (q *queueCoordinator) startExternalStreamLocked(
 	kind extStartKind,
 	prevPosMs int64,
 ) error {
+	if media.Source(item.Source) == media.SourceYouTube {
+		return fmt.Errorf("direct YouTube audio streaming is disabled")
+	}
 	if q.player == nil {
 		return fmt.Errorf("external audio player is unavailable")
 	}
 	sq, ok := q.spSess.(spotifyQueueSession)
 	if !ok || sq == nil || sq.PulseSinkName() == "" {
-		return fmt.Errorf("audio sink unavailable for YouTube/SoundCloud playback")
+		return fmt.Errorf("audio sink unavailable for SoundCloud playback")
 	}
 	sinkName := sq.PulseSinkName()
 	startPosMs = clampExternalPosition(startPosMs, item.DurationMs)
@@ -1714,7 +1926,6 @@ func (q *queueCoordinator) startExternalStreamLocked(
 		TrackURL:          item.URL,
 		StreamURL:         streamURL,
 		HTTPHeaders:       headers,
-		CookieUserIDs:     q.cookieUserIDs(item.RequestedBy),
 		StartPosMs:        startPosMs,
 		InitialVolume:     vol,
 		NormalizeLoudness: true,
@@ -2095,7 +2306,7 @@ func (q *queueCoordinator) runPrewarm() {
 
 	nextItem := upcoming[0]
 	src := media.Source(nextItem.Source)
-	if src != media.SourceYouTube && src != media.SourceSoundCloud {
+	if src != media.SourceSoundCloud {
 		return
 	}
 	targetURL := strings.TrimSpace(nextItem.URL)
@@ -2130,15 +2341,7 @@ func (q *queueCoordinator) runPrewarm() {
 		q.prewarmMu.Unlock()
 	}()
 
-	var (
-		streamURL string
-		headers   map[string]string
-	)
-	if ur, ok := q.resolver.(userMediaResolver); ok && ur != nil {
-		streamURL, headers, err = ur.ResolveStreamForUser(pwCtx, targetURL, q.cookieUserIDs(nextItem.RequestedBy)...)
-	} else {
-		streamURL, headers, err = q.resolver.ResolveStream(pwCtx, targetURL)
-	}
+	streamURL, headers, err := q.resolver.ResolveStream(pwCtx, targetURL)
 	if err != nil {
 		if pwCtx.Err() == nil {
 			q.log.Debug("background stream pre-warm failed", slog.String("url", targetURL), slog.Any("err", err))

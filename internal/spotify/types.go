@@ -3,7 +3,6 @@ package spotify
 import (
 	"context"
 	"errors"
-	"net/http"
 	"time"
 
 	"github.com/disgoorg/disgo/voice"
@@ -18,6 +17,8 @@ var (
 	ErrAuthExpired = errors.New("spotify credentials expired or revoked")
 	// ErrPremiumRequired indicates the Spotify account does not have an active Premium subscription.
 	ErrPremiumRequired = errors.New("spotify premium subscription required")
+	// ErrNoMatch indicates a Spotify search query produced no matching track.
+	ErrNoMatch = errors.New("no matching spotify track found")
 )
 
 // Controller abstracts playback control and status for an active Spotify Connect session.
@@ -77,7 +78,7 @@ type Manager interface {
 }
 
 // AudioOnlyManager is an optional Manager extension that starts a Spotify-free audio session
-// (PulseAudio null sink + parec + Opus pipeline only) for YouTube/SoundCloud playback without linking Spotify.
+// (PulseAudio null sink + parec + Opus pipeline only) for SoundCloud playback without linking Spotify.
 type AudioOnlyManager interface {
 	StartAudioOnlySession(ctx context.Context, sessionKey string) (Session, error)
 }
@@ -95,12 +96,6 @@ type WebMetrics struct {
 // into the public OAuth web server.
 type WebMetricsManager interface {
 	SetMetricsFunc(fn func() WebMetrics)
-}
-
-// YouTubeLinkHandlerManager is an optional Manager extension for mounting the /ytlink
-// interactive login handler on the existing public HTTP server.
-type YouTubeLinkHandlerManager interface {
-	SetYouTubeLinkHandler(h http.Handler)
 }
 
 // AuthPrompt holds pending Spotify Device Authorization pairing details.

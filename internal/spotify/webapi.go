@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -456,4 +457,226 @@ func (c *playerAPIClient) fetchOEmbedMeta(ctx context.Context, kind, id string) 
 		return "", ""
 	}
 	return strings.TrimSpace(out.Title), strings.TrimSpace(out.ThumbnailURL)
+}
+
+type spotifySearchTrackItem struct {
+	URI        string `json:"uri"`
+	Name       string `json:"name"`
+	DurationMs int64  `json:"duration_ms"`
+	Artists    []struct {
+		Name string `json:"name"`
+	} `json:"artists"`
+	Album struct {
+		Images []struct {
+			URL string `json:"url"`
+		} `json:"images"`
+	} `json:"album"`
+}
+
+// SearchTrack searches Spotify's catalog for the best matching track for title, artist, and expectedDurationMs.
+func (c *playerAPIClient) SearchTrack(
+	ctx context.Context,
+	accessToken, title, artist string,
+	expectedDurationMs int64,
+) (*QueueResult, error) {
+	title = strings.TrimSpace(title)
+	artist = strings.TrimSpace(artist)
+	if title == "" && artist == "" {
+		return nil, ErrNoMatch
+	}
+
+	primaryQuery := title
+	switch {
+	case title != "" && artist != "":
+		primaryQuery = strings.TrimSpace(title + " " + artist)
+	case title == "":
+		primaryQuery = artist
+	}
+
+	items, err := c.searchTrackItems(ctx, accessToken, primaryQuery)
+	if errors.Is(err, ErrNoMatch) && title != "" && primaryQuery != title {
+		items, err = c.searchTrackItems(ctx, accessToken, title)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	best, matched := pickBestSpotifyTrack(items, title, artist, expectedDurationMs)
+	if !matched {
+		return nil, ErrNoMatch
+	}
+	artists := make([]string, 0, len(best.Artists))
+	for _, a := range best.Artists {
+		if name := strings.TrimSpace(a.Name); name != "" {
+			artists = append(artists, name)
+		}
+	}
+	thumbURL := ""
+	if len(best.Album.Images) > 0 {
+		thumbURL = strings.TrimSpace(best.Album.Images[0].URL)
+	}
+
+	return &QueueResult{
+		URI:          strings.TrimSpace(best.URI),
+		Title:        strings.TrimSpace(best.Name),
+		Artists:      artists,
+		DurationMs:   best.DurationMs,
+		ThumbnailURL: thumbURL,
+	}, nil
+}
+
+func (c *playerAPIClient) searchTrackItems(ctx context.Context, accessToken, query string) ([]spotifySearchTrackItem, error) {
+	endpoint := c.apiBaseURL + "/v1/search?q=" + url.QueryEscape(query) + "&type=track&limit=5"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build spotify search request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("spotify search request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return nil, fmt.Errorf("read spotify search response: %w", err)
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, ErrAuthExpired
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, mapSpotifyAPIError(resp.StatusCode, body)
+	}
+
+	var payload struct {
+		Tracks struct {
+			Items []spotifySearchTrackItem `json:"items"`
+		} `json:"tracks"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("decode spotify search response: %w", err)
+	}
+
+	valid := make([]spotifySearchTrackItem, 0, len(payload.Tracks.Items))
+	for _, item := range payload.Tracks.Items {
+		if strings.TrimSpace(item.URI) == "" || strings.TrimSpace(item.Name) == "" {
+			continue
+		}
+		valid = append(valid, item)
+	}
+	if len(valid) == 0 {
+		return nil, ErrNoMatch
+	}
+	return valid, nil
+}
+
+func pickBestSpotifyTrack(items []spotifySearchTrackItem, title, artist string, expectedDurationMs int64) (spotifySearchTrackItem, bool) {
+	targetTitleTokens := tokenizeSearchWords(title)
+	targetTitleSet := toTokenSet(targetTitleTokens)
+	targetNormTitle := strings.Join(targetTitleTokens, " ")
+	targetArtistSet := toTokenSet(tokenizeSearchWords(artist))
+
+	bestIdx := -1
+	bestScore := mathInfNeg()
+
+	for i, item := range items {
+		candTitleTokens := tokenizeSearchWords(item.Name)
+		candTitleSet := toTokenSet(candTitleTokens)
+		candNormTitle := strings.Join(candTitleTokens, " ")
+
+		titleOverlap := countTokenOverlap(targetTitleSet, candTitleSet)
+		if len(targetTitleSet) > 0 && titleOverlap == 0 {
+			continue
+		}
+
+		var artistNames []string
+		for _, a := range item.Artists {
+			if name := strings.TrimSpace(a.Name); name != "" {
+				artistNames = append(artistNames, name)
+			}
+		}
+		candArtistSet := toTokenSet(tokenizeSearchWords(strings.Join(artistNames, " ")))
+
+		score := float64(titleOverlap) * 3.0
+		if targetNormTitle != "" && candNormTitle == targetNormTitle {
+			score += 4.0
+		}
+		score += float64(countTokenOverlap(targetArtistSet, candArtistSet)) * 1.5
+
+		if expectedDurationMs > 0 && item.DurationMs > 0 {
+			diff := item.DurationMs - expectedDurationMs
+			if diff < 0 {
+				diff = -diff
+			}
+			switch {
+			case diff <= 10_000:
+				score += 2.0
+			case diff <= 30_000:
+				score += 1.0
+			case diff > 90_000:
+				score -= 3.0
+			}
+		}
+
+		// Small tiebreaker favoring Spotify's higher-ranked results.
+		score += float64(len(items)-i) * 0.05
+
+		if bestIdx < 0 || score > bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+
+	if bestIdx < 0 {
+		return spotifySearchTrackItem{}, false
+	}
+	return items[bestIdx], true
+}
+
+func mathInfNeg() float64 {
+	return -1e18
+}
+
+func tokenizeSearchWords(s string) []string {
+	var tokens []string
+	var cur strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			cur.WriteRune(r)
+		} else if cur.Len() > 0 {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+		}
+	}
+	if cur.Len() > 0 {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
+}
+
+func toTokenSet(tokens []string) map[string]struct{} {
+	if len(tokens) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(tokens))
+	for _, tok := range tokens {
+		set[tok] = struct{}{}
+	}
+	return set
+}
+
+func countTokenOverlap(a, b map[string]struct{}) int {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	n := 0
+	for k := range a {
+		if _, ok := b[k]; ok {
+			n++
+		}
+	}
+	return n
 }

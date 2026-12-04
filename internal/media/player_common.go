@@ -23,7 +23,6 @@ type StartOptions struct {
 	TrackURL          string
 	StreamURL         string
 	HTTPHeaders       map[string]string
-	CookieUserIDs     []string
 	StartPosMs        int64
 	InitialVolume     int
 	NormalizeLoudness bool

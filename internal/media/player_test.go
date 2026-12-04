@@ -1,9 +1,11 @@
 package media
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -21,9 +23,9 @@ func TestFormatFFmpegHeaders(t *testing.T) {
 	got := formatFFmpegHeaders(map[string]string{
 		"User-Agent": "Mozilla/5.0\r\nInjected: bad",
 		"Accept":     "*/*",
-		"Referer":    "https://www.youtube.com/",
+		"Referer":    "https://soundcloud.com/",
 	})
-	want := "Accept: */*\r\nReferer: https://www.youtube.com/\r\nUser-Agent: Mozilla/5.0Injected: bad\r\n"
+	want := "Accept: */*\r\nReferer: https://soundcloud.com/\r\nUser-Agent: Mozilla/5.0Injected: bad\r\n"
 	if got != want {
 		t.Fatalf("formatFFmpegHeaders = %q, want %q", got, want)
 	}
@@ -33,8 +35,8 @@ func TestBuildDirectFFmpegArgs(t *testing.T) {
 	t.Run("full options with headers, seek before -i, and loudnorm", func(t *testing.T) {
 		opts := StartOptions{
 			SinkName:  "guild_sink",
-			TrackURL:  "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-			StreamURL: "https://rr1.googlevideo.com/videoplayback?itag=251",
+			TrackURL:  "https://soundcloud.com/artist/track-name",
+			StreamURL: "https://cf-media.sndcdn.com/track-128.mp3",
 			HTTPHeaders: map[string]string{
 				"User-Agent": "Mozilla/5.0",
 				"Accept":     "*/*",
@@ -53,7 +55,7 @@ func TestBuildDirectFFmpegArgs(t *testing.T) {
 			"-reconnect_delay_max", "5",
 			"-headers", "Accept: */*\r\nUser-Agent: Mozilla/5.0\r\n",
 			"-ss", "42.500",
-			"-i", "https://rr1.googlevideo.com/videoplayback?itag=251",
+			"-i", "https://cf-media.sndcdn.com/track-128.mp3",
 			"-vn", "-sn", "-dn",
 			"-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
 			"-f", "f32le",
@@ -96,7 +98,7 @@ func TestBuildDirectFFmpegArgs(t *testing.T) {
 func TestBuildPipeFFmpegArgs(t *testing.T) {
 	t.Run("with seek after -i pipe:0 and loudnorm", func(t *testing.T) {
 		opts := StartOptions{
-			TrackURL:          "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+			TrackURL:          "https://soundcloud.com/artist/track-name",
 			StartPosMs:        90250,
 			NormalizeLoudness: true,
 		}
@@ -134,13 +136,13 @@ func TestBuildPipeFFmpegArgs(t *testing.T) {
 }
 
 func TestBuildYtDlpStreamArgs(t *testing.T) {
-	argsNoCookies := buildYtDlpStreamArgs("", "https://www.youtube.com/watch?v=abc")
+	argsNoCookies := buildYtDlpStreamArgs("", "https://soundcloud.com/artist/track")
 	wantNoCookies := []string{
 		"--no-playlist",
 		"--no-warnings",
 		"-f", "bestaudio/best",
 		"-o", "-",
-		"https://www.youtube.com/watch?v=abc",
+		"https://soundcloud.com/artist/track",
 	}
 	if !slices.Equal(argsNoCookies, wantNoCookies) {
 		t.Fatalf("got %#v, want %#v", argsNoCookies, wantNoCookies)
@@ -148,7 +150,7 @@ func TestBuildYtDlpStreamArgs(t *testing.T) {
 
 	dir := t.TempDir()
 	// Directories must not be passed as --cookies.
-	if slices.Contains(buildYtDlpStreamArgs(dir, "https://youtu.be/abc"), "--cookies") {
+	if slices.Contains(buildYtDlpStreamArgs(dir, "https://soundcloud.com/artist/track"), "--cookies") {
 		t.Fatalf("directory should not be passed as --cookies")
 	}
 
@@ -156,9 +158,24 @@ func TestBuildYtDlpStreamArgs(t *testing.T) {
 	if err := os.WriteFile(cookieFile, []byte("# Netscape HTTP Cookie File\n"), 0o600); err != nil {
 		t.Fatalf("write cookies file: %v", err)
 	}
-	argsWithCookies := buildYtDlpStreamArgs(cookieFile, "https://youtu.be/abc")
+	argsWithCookies := buildYtDlpStreamArgs(cookieFile, "https://soundcloud.com/artist/track")
 	if len(argsWithCookies) < 2 || argsWithCookies[0] != "--cookies" || argsWithCookies[1] != cookieFile {
 		t.Fatalf("expected --cookies %q prefix, got %#v", cookieFile, argsWithCookies)
+	}
+}
+
+func TestPulsePlayerRejectsYouTube(t *testing.T) {
+	p := NewPulsePlayer("", nil)
+	cases := []StartOptions{
+		{SinkName: "guild_sink", Source: SourceYouTube, TrackURL: "https://soundcloud.com/artist/track"},
+		{SinkName: "guild_sink", Source: SourceSoundCloud, TrackURL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
+		{SinkName: "guild_sink", TrackURL: "https://youtu.be/dQw4w9WgXcQ"},
+		{SinkName: "guild_sink", TrackURL: "https://music.youtube.com/watch?v=dQw4w9WgXcQ"},
+	}
+	for _, opts := range cases {
+		if _, err := p.StartWithOptions(context.Background(), opts, nil); err == nil || !strings.Contains(err.Error(), "YouTube audio streaming is disabled") {
+			t.Fatalf("StartWithOptions(%+v) error = %v, want YouTube disabled error", opts, err)
+		}
 	}
 }
 
