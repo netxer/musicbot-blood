@@ -243,6 +243,14 @@ func newOAuthWebHandlerWithExtras(
 			serveOAuthCallback(w, r, onCallback)
 
 		default:
+			if getYTLinkHandler != nil {
+				if h := getYTLinkHandler(); h != nil {
+					if fb, ok := h.(interface{ CanHandleProxyFallback(*http.Request) bool }); ok && fb.CanHandleProxyFallback(r) {
+						h.ServeHTTP(w, r)
+						return
+					}
+				}
+			}
 			http.NotFound(w, r)
 		}
 	})

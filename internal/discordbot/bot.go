@@ -171,8 +171,6 @@ func New(cfg *config.Config, spManager spotify.Manager, store SessionStore, log 
 	var ytLinkMgr *media.YouTubeLinkManager
 	if ytCookieStore != nil {
 		ytLinkMgr = media.NewYouTubeLinkManager(media.YouTubeLinkConfig{
-			ChromeBin:     cfg.ChromeBin,
-			ChromeDisplay: cfg.ChromeDisplay,
 			PublicBaseURL: cfg.PublicBaseURL,
 			DeviceName:    cfg.SpotifyDeviceName,
 			Store:         ytCookieStore,
@@ -367,11 +365,11 @@ func slashCommands() []discord.ApplicationCommandCreate {
 		},
 		discord.SlashCommandCreate{
 			Name:        "ytlink",
-			Description: "Link your YouTube session cookies into SQLite (live browser login or cookies.txt upload)",
+			Description: "Link your YouTube session cookies into SQLite (proxied HTTPS login or cookies.txt upload)",
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionAttachment{
 					Name:        "cookies_file",
-					Description: "Optional: upload a Netscape cookies.txt directly into SQLite instead of interactive login",
+					Description: "Optional: upload a Netscape cookies.txt directly into SQLite instead of browser login",
 					Required:    false,
 				},
 			},

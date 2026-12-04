@@ -258,3 +258,49 @@ func TestOAuthWebPages_NoContinuousAnimationsOrBackdropBlur(t *testing.T) {
 		})
 	}
 }
+
+type fakeYTLinkFallbackHandler struct {
+	allowFallback bool
+	servedPath    string
+}
+
+func (f *fakeYTLinkFallbackHandler) CanHandleProxyFallback(r *http.Request) bool {
+	return f.allowFallback && r.URL.Path == "/_/AccountSettings"
+}
+
+func (f *fakeYTLinkFallbackHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.servedPath = r.URL.Path
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("proxied:" + r.URL.Path))
+}
+
+func TestOAuthWebHandler_YTLinkFallbackDelegation(t *testing.T) {
+	yt := &fakeYTLinkFallbackHandler{allowFallback: true}
+	h := newOAuthWebHandlerWithExtras("Discord Music Bot", "/callback", nil, nil, func() http.Handler {
+		return yt
+	})
+
+	// Explicit /ytlink/... path goes straight to yt handler.
+	req := httptest.NewRequest(http.MethodGet, "/ytlink/abc", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || yt.servedPath != "/ytlink/abc" {
+		t.Fatalf("explicit /ytlink route = (%d, %q)", rec.Code, yt.servedPath)
+	}
+
+	// Unprefixed root-relative fallback delegates when CanHandleProxyFallback returns true.
+	req = httptest.NewRequest(http.MethodGet, "/_/AccountSettings", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "proxied:/_/AccountSettings" {
+		t.Fatalf("fallback route = (%d, %q)", rec.Code, rec.Body.String())
+	}
+
+	// Non-matching path still returns 404.
+	req = httptest.NewRequest(http.MethodGet, "/unknown", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown path status = %d, want 404", rec.Code)
+	}
+}

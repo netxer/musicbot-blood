@@ -73,7 +73,7 @@ Images are published with `latest`, `main`, semver (`v*`), and `sha-*` tags.
 
 If YouTube asks for sign-in on your VPS (`"Sign in to confirm you're not a bot"`) or you want age-restricted / YouTube Premium playback, run **`/ytlink`** in Discord:
 
-1. **Interactive browser login (`/ytlink`)**: Opens a private, single-use 5-minute link on the bot's existing `:8080` web server streaming a live login Chrome tab over CDP. Once YouTube finishes loading signed-in, your session cookies are captured directly into SQLite (`/data/musicbot.db`, table `youtube_cookies`) tied to your Discord user ID and the login browser closes automatically.
+1. **Proxied HTTPS browser login (`/ytlink`)**: Opens a private, single-use 5-minute link on the bot's existing `:8080` web server that proxies a temporary HTTPS YouTube/Google login flow directly to your own browser. Once YouTube finishes loading signed-in, your session cookies are captured directly into SQLite (`/data/musicbot.db`, table `youtube_cookies`) tied to your Discord user ID and the single-use link closes automatically. (Passkeys and hardware security keys require the `cookies_file` fallback below.)
 2. **Direct attachment import (`/ytlink cookies_file:<cookies.txt>`)**: Optional fallback that parses an exported Netscape `cookies.txt` directly into SQLite in memory without leaving plain cookie files in `/data`.
 3. Run **`/ytunlink`** anytime to delete your stored YouTube cookies from SQLite and clear them from active sessions.
 
@@ -105,7 +105,7 @@ Optional env vars: `YOUTUBE_BACKEND` (`ytdlp` | `browser` | `auto`), `YOUTUBE_CH
 |---|---|
 | `/link [callback_url]` | Generate a private Spotify OAuth link (or finish linking with a pasted `callback_url`) |
 | `/unlink` | Disconnect and delete your saved Spotify credentials |
-| `/ytlink [cookies_file]` | Link your YouTube session cookies into SQLite via live browser login (or attach a Netscape `cookies.txt`) |
+| `/ytlink [cookies_file]` | Link your YouTube session cookies into SQLite via temporary HTTPS browser login proxy (or attach a Netscape `cookies.txt`) |
 | `/ytunlink` | Delete your saved YouTube session cookies from SQLite |
 | `/join [force]` | Join your voice channel (uses your linked Spotify account if connected, or starts in YouTube/SoundCloud-only mode; `force:true` switches host or moves your stream from another server) |
 | `/rejoin` | Rejoin your voice channel and resume the last song played before the bot left (remembered in SQLite for 24 hours, then automatically deleted) |

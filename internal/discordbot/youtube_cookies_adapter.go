@@ -182,7 +182,7 @@ func (b *Bot) handleYTLink(
 	embed := discord.Embed{
 		Title: "Link Your YouTube Account",
 		Description: fmt.Sprintf(
-			"[Click here to open your private YouTube login session](%s)\nExpires <t:%d:R>.\n\nSign in using the interactive browser view (a dedicated/secondary Google account is recommended). Once YouTube finishes loading, your cookies are saved directly to SQLite under your Discord account and the login browser closes automatically.\n\nIf Google blocks remote login from this server IP, you can alternatively export `cookies.txt` and run `/ytlink cookies_file:<file>`.\n\nOnly you can see this message.",
+			"[Click here to open your private YouTube login link](%s)\nExpires <t:%d:R>.\n\nSign in directly in your browser through the bot's temporary HTTPS login proxy (a dedicated/secondary Google account is recommended). Once YouTube finishes loading signed-in, your session cookies are captured directly into SQLite under your Discord account and the temporary link expires automatically.\n\nIf you use passkeys/hardware security keys or Google blocks proxy sign-in, export `cookies.txt` and run `/ytlink cookies_file:<file>` instead.\n\nOnly you can see this message.",
 			sess.URL,
 			sess.ExpiresAt.Unix(),
 		),

@@ -1,386 +1,342 @@
-<!doctype html>
-<html lang="en">
+<!DOCTYPE html>
+<html lang="en" class="dark">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Link YouTube — {{.DeviceName}}</title>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>{{.Title}} — {{.DeviceName}}</title>
+
   <style>
     :root {
-      --bg: #0d0f14;
-      --panel: #151923;
-      --border: #262d3d;
-      --text: #eef2f7;
-      --muted: #9aa4b6;
-      --accent: #ff4757;
-      --ok: #2ed573;
-      --warn: #ffa502;
+      --bg: #050609;
+      --text: #F8FAFC;
+      --muted: #94A3B8;
+      --border: rgba(255, 255, 255, 0.08);
+      --accent-primary: rgb(88, 101, 242);
+      --accent-secondary: rgb(16, 185, 129);
+      --accent-yt: rgb(255, 71, 87);
+      --sans: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
       min-height: 100vh;
-      background: radial-gradient(circle at top, #181e2c 0%, var(--bg) 60%);
-      color: var(--text);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      padding: 20px 16px 32px;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
     }
-    .shell {
-      width: 100%;
-      max-width: 1120px;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-    .header {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px 18px;
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
-    .title {
-      font-size: 16px;
-      font-weight: 600;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-    .dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: var(--warn);
-      display: inline-block;
-    }
-    .dot.live { background: var(--ok); }
-    .dot.err { background: var(--accent); }
-    .controls {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-    .badge {
-      font-size: 13px;
-      color: var(--muted);
-      background: rgba(255,255,255,0.04);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 6px 10px;
-      font-variant-numeric: tabular-nums;
-    }
-    button {
-      background: #232a3a;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 7px 12px;
-      font-size: 13px;
-      font-weight: 500;
-      cursor: pointer;
-    }
-    button:hover { background: #2e374d; }
-    button.danger { border-color: rgba(255, 71, 87, 0.45); color: #ff8a95; }
-    .hint {
-      font-size: 13px;
-      color: var(--muted);
-      background: rgba(255, 165, 2, 0.08);
-      border: 1px solid rgba(255, 165, 2, 0.25);
-      border-radius: 10px;
-      padding: 10px 14px;
-      line-height: 1.45;
-    }
-    .stage {
+
+    body {
       position: relative;
-      background: #090b0f;
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      overflow: hidden;
-      aspect-ratio: 16 / 9;
-      width: 100%;
       display: flex;
-      align-items: center;
-      justify-content: center;
+      flex-direction: column;
     }
-    canvas {
-      width: 100%;
-      height: 100%;
-      display: block;
-      outline: none;
-      cursor: default;
+
+    .bg-layer {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 0;
+      overflow: hidden;
     }
-    .overlay {
+
+    .studio-grid {
       position: absolute;
       inset: 0;
-      background: rgba(13, 15, 20, 0.88);
+      background-size: 48px 48px;
+      background-image:
+        linear-gradient(to right, rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+      mask-image: radial-gradient(ellipse 85% 65% at 50% 15%, #000 35%, transparent 100%);
+      -webkit-mask-image: radial-gradient(ellipse 85% 65% at 50% 15%, #000 35%, transparent 100%);
+    }
+
+    .aura-1 {
+      position: absolute;
+      top: -12rem;
+      left: 15%;
+      width: 680px;
+      height: 560px;
+      border-radius: 9999px;
+      background: radial-gradient(closest-side, rgba(88, 101, 242, 0.2), transparent);
+    }
+
+    .aura-2 {
+      position: absolute;
+      top: 28%;
+      right: -10rem;
+      width: 600px;
+      height: 600px;
+      border-radius: 9999px;
+      background: radial-gradient(closest-side, rgba(255, 71, 87, 0.14), transparent);
+    }
+
+    .bento-panel {
+      background: linear-gradient(180deg, rgba(16, 20, 30, 0.92) 0%, rgba(10, 12, 18, 0.96) 100%);
+      border: 1px solid var(--border);
+      box-shadow:
+        0 24px 48px -18px rgba(0, 0, 0, 0.7),
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.08);
+    }
+
+    .rack-recess {
+      background: rgba(5, 6, 9, 0.65);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.55);
+    }
+
+    .topbar-wrap {
+      position: sticky;
+      top: 1rem;
+      z-index: 30;
+      padding: 0 1rem;
+    }
+
+    .topbar {
+      max-width: 64rem;
+      margin: 0 auto;
+      border-radius: 1rem;
+      padding: 0.75rem 1.25rem;
       display: flex;
-      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      text-decoration: none;
+      color: #FFFFFF;
+      font-weight: 700;
+      font-size: 0.95rem;
+      letter-spacing: -0.015em;
+    }
+
+    .eq-box {
+      width: 2.25rem;
+      height: 2.25rem;
+      border-radius: 0.75rem;
+      background: #050609;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      display: flex;
       align-items: center;
       justify-content: center;
-      text-align: center;
-      padding: 24px;
-      gap: 10px;
+      box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.5);
     }
-    .overlay.hidden { display: none; }
-    .overlay h2 { margin: 0; font-size: 22px; }
-    .overlay p { margin: 0; color: var(--muted); max-width: 480px; line-height: 1.5; }
-    .paste-bar {
+
+    .eq-bars {
       display: flex;
-      gap: 8px;
-      width: 100%;
+      align-items: flex-end;
+      gap: 3px;
+      height: 14px;
     }
-    .paste-bar input {
+
+    .eq-bars span {
+      width: 3px;
+      border-radius: 9999px;
+      background: var(--accent-yt);
+    }
+
+    .eq-bars span:nth-child(1) { height: 10px; }
+    .eq-bars span:nth-child(2) { height: 14px; }
+    .eq-bars span:nth-child(3) { height: 8px; background: var(--accent-primary); }
+    .eq-bars span:nth-child(4) { height: 12px; }
+
+    .nav-back {
+      padding: 0.5rem 0.875rem;
+      border-radius: 0.75rem;
+      font-size: 0.75rem;
+      font-weight: 500;
+      color: #CBD5E1;
+      text-decoration: none;
+      transition: color 0.18s ease, border-color 0.18s ease;
+    }
+
+    .nav-back:hover {
+      color: #FFFFFF;
+      border-color: rgba(255, 255, 255, 0.22);
+    }
+
+    main {
+      position: relative;
+      z-index: 10;
       flex: 1;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      color: var(--text);
-      padding: 8px 12px;
-      font-size: 13px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 1rem;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 32rem;
+      border-radius: 1.5rem;
+      padding: 2.25rem 2rem;
+      text-align: center;
+    }
+
+    .icon {
+      width: 3.5rem;
+      height: 3.5rem;
+      border-radius: 1rem;
+      margin: 0 auto 1.25rem;
+      display: grid;
+      place-items: center;
+    }
+
+    .icon.ok {
+      background: rgba(16, 185, 129, 0.15);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      color: #34D399;
+    }
+
+    .icon.err {
+      background: rgba(244, 63, 94, 0.15);
+      border: 1px solid rgba(244, 63, 94, 0.35);
+      color: #FB7185;
+    }
+
+    h1 {
+      font-size: 1.75rem;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      color: #FFFFFF;
+      margin-bottom: 0.65rem;
+    }
+
+    .account-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.375rem 0.875rem;
+      border-radius: 9999px;
+      background: rgba(16, 185, 129, 0.15);
+      border: 1px solid rgba(16, 185, 129, 0.3);
+      color: #A7F3D0;
+      font-family: var(--mono);
+      font-weight: 600;
+      font-size: 0.8rem;
+      margin-bottom: 1rem;
+    }
+
+    .account-dot {
+      width: 0.5rem;
+      height: 0.5rem;
+      border-radius: 9999px;
+      background: #34D399;
+    }
+
+    p.msg {
+      color: var(--muted);
+      font-size: 0.95rem;
+      line-height: 1.6;
+      margin-bottom: 1.25rem;
+      word-break: break-word;
+    }
+
+    .hint {
+      font-size: 0.84rem;
+      color: #CBD5E1;
+      border-radius: 1rem;
+      padding: 0.875rem 1rem;
+      margin-bottom: 1.35rem;
+      line-height: 1.5;
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.82em;
+      padding: 0.15rem 0.45rem;
+      border-radius: 0.4rem;
+    }
+
+    code.ok-code {
+      background: rgba(16, 185, 129, 0.15);
+      border: 1px solid rgba(16, 185, 129, 0.3);
+      color: #6EE7B7;
+    }
+
+    code.err-code {
+      background: rgba(88, 101, 242, 0.18);
+      border: 1px solid rgba(88, 101, 242, 0.32);
+      color: #A5B4FC;
+    }
+
+    a.back {
+      display: inline-block;
+      font-size: 0.78rem;
+      font-weight: 500;
+      color: var(--muted);
+      text-decoration: none;
+      border-bottom: 1px dashed rgba(148, 163, 184, 0.45);
+      padding-bottom: 2px;
+      transition: color 0.18s ease, border-color 0.18s ease;
+    }
+
+    a.back:hover {
+      color: #FFFFFF;
+      border-bottom-color: #FFFFFF;
     }
   </style>
 </head>
 <body>
-  <div class="shell">
-    <div class="header">
-      <div class="title">
-        <span id="statusDot" class="dot"></span>
-        <span>YouTube Account Link &mdash; {{.DeviceName}}</span>
-      </div>
-      <div class="controls">
-        <span id="statusText" class="badge">Connecting...</span>
-        <span id="timerBadge" class="badge">--:--</span>
-        <button id="reloadBtn" type="button">Reload YouTube</button>
-        <button id="cancelBtn" class="danger" type="button">Cancel</button>
-      </div>
-    </div>
-
-    <div class="hint">
-      Sign into YouTube below (a dedicated/secondary Google account is recommended). Once YouTube finishes loading signed-in, your session cookies are saved directly to the bot's SQLite database tied to your Discord account and this browser closes automatically.
-    </div>
-
-    <div class="stage">
-      <canvas id="screen" width="{{.ViewportWidth}}" height="{{.ViewportHeight}}" tabindex="0"></canvas>
-      <div id="overlay" class="overlay">
-        <h2 id="overlayTitle">Starting browser session...</h2>
-        <p id="overlayMsg">Waiting for live browser stream.</p>
-      </div>
-    </div>
-
-    <div class="paste-bar">
-      <input id="pasteInput" type="password" placeholder="Optional: paste email/password or 2FA code here and click Send Text (clears immediately)" autocomplete="off">
-      <button id="sendTextBtn" type="button">Send Text</button>
-    </div>
+  <div class="bg-layer">
+    <div class="studio-grid"></div>
+    <div class="aura-1"></div>
+    <div class="aura-2"></div>
   </div>
 
-  <script>
-    (() => {
-      const cfg = {{.ConfigJSON}};
-      const canvas = document.getElementById('screen');
-      const ctx = canvas.getContext('2d');
-      const statusDot = document.getElementById('statusDot');
-      const statusText = document.getElementById('statusText');
-      const timerBadge = document.getElementById('timerBadge');
-      const overlay = document.getElementById('overlay');
-      const overlayTitle = document.getElementById('overlayTitle');
-      const overlayMsg = document.getElementById('overlayMsg');
-      const pasteInput = document.getElementById('pasteInput');
+  <header class="topbar-wrap">
+    <nav class="bento-panel topbar">
+      <a href="/" class="brand">
+        <div class="eq-box" aria-hidden="true">
+          <div class="eq-bars">
+            <span></span><span></span><span></span><span></span>
+          </div>
+        </div>
+        <span>{{.DeviceName}}</span>
+      </a>
+      <a href="/" class="rack-recess nav-back">Back to Home</a>
+    </nav>
+  </header>
 
-      const wsProto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-      const wsURL = wsProto + location.host + '/ytlink/ws/' + encodeURIComponent(cfg.token);
-      const ws = new WebSocket(wsURL);
-
-      let finished = false;
-      let hasFrame = false;
-      const img = new Image();
-      img.onload = () => {
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        if (!hasFrame) {
-          hasFrame = true;
-          overlay.classList.add('hidden');
-          canvas.focus();
-        }
-      };
-
-      function setStatus(label, mode) {
-        statusText.textContent = label;
-        statusDot.className = 'dot' + (mode ? ' ' + mode : '');
-      }
-
-      function showOverlay(title, msg, mode) {
-        overlayTitle.textContent = title;
-        overlayMsg.textContent = msg;
-        overlay.classList.remove('hidden');
-        if (mode) setStatus(title, mode);
-      }
-
-      function send(obj) {
-        if (ws.readyState === WebSocket.OPEN && !finished) {
-          ws.send(JSON.stringify(obj));
-        }
-      }
-
-      function updateTimer() {
-        const remSec = Math.max(0, Math.floor((cfg.expiresAtMs - Date.now()) / 1000));
-        const m = Math.floor(remSec / 60);
-        const s = String(remSec % 60).padStart(2, '0');
-        timerBadge.textContent = m + ':' + s;
-      }
-      updateTimer();
-      const timerId = setInterval(updateTimer, 1000);
-
-      ws.addEventListener('open', () => {
-        setStatus('Connected — Sign in below', 'live');
-      });
-
-      ws.addEventListener('message', (ev) => {
-        let msg;
-        try { msg = JSON.parse(ev.data); } catch (_) { return; }
-        if (msg.type === 'frame' && msg.data) {
-          img.src = 'data:image/jpeg;base64,' + msg.data;
-        } else if (msg.type === 'linked') {
-          finished = true;
-          clearInterval(timerId);
-          const acct = msg.account ? (' (' + msg.account + ')') : '';
-          showOverlay('YouTube Linked!', 'Your cookies' + acct + ' have been saved to the database. You can close this tab and return to Discord.', 'live');
-        } else if (msg.type === 'error') {
-          finished = true;
-          clearInterval(timerId);
-          showOverlay('Session Ended', msg.message || 'The link session ended or expired.', 'err');
-        }
-      });
-
-      ws.addEventListener('close', () => {
-        clearInterval(timerId);
-        if (!finished) {
-          showOverlay('Disconnected', 'Connection closed. Run /ytlink in Discord to start a new session.', 'err');
-        }
-      });
-
-      function canvasCoords(ev) {
-        const rect = canvas.getBoundingClientRect();
-        const x = Math.round(((ev.clientX - rect.left) / rect.width) * canvas.width);
-        const y = Math.round(((ev.clientY - rect.top) / rect.height) * canvas.height);
-        return {
-          x: Math.max(0, Math.min(canvas.width - 1, x)),
-          y: Math.max(0, Math.min(canvas.height - 1, y))
-        };
-      }
-
-      function mouseBtn(b) {
-        if (b === 2) return 'right';
-        if (b === 1) return 'middle';
-        return 'left';
-      }
-
-      canvas.addEventListener('mousedown', (ev) => {
-        ev.preventDefault();
-        canvas.focus();
-        const p = canvasCoords(ev);
-        send({ type: 'mouse', action: 'mousePressed', x: p.x, y: p.y, button: mouseBtn(ev.button), clickCount: ev.detail || 1 });
-      });
-
-      canvas.addEventListener('mouseup', (ev) => {
-        ev.preventDefault();
-        const p = canvasCoords(ev);
-        send({ type: 'mouse', action: 'mouseReleased', x: p.x, y: p.y, button: mouseBtn(ev.button), clickCount: ev.detail || 1 });
-      });
-
-      let lastMove = 0;
-      canvas.addEventListener('mousemove', (ev) => {
-        const now = performance.now();
-        if (now - lastMove < 40) return;
-        lastMove = now;
-        const p = canvasCoords(ev);
-        send({ type: 'mouse', action: 'mouseMoved', x: p.x, y: p.y, button: 'none' });
-      });
-
-      canvas.addEventListener('wheel', (ev) => {
-        ev.preventDefault();
-        const p = canvasCoords(ev);
-        send({ type: 'wheel', x: p.x, y: p.y, deltaX: ev.deltaX, deltaY: ev.deltaY });
-      }, { passive: false });
-
-      canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
-
-      canvas.addEventListener('keydown', (ev) => {
-        if (ev.key === 'v' && (ev.ctrlKey || ev.metaKey)) {
-          return; // allow paste event to fire
-        }
-        ev.preventDefault();
-        const mods = (ev.altKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.metaKey ? 4 : 0) | (ev.shiftKey ? 8 : 0);
-        if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-          send({ type: 'text', text: ev.key });
-          return;
-        }
-        send({
-          type: 'key',
-          action: 'keyDown',
-          key: ev.key,
-          code: ev.code,
-          keyCode: ev.keyCode || 0,
-          modifiers: mods
-        });
-      });
-
-      canvas.addEventListener('keyup', (ev) => {
-        if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) return;
-        ev.preventDefault();
-        const mods = (ev.altKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.metaKey ? 4 : 0) | (ev.shiftKey ? 8 : 0);
-        send({
-          type: 'key',
-          action: 'keyUp',
-          key: ev.key,
-          code: ev.code,
-          keyCode: ev.keyCode || 0,
-          modifiers: mods
-        });
-      });
-
-      window.addEventListener('paste', (ev) => {
-        if (document.activeElement === pasteInput) return;
-        const txt = ev.clipboardData && ev.clipboardData.getData('text');
-        if (txt) {
-          ev.preventDefault();
-          send({ type: 'text', text: txt });
-        }
-      });
-
-      document.getElementById('sendTextBtn').addEventListener('click', () => {
-        const val = pasteInput.value;
-        if (!val) return;
-        send({ type: 'text', text: val });
-        pasteInput.value = '';
-        canvas.focus();
-      });
-
-      pasteInput.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter') {
-          ev.preventDefault();
-          document.getElementById('sendTextBtn').click();
-        }
-      });
-
-      document.getElementById('reloadBtn').addEventListener('click', () => {
-        send({ type: 'navigate', url: 'https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F' });
-        canvas.focus();
-      });
-
-      document.getElementById('cancelBtn').addEventListener('click', () => {
-        send({ type: 'cancel' });
-        finished = true;
-        clearInterval(timerId);
-        showOverlay('Cancelled', 'YouTube linking was cancelled.', 'err');
-        ws.close();
-      });
-    })();
-  </script>
+  <main>
+    <section class="bento-panel card">
+      {{if .Success}}
+      <div class="icon ok" aria-hidden="true">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="20 6 9 17 4 12"></polyline>
+        </svg>
+      </div>
+      <h1>{{.Heading}}</h1>
+      {{if .Account}}
+      <div class="account-pill">
+        <span class="account-dot" aria-hidden="true"></span>
+        <span>{{.Account}}</span>
+      </div>
+      {{end}}
+      <p class="msg">{{.Message}}</p>
+      <div class="rack-recess hint">You can close this tab and run <code class="ok-code">/que</code> in Discord.</div>
+      {{else}}
+      <div class="icon err" aria-hidden="true">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10"></circle>
+          <line x1="12" y1="8" x2="12" y2="12"></line>
+          <line x1="12" y1="16" x2="12.01" y2="16"></line>
+        </svg>
+      </div>
+      <h1>{{.Heading}}</h1>
+      <p class="msg">{{.Message}}</p>
+      <div class="rack-recess hint">Return to Discord and run <code class="err-code">/ytlink</code> to start a new login link.</div>
+      {{end}}
+      <a class="back" href="/">Back to {{.DeviceName}}</a>
+    </section>
+  </main>
 </body>
 </html>
