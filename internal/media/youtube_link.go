@@ -815,6 +815,26 @@ func (m *YouTubeLinkManager) isSecureRequest(r *http.Request) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.cfg.PublicBaseURL)), "https://")
 }
 
+func (m *YouTubeLinkManager) proxyOriginForRequest(r *http.Request) string {
+	if pub, err := url.Parse(strings.TrimSpace(m.cfg.PublicBaseURL)); err == nil && pub.Scheme != "" && pub.Host != "" {
+		return strings.ToLower(pub.Scheme) + "://" + pub.Host
+	}
+	if r != nil {
+		reqHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+		if reqHost == "" {
+			reqHost = strings.TrimSpace(r.Host)
+		}
+		if reqHost != "" {
+			scheme := "http"
+			if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+				scheme = "https"
+			}
+			return scheme + "://" + reqHost
+		}
+	}
+	return ""
+}
+
 func (m *YouTubeLinkManager) proxyRequest(w http.ResponseWriter, r *http.Request, link *activeYTLink, targetHost, upstreamPath string) {
 	upstreamURL := &url.URL{
 		Scheme:   "https",
@@ -920,8 +940,7 @@ func (m *YouTubeLinkManager) proxyRequest(w http.ResponseWriter, r *http.Request
 
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	isHTML := strings.Contains(contentType, "text/html")
-	isScriptOrJSON := strings.Contains(contentType, "json") ||
-		strings.Contains(contentType, "javascript") ||
+	isJSONResponse := strings.Contains(contentType, "json") ||
 		(strings.Contains(contentType, "text/plain") && strings.Contains(strings.ToLower(upstreamPath), "batchexecute"))
 
 	// Check if signed-in YouTube finished loading on a top-level HTML document GET.
@@ -941,7 +960,7 @@ func (m *YouTubeLinkManager) proxyRequest(w http.ResponseWriter, r *http.Request
 	// If the session jar now holds authenticated .google.com cookies without .youtube.com cookies
 	// (e.g. after a Google CheckCookie/batchexecute step whose client-side JS may navigate away),
 	// follow YouTube's passive SetSID flow server-side using the same jar and save immediately.
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 && (isHTML || isScriptOrJSON) {
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && (isHTML || isJSONResponse) {
 		allCookies := link.jar.All()
 		if hasAuthenticatedGoogleSession(allCookies) && !hasAuthenticatedYouTubeDomainSession(allCookies) {
 			if link.beginPassiveAttempt(15 * time.Second) {
@@ -978,7 +997,7 @@ func (m *YouTubeLinkManager) proxyRequest(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if isScriptOrJSON && r.Method != http.MethodHead {
+	if isJSONResponse && r.Method != http.MethodHead {
 		rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxYTProxyHTMLBytes+1))
 		if err != nil {
 			http.Error(w, "failed reading upstream response", http.StatusBadGateway)
@@ -987,7 +1006,7 @@ func (m *YouTubeLinkManager) proxyRequest(w http.ResponseWriter, r *http.Request
 		if int64(len(rawBody)) > maxYTProxyHTMLBytes {
 			rawBody = rawBody[:maxYTProxyHTMLBytes]
 		}
-		rewritten := rewriteProxiedScriptOrJSON(rawBody, link.token)
+		rewritten := rewriteProxiedJSON(rawBody, m.proxyOriginForRequest(r), link.token)
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(rewritten)
 		return
@@ -1430,7 +1449,11 @@ var (
 	scriptOriginUnicodeRe = regexp.MustCompile(`(?i)(^|[\s"'` + "`" + `\[(,])https:\\u002f\\u002f([a-zA-Z0-9.-]+(?::443)?)(\\u002f|\z|["'` + "`" + `\s?#,)\]])`)
 )
 
-func rewriteProxiedScriptOrJSON(raw []byte, token string) []byte {
+func rewriteProxiedJSON(raw []byte, proxyOrigin, token string) []byte {
+	plainPrefix := proxyOrigin + "/ytlink/" + token + "/p/"
+	slashPrefix := strings.ReplaceAll(proxyOrigin, "/", `\/`) + `\/ytlink\/` + token + `\/p\/`
+	unicodePrefix := strings.ReplaceAll(proxyOrigin, "/", `\u002F`) + `\u002Fytlink\u002F` + token + `\u002Fp\u002F`
+
 	s := string(raw)
 	s = scriptOriginPlainRe.ReplaceAllStringFunc(s, func(m string) string {
 		subs := scriptOriginPlainRe.FindStringSubmatch(m)
@@ -1438,7 +1461,7 @@ func rewriteProxiedScriptOrJSON(raw []byte, token string) []byte {
 			return m
 		}
 		if normHost, ok := isAllowedYTLoginProxyHost(subs[2]); ok {
-			return subs[1] + "/ytlink/" + token + "/p/" + normHost + subs[3]
+			return subs[1] + plainPrefix + normHost + subs[3]
 		}
 		return m
 	})
@@ -1448,7 +1471,7 @@ func rewriteProxiedScriptOrJSON(raw []byte, token string) []byte {
 			return m
 		}
 		if normHost, ok := isAllowedYTLoginProxyHost(subs[2]); ok {
-			return subs[1] + `\/ytlink\/` + token + `\/p\/` + normHost + subs[3]
+			return subs[1] + slashPrefix + normHost + subs[3]
 		}
 		return m
 	})
@@ -1458,7 +1481,7 @@ func rewriteProxiedScriptOrJSON(raw []byte, token string) []byte {
 			return m
 		}
 		if normHost, ok := isAllowedYTLoginProxyHost(subs[2]); ok {
-			return subs[1] + `\u002Fytlink\u002F` + token + `\u002Fp\u002F` + normHost + subs[3]
+			return subs[1] + unicodePrefix + normHost + subs[3]
 		}
 		return m
 	})

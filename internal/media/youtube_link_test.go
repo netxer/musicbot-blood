@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -641,13 +642,26 @@ func TestYouTubeLinkManager_ServerSidePassiveFinishAndBodyAndHeaderGuards(t *tes
 			t.Fatalf("header %s leaked: %q", h, v)
 		}
 	}
-	// S1: JSON escaped URLs must be rewritten.
+	// S1: JSON escaped URLs must be rewritten to full absolute PublicBaseURL proxy URLs (even behind reverse proxy Host=127.0.0.1) so new URL(...) works.
 	bodyStr := string(bodyBytes)
-	if !strings.Contains(bodyStr, `\/ytlink\/`+token+`\/p\/accounts.google.com\/CheckCookie`) {
-		t.Fatalf("expected JSON slash-escaped URL rewritten, got: %s", bodyStr)
+	const wantOrigin = "https://bot.example.com"
+	slashOrigin := strings.ReplaceAll(wantOrigin, "/", `\/`)
+	unicodeOrigin := strings.ReplaceAll(wantOrigin, "/", `\u002F`)
+	if !strings.Contains(bodyStr, slashOrigin+`\/ytlink\/`+token+`\/p\/accounts.google.com\/CheckCookie`) {
+		t.Fatalf("expected JSON slash-escaped absolute URL rewritten, got: %s", bodyStr)
 	}
-	if !strings.Contains(bodyStr, `\u002Fytlink\u002F`+token+`\u002Fp\u002Fwww.youtube.com\u002F`) {
-		t.Fatalf("expected JSON unicode-escaped URL rewritten, got: %s", bodyStr)
+	if !strings.Contains(bodyStr, unicodeOrigin+`\u002Fytlink\u002F`+token+`\u002Fp\u002Fwww.youtube.com\u002F`) {
+		t.Fatalf("expected JSON unicode-escaped absolute URL rewritten, got: %s", bodyStr)
+	}
+	var parsedPayload map[string]string
+	if err := json.Unmarshal(bodyBytes, &parsedPayload); err != nil {
+		t.Fatalf("rewritten JSON invalid: %v (%s)", err, bodyStr)
+	}
+	for k, v := range parsedPayload {
+		u, err := url.Parse(v)
+		if err != nil || !u.IsAbs() || u.Scheme+"://"+u.Host != wantOrigin {
+			t.Fatalf("decoded JSON key %q = %q (want origin %s): %v", k, v, wantOrigin, err)
+		}
 	}
 
 	// S1: Session already finished & saved cookies to SQLite from the passive hop!
@@ -823,5 +837,40 @@ func TestYouTubeLinkManager_PassiveHopRateLimitAndHeaderForwarding(t *testing.T)
 	_ = rGone.Body.Close()
 	if rGone.StatusCode != http.StatusGone {
 		t.Fatalf("after Unlink status = %d, want 410", rGone.StatusCode)
+	}
+}
+
+func TestYouTubeLinkManager_JavaScriptBundlesPassedThroughVerbatim(t *testing.T) {
+	const rawJS = `var u = new URL("https://accounts.google.com/v3/signin/identifier");`
+	store := newMemYouTubeCookieStore()
+	mgr := NewYouTubeLinkManager(YouTubeLinkConfig{
+		PublicBaseURL: "https://musicbot.sinofage.com",
+		LinkTTL:       30 * time.Second,
+		Store:         store,
+	})
+	mgr.upstreamTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		_, _ = io.WriteString(rec, rawJS)
+		return rec.Result(), nil
+	})
+	defer func() { _ = mgr.Close() }()
+
+	sess, err := mgr.StartLink(context.Background(), "user-js")
+	if err != nil {
+		t.Fatalf("StartLink error: %v", err)
+	}
+	tok := strings.TrimPrefix(sess.URL, "https://musicbot.sinofage.com/ytlink/")
+	srv := httptest.NewServer(mgr)
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/ytlink/" + tok + "/p/www.gstatic.com/_/mss/boq-identity/_/js/k=test")
+	if err != nil {
+		t.Fatalf("GET js bundle error: %v", err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(got) != rawJS {
+		t.Fatalf("JS bundle was modified:\n got: %s\nwant: %s", string(got), rawJS)
 	}
 }
