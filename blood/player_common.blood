@@ -1,0 +1,323 @@
+namespace musicbot
+
+// Port of `internal/media/player_common.go` (ffmpeg / yt-dlp arg builders
+// and playback-position calculation only).
+//
+// StartOptions is trimmed to the fields these builders use: `source`,
+// `guild_id`, `sink_name`, `initial_volume`, and `on_duration` from Go are
+// omitted (unused by these builders).
+//
+// build_yt_dlp_stream_args is pure: Go checks `os.Stat(cookies_path)`
+// (exists and not a directory) internally; here the caller passes
+// `cookies_exists` instead, which must mean "exists and is a regular file".
+
+pub const PCM_BYTES_PER_SECOND_48K_FLOAT32: i64 = 48000 * 2 * 4
+
+/// Single-pass EBU R128 loudness normalization filter applied by ffmpeg.
+pub const LOUDNESS_FILTER: str = "loudnorm=I=-14:TP=-1.5:LRA=11"
+
+pub struct StartOptions {
+    pub stream_url: str
+    pub track_url: str
+    pub http_headers: Map<str, str>
+    pub start_pos_ms: i64
+    pub normalize_loudness: bool
+}
+
+priv fn sanitize_header_token(s: str) -> str {
+    s.replace("\r", "").replace("\n", "").trim()
+}
+
+priv fn format_ffmpeg_seek_seconds(start_pos_ms: i64) -> str {
+    if start_pos_ms <= 0 {
+        return ""
+    }
+    let secs = start_pos_ms / 1000
+    let frac = start_pos_ms % 1000
+    let frac_text = if frac < 10 {
+        "00${frac}"
+    } else if frac < 100 {
+        "0${frac}"
+    } else {
+        "${frac}"
+    }
+    "${secs}.${frac_text}"
+}
+
+/// Serialize HTTP headers into deterministic CRLF-delimited lines
+/// suitable for ffmpeg's `-headers` option. Keys and values have CR/LF
+/// stripped and are trimmed; blank keys are dropped; entries are sorted
+/// by key. Returns "" when there is nothing to emit.
+pub fn format_ffmpeg_headers(headers: Map<str, str>) -> str {
+    let cleaned: Map<str, str> = Map.new()
+    headers.for_each { k, v =>
+        let ck = sanitize_header_token(k)
+        if !ck.is_empty() {
+            cleaned.insert(ck, sanitize_header_token(v))
+        }
+    }
+    let keys = cleaned.keys()
+    if keys.is_empty() {
+        return ""
+    }
+    keys.sort()
+    let out = ""
+    for k in keys {
+        let v = cleaned.lookup(k) ?? ""
+        out.push("${k}: ${v}\r\n")
+    }
+    out
+}
+
+/// Construct ffmpeg arguments for direct HTTP(S) stream playback
+/// with HTTP reconnects, optional headers, fast input seek (`-ss`
+/// before `-i`), and optional loudnorm.
+pub fn build_direct_ffmpeg_args(opts: StartOptions) -> Vec<str> {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel", "error",
+        "-reconnect", "1",
+        "-reconnect_streamed", "1",
+        "-reconnect_delay_max", "5",
+    ]
+    let hdr = format_ffmpeg_headers(opts.http_headers)
+    if !hdr.is_empty() {
+        args.push("-headers")
+        args.push(hdr)
+    }
+    let ss = format_ffmpeg_seek_seconds(opts.start_pos_ms)
+    if !ss.is_empty() {
+        args.push("-ss")
+        args.push(ss)
+    }
+    args.push("-i")
+    args.push(opts.stream_url.trim())
+    args.push("-vn")
+    args.push("-sn")
+    args.push("-dn")
+    if opts.normalize_loudness {
+        args.push("-af")
+        args.push(LOUDNESS_FILTER.clone())
+    }
+    args.push("-f")
+    args.push("f32le")
+    args.push("-acodec")
+    args.push("pcm_f32le")
+    args.push("-ar")
+    args.push("48000")
+    args.push("-ac")
+    args.push("2")
+    args.push("pipe:1")
+    args
+}
+
+/// Construct ffmpeg arguments for reading audio from yt-dlp via `pipe:0`,
+/// applying output seek (`-ss` after `-i pipe:0`) and optional loudnorm.
+pub fn build_pipe_ffmpeg_args(opts: StartOptions) -> Vec<str> {
+    let args: Vec<str> = [
+        "-hide_banner",
+        "-loglevel", "error",
+        "-i", "pipe:0",
+    ]
+    let ss = format_ffmpeg_seek_seconds(opts.start_pos_ms)
+    if !ss.is_empty() {
+        args.push("-ss")
+        args.push(ss)
+    }
+    args.push("-vn")
+    args.push("-sn")
+    args.push("-dn")
+    if opts.normalize_loudness {
+        args.push("-af")
+        args.push(LOUDNESS_FILTER.clone())
+    }
+    args.push("-f")
+    args.push("f32le")
+    args.push("-acodec")
+    args.push("pcm_f32le")
+    args.push("-ar")
+    args.push("48000")
+    args.push("-ac")
+    args.push("2")
+    args.push("pipe:1")
+    args
+}
+
+/// Construct yt-dlp arguments for piping bestaudio/best to stdout.
+/// `cookies_exists` replaces Go's `os.Stat` check on `cookies_path`:
+/// pass true only when the path exists and is a regular file.
+pub fn build_yt_dlp_stream_args(cookies_path: str, cookies_exists: bool, track_url: str) -> Vec<str> {
+    let args: Vec<str> = []
+    if !cookies_path.is_empty() && cookies_exists {
+        args.push("--cookies")
+        args.push(cookies_path.clone())
+    }
+    args.push("--no-playlist")
+    args.push("--no-warnings")
+    args.push("-f")
+    args.push("bestaudio/best")
+    args.push("-o")
+    args.push("-")
+    args.push(track_url.trim())
+    args
+}
+
+/// Compute total playback position in milliseconds from an initial seek
+/// offset and the number of streamed 48 kHz stereo float32le PCM bytes.
+pub fn calc_position_ms(start_pos_ms: i64, bytes_total: i64) -> i64 {
+    let start = if start_pos_ms < 0 { 0 } else { start_pos_ms }
+    if bytes_total <= 0 {
+        return start
+    }
+    start + (bytes_total * 1000) / PCM_BYTES_PER_SECOND_48K_FLOAT32
+}
+
+test "player common constants" {
+    assert PCM_BYTES_PER_SECOND_48K_FLOAT32 == 384000
+    assert LOUDNESS_FILTER == "loudnorm=I=-14:TP=-1.5:LRA=11"
+}
+
+test "ffmpeg headers empty and blank-key inputs" {
+    assert format_ffmpeg_headers(Map.new()) == ""
+    let blank: Map<str, str> = Map.new()
+    blank.insert("   ", "ignored")
+    assert format_ffmpeg_headers(blank) == ""
+}
+
+test "ffmpeg headers sorted CRLF and CR LF stripped" {
+    let m: Map<str, str> = Map.new()
+    m.insert("User-Agent", "Mozilla/5.0\r\nInjected: bad")
+    m.insert("Accept", "*/*")
+    m.insert("Referer", "https://soundcloud.com/")
+    assert format_ffmpeg_headers(m) == "Accept: */*\r\nReferer: https://soundcloud.com/\r\nUser-Agent: Mozilla/5.0Injected: bad\r\n"
+}
+
+test "ffmpeg seek seconds formats to three decimals" {
+    assert format_ffmpeg_seek_seconds(42500) == "42.500"
+    assert format_ffmpeg_seek_seconds(90250) == "90.250"
+    assert format_ffmpeg_seek_seconds(1) == "0.001"
+    assert format_ffmpeg_seek_seconds(10) == "0.010"
+    assert format_ffmpeg_seek_seconds(100) == "0.100"
+    assert format_ffmpeg_seek_seconds(0) == ""
+    assert format_ffmpeg_seek_seconds(-500) == ""
+}
+
+test "direct ffmpeg args full options" {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("User-Agent", "Mozilla/5.0")
+    headers.insert("Accept", "*/*")
+    let opts = StartOptions {
+        stream_url: "https://cf-media.sndcdn.com/track-128.mp3",
+        track_url: "https://soundcloud.com/artist/track-name",
+        http_headers: headers,
+        start_pos_ms: 42500,
+        normalize_loudness: true,
+    }
+    let args = build_direct_ffmpeg_args(opts)
+    let want: Vec<str> = [
+        "-hide_banner",
+        "-loglevel", "error",
+        "-reconnect", "1",
+        "-reconnect_streamed", "1",
+        "-reconnect_delay_max", "5",
+        "-headers", "Accept: */*\r\nUser-Agent: Mozilla/5.0\r\n",
+        "-ss", "42.500",
+        "-i", "https://cf-media.sndcdn.com/track-128.mp3",
+        "-vn", "-sn", "-dn",
+        "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+        "-f", "f32le",
+        "-acodec", "pcm_f32le",
+        "-ar", "48000",
+        "-ac", "2",
+        "pipe:1",
+    ]
+    assert args == want
+}
+
+test "direct ffmpeg args minimal options" {
+    let opts = StartOptions {
+        stream_url: "https://cf-media.sndcdn.com/track.mp3",
+        track_url: "",
+        http_headers: Map.new(),
+        start_pos_ms: -500,
+        normalize_loudness: false,
+    }
+    let args = build_direct_ffmpeg_args(opts)
+    assert !args.contains("-headers")
+    assert !args.contains("-ss")
+    assert !args.contains("-af")
+    assert args.contains("-reconnect")
+    assert args.contains("https://cf-media.sndcdn.com/track.mp3")
+}
+
+test "pipe ffmpeg args with seek after input and loudnorm" {
+    let opts = StartOptions {
+        stream_url: "",
+        track_url: "https://soundcloud.com/artist/track-name",
+        http_headers: Map.new(),
+        start_pos_ms: 90250,
+        normalize_loudness: true,
+    }
+    let args = build_pipe_ffmpeg_args(opts)
+    let want: Vec<str> = [
+        "-hide_banner",
+        "-loglevel", "error",
+        "-i", "pipe:0",
+        "-ss", "90.250",
+        "-vn", "-sn", "-dn",
+        "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+        "-f", "f32le",
+        "-acodec", "pcm_f32le",
+        "-ar", "48000",
+        "-ac", "2",
+        "pipe:1",
+    ]
+    assert args == want
+}
+
+test "pipe ffmpeg args without seek and without loudnorm" {
+    let opts = StartOptions {
+        stream_url: "",
+        track_url: "https://soundcloud.com/a/b",
+        http_headers: Map.new(),
+        start_pos_ms: 0,
+        normalize_loudness: false,
+    }
+    let args = build_pipe_ffmpeg_args(opts)
+    assert !args.contains("-ss")
+    assert !args.contains("-af")
+}
+
+test "yt-dlp stream args without cookies" {
+    let args = build_yt_dlp_stream_args("", false, "https://soundcloud.com/artist/track")
+    let want: Vec<str> = [
+        "--no-playlist",
+        "--no-warnings",
+        "-f", "bestaudio/best",
+        "-o", "-",
+        "https://soundcloud.com/artist/track",
+    ]
+    assert args == want
+}
+
+test "yt-dlp stream args with cookies and trimmed track url" {
+    let args = build_yt_dlp_stream_args("cookies.txt", true, "  https://soundcloud.com/artist/track  ")
+    assert args.len() == 9
+    assert args[0] == "--cookies"
+    assert args[1] == "cookies.txt"
+    assert args[8] == "https://soundcloud.com/artist/track"
+    let no_path = build_yt_dlp_stream_args("", true, "https://soundcloud.com/artist/track")
+    assert !no_path.contains("--cookies")
+    let missing = build_yt_dlp_stream_args("cookies.txt", false, "https://soundcloud.com/artist/track")
+    assert !missing.contains("--cookies")
+}
+
+test "calc position from start and streamed bytes" {
+    assert calc_position_ms(0, 0) == 0
+    assert calc_position_ms(0, 7680) == 20
+    assert calc_position_ms(0, 384000) == 1000
+    assert calc_position_ms(45000, 0) == 45000
+    assert calc_position_ms(45000, 12 * 384000 + 5 * 7680) == 57100
+    assert calc_position_ms(-1000, 384000) == 1000
+    assert calc_position_ms(15000, -7680) == 15000
+}
