@@ -34,8 +34,41 @@ pub fn clean_youtube_metadata(raw_title: str, raw_artist: str) -> (str, str, str
     (clean_title.clone(), clean_artist, primary, clean_title)
 }
 
+/// Unicode whitespace, matching Go's `unicode.IsSpace` (used by
+/// `strings.Fields`): ASCII `\t`..`\r` and space, plus U+0085,
+/// U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F,
+/// U+205F, U+3000. Blood's `split_whitespace` is ASCII-only.
+priv fn is_unicode_space(cp: u64) -> bool {
+    cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32 ||
+        cp == 133 || cp == 160 || cp == 5760 || (cp >= 8192 && cp <= 8202) ||
+        cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287 || cp == 12288
+}
+
+/// Collapse runs of Unicode whitespace to single spaces and trim,
+/// like `strings.Join(strings.Fields(s), " ")`.
 priv fn collapse_whitespace(s: str) -> str {
-    std.text.join(std.text.split_whitespace(s), " ")
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if is_unicode_space(d.c.to_u64()) {
+            i += d.len
+            continue
+        }
+        let start = i
+        while i < s.len() {
+            let dd = std.text.decode_char(s, i)
+            if is_unicode_space(dd.c.to_u64()) {
+                break
+            }
+            i += dd.len
+        }
+        if !out.is_empty() {
+            out.push(" ")
+        }
+        out.push(s[start..i])
+    }
+    out
 }
 
 priv fn strip_noisy_youtube_title_tags(title: str) -> str {
@@ -332,6 +365,23 @@ test "clean youtube metadata empty title falls back to artist" {
     assert r.1 == "Some Artist"
     assert r.2 == "Some Artist"
     assert r.3 == ""
+}
+
+test "audit regressions: unicode whitespace collapses like Go" {
+    let nbsp = std.text.from_scalar(160)
+    let em_space = std.text.from_scalar(8195)
+    assert collapse_whitespace("a${nbsp}b") == "a b"
+    assert collapse_whitespace("a${em_space}b") == "a b"
+    let r = clean_youtube_metadata("Song${nbsp}Title", "Artist")
+    assert r.0 == "Song Title"
+    assert r.1 == "Artist"
+    assert r.2 == "Song Title Artist"
+    let r = clean_youtube_metadata("Song (Official${nbsp}Video)", "Artist")
+    assert r.0 == "Song"
+    assert is_noisy_youtube_tag("Official${nbsp}Video")
+    let r = clean_youtube_metadata("Song", "Artist${nbsp}-${nbsp}Topic")
+    assert r.0 == "Song"
+    assert r.1 == "Artist"
 }
 
 test "clean youtube metadata bare VEVO artist drops to empty" {

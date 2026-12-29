@@ -19,21 +19,24 @@ namespace musicbot
 //   (same namespace; priv items are visible by bare name across files
 //   of the same package). Verified: `http://[::1]:8080/callback` yields
 //   host `"::1"`, path `"/callback"`, and `"not-a-url"` yields `.None`.
-// - Snowflake IDs are parsed with `std.num.parse_u64` (decimal, optional
-//   leading `+`), mirroring `strconv.ParseUint(..., 10, 64)`; the
-//   `disgoorg/snowflake` quirk `"null"` -> `0` is preserved.
+// - Snowflake IDs are parsed with `std.num.parse_u64` (decimal),
+//   mirroring `strconv.ParseUint(..., 10, 64)`, which rejects a
+//   leading `+`; the `disgoorg/snowflake` quirk `"null"` -> `0` is
+//   preserved.
 // - `IDLE_LEAVE_TIMEOUT` is a Go `time.ParseDuration` subset: optional
 //   sign, one or more `<number><unit>` segments (integer or fractional
 //   numbers; units `ns`, `us`/`µs`/`μs`, `ms`, `s`, `m`, `h`), plus the
 //   unitless `"0"`. Negative nonzero durations, unitless numbers, and
 //   unknown units are rejected. Fractions beyond 9 decimal digits are
 //   truncated (nanosecond precision; at most a few ns for `h`).
+//   Overflow returns an error instead of trapping, like Go.
 // - Redirect-URI validation mirrors Go: `https` always ok; `http` only
 //   for `127.0.0.1` or `::1`; `http://localhost` is rejected specially;
-//   host (hostname) and path must both be present; other schemes are
-//   rejected. Go checks `u.Host`; checking the hostname instead also
-//   rejects the `:8080` authority form, which Go rejects too (as a
-//   non-loopback http host).
+//   authority (`u.Host`) and path must both be present, so an
+//   authority with no hostname (e.g. `https://:8080/callback`) is
+//   accepted for `https` and rejected as non-loopback for `http`.
+// - Trimming matches Go's `strings.TrimSpace` (Unicode whitespace,
+//   including NBSP and U+2000..U+200A), not Blood's ASCII-only `.trim()`.
 
 pub const DEFAULT_DEVICE_NAME: str = "Discord Music Bot"
 pub const DEFAULT_INITIAL_VOLUME: i64 = 80
@@ -93,7 +96,7 @@ pub fn load_from_env_map(env: std.sys.EnvMap) -> Config fails { ConfigError } {
     validate_redirect_uri(spotify_redirect_uri)?
 
     let raw_guilds = std.sys.EnvMap.get(env, "GUILD_IDS") ?? ""
-    let guild_raw = if raw_guilds.trim().is_empty() { std.sys.EnvMap.get(env, "GUILD_ID") ?? "" } else { raw_guilds }
+    let guild_raw = if trim_unicode(raw_guilds).is_empty() { std.sys.EnvMap.get(env, "GUILD_ID") ?? "" } else { raw_guilds }
     let guild_ids = parse_snowflake_list("GUILD_IDS/GUILD_ID", guild_raw)?
 
     let allowed_user_ids = parse_snowflake_set("ALLOWED_USER_IDS", std.sys.EnvMap.get(env, "ALLOWED_USER_IDS") ?? "")?
@@ -133,8 +136,39 @@ pub fn load_from_env() -> Config needs { std.sys.Env } fails { ConfigError } {
     load_from_env_map(std.sys.Env.snapshot())?
 }
 
+/// Unicode whitespace, matching Go's `unicode.IsSpace`: ASCII
+/// `\t`..`\r` and space, plus U+0085, U+00A0, U+1680,
+/// U+2000..U+200A, U+2028, U+2029, U+202F, U+205F, U+3000.
+priv fn is_space_cp(cp: u64) -> bool {
+    cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32 ||
+        cp == 133 || cp == 160 || cp == 5760 || (cp >= 8192 && cp <= 8202) ||
+        cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287 || cp == 12288
+}
+
+/// Trim Unicode whitespace, like Go's `strings.TrimSpace`.
+priv fn trim_unicode(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let d = std.text.decode_char(s, start)
+        if !is_space_cp(d.c.to_u64()) {
+            break
+        }
+        start += d.len
+    }
+    let end = start
+    let i: u64 = start
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !is_space_cp(d.c.to_u64()) {
+            end = i + d.len
+        }
+        i += d.len
+    }
+    s[start..end].clone()
+}
+
 priv fn required(env: std.sys.EnvMap, key: str) -> str fails { ConfigError } {
-    let trimmed = (std.sys.EnvMap.get(env, key) ?? "").trim()
+    let trimmed = trim_unicode(std.sys.EnvMap.get(env, key) ?? "")
     if trimmed.is_empty() {
         fail .MissingRequired { key: key.clone() }
     }
@@ -142,13 +176,13 @@ priv fn required(env: std.sys.EnvMap, key: str) -> str fails { ConfigError } {
 }
 
 priv fn string_or_default(env: std.sys.EnvMap, key: str, def: str) -> str {
-    let trimmed = (std.sys.EnvMap.get(env, key) ?? "").trim()
+    let trimmed = trim_unicode(std.sys.EnvMap.get(env, key) ?? "")
     if trimmed.is_empty() { def } else { trimmed }
 }
 
 priv fn parse_initial_volume(env: std.sys.EnvMap) -> i64 fails { ConfigError } {
     let raw = std.sys.EnvMap.get(env, "SPOTIFY_INITIAL_VOLUME") ?? ""
-    let trimmed = raw.trim()
+    let trimmed = trim_unicode(raw)
     if trimmed.is_empty() {
         return DEFAULT_INITIAL_VOLUME
     }
@@ -161,7 +195,7 @@ priv fn parse_initial_volume(env: std.sys.EnvMap) -> i64 fails { ConfigError } {
 
 priv fn parse_log_level_value(env: std.sys.EnvMap) -> LogLevel fails { ConfigError } {
     let raw = std.sys.EnvMap.get(env, "LOG_LEVEL") ?? ""
-    if raw.trim().is_empty() {
+    if trim_unicode(raw).is_empty() {
         return .Info
     }
     parse_log_level(raw)?
@@ -169,7 +203,7 @@ priv fn parse_log_level_value(env: std.sys.EnvMap) -> LogLevel fails { ConfigErr
 
 priv fn parse_idle_leave_timeout(env: std.sys.EnvMap) -> i64 fails { ConfigError } {
     let raw = std.sys.EnvMap.get(env, "IDLE_LEAVE_TIMEOUT") ?? ""
-    let trimmed = raw.trim()
+    let trimmed = trim_unicode(raw)
     if trimmed.is_empty() {
         return DEFAULT_IDLE_LEAVE_TIMEOUT_NS
     }
@@ -178,7 +212,10 @@ priv fn parse_idle_leave_timeout(env: std.sys.EnvMap) -> i64 fails { ConfigError
 
 priv fn validate_redirect_uri(raw: str) -> () fails { ConfigError } {
     let .Some(parts) = parse_url_parts(raw) else { fail .InvalidRedirectUri { value: raw.clone() } }
-    if parts.host.is_empty() || parts.path.is_empty() {
+    // Go checks u.Host (the authority), not the hostname: an
+    // authority like ":8080" parses with an empty hostname but is
+    // still a host. Only a missing path fails here.
+    if parts.path.is_empty() {
         fail .InvalidRedirectUri { value: raw.clone() }
     }
     let scheme = std.text.ascii_lower_str(parts.scheme)
@@ -200,14 +237,17 @@ priv fn validate_redirect_uri(raw: str) -> () fails { ConfigError } {
 
 priv fn parse_snowflake_list(key: str, raw: str) -> Vec<u64> fails { ConfigError } {
     let out: Vec<u64> = []
-    if raw.trim().is_empty() {
+    if trim_unicode(raw).is_empty() {
         return out
     }
     let seen = Set.new<u64>()
     for part in raw.split(",") {
-        let trimmed = part.trim()
+        let trimmed = trim_unicode(part)
         if trimmed.is_empty() {
             continue
+        }
+        if !trimmed.is_empty() && trimmed.byte(0) == 43 {
+            fail .InvalidSnowflake { key: key.clone(), value: trimmed.clone() }
         }
         if trimmed == "null" {
             if !seen.contains(0) {
@@ -236,7 +276,7 @@ priv fn parse_snowflake_set(key: str, raw: str) -> Set<u64> fails { ConfigError 
 }
 
 priv fn parse_log_level(raw: str) -> LogLevel fails { ConfigError } {
-    let key = std.text.ascii_lower_str(raw.trim())
+    let key = std.text.ascii_lower_str(trim_unicode(raw))
     if key == "debug" {
         .Debug
     } else if key == "info" {
@@ -268,10 +308,11 @@ priv fn parse_duration_ns(raw: str) -> i64 fails { ConfigError } {
         let int_part: i64 = 0
         let int_digits: u64 = 0
         while i < raw.len() && raw.byte(i) >= 48 && raw.byte(i) <= 57 {
-            if int_part > (std.i64.MAX - 9) / 10 {
+            let digit = (raw.byte(i) - 48).to_i64()
+            if int_part > std.i64.MAX / 10 || (int_part == std.i64.MAX / 10 && digit > std.i64.MAX % 10) {
                 fail .InvalidIdleLeaveTimeout { value: raw.clone() }
             }
-            int_part = int_part * 10 + (raw.byte(i) - 48).to_i64()
+            int_part = int_part * 10 + digit
             int_digits += 1
             i += 1
         }
@@ -301,7 +342,11 @@ priv fn parse_duration_ns(raw: str) -> i64 fails { ConfigError } {
             for _ in 0..frac_len {
                 scale *= 10
             }
-            seg += frac_val * (unit / scale) + frac_val * (unit % scale) / scale
+            let frac_add = frac_val * (unit / scale) + frac_val * (unit % scale) / scale
+            if frac_add > std.i64.MAX - seg {
+                fail .InvalidIdleLeaveTimeout { value: raw.clone() }
+            }
+            seg += frac_add
         }
         if total > std.i64.MAX - seg {
             fail .InvalidIdleLeaveTimeout { value: raw.clone() }
@@ -604,6 +649,41 @@ test "log level parsing" {
     assert bad
     let cfg = load_from_env_map(env_with(base_env()?, "LOG_LEVEL", "  ")?)?
     assert cfg.log_level == .Info
+}
+
+test "audit regressions: unicode trim, snowflake plus, redirect authority, duration limits" {
+    // Unicode whitespace (NBSP) trims like Go's strings.TrimSpace.
+    assert load_is_err(env_with(base_env()?, "DISCORD_TOKEN", "${std.text.from_scalar(160)}")?)
+    let cfg = load_from_env_map(env_with(base_env()?, "IDLE_LEAVE_TIMEOUT", "${std.text.from_scalar(160)}5m${std.text.from_scalar(160)}")?)?
+    assert cfg.idle_leave_timeout == 300000000000
+    let cfg = load_from_env_map(env_with(base_env()?, "SPOTIFY_INITIAL_VOLUME", "${std.text.from_scalar(160)}45${std.text.from_scalar(160)}")?)?
+    assert cfg.spotify_initial_volume == 45
+    let cfg = load_from_env_map(env_with(base_env()?, "LOG_LEVEL", "warn${std.text.from_scalar(160)}")?)?
+    assert cfg.log_level == .Warn
+    let env = env_with(env_with(base_env()?, "GUILD_ID", "7")?, "GUILD_IDS", "${std.text.from_scalar(160)}")?
+    assert load_from_env_map(env)?.guild_ids == [7]
+    // Leading '+' snowflakes are rejected, like strconv.ParseUint.
+    assert load_is_err(env_with(base_env()?, "GUILD_IDS", "+1")?)
+    assert parse_snowflake_list("GUILD_IDS", "null")? == [0]
+    // Authority with no hostname: https accepts, http is non-loopback.
+    assert !load_is_err(env_with(base_env()?, "SPOTIFY_REDIRECT_URI", "https://:8080/callback")?)
+    assert load_is_err(env_with(base_env()?, "SPOTIFY_REDIRECT_URI", "http://:8080/callback")?)
+    // Duration limits: max int64 ns accepted, fractional overflow errors.
+    assert parse_duration_ns("9223372036854775807ns")? == std.i64.MAX
+    assert parse_duration_ns("2562047h47m16.854775807s")? == std.i64.MAX
+    let overflow = try { parse_duration_ns("2562047.999999999h")?; false } catch {
+        ConfigError.MissingRequired { .. } => false,
+        ConfigError.InvalidRedirectUri { .. } => false,
+        ConfigError.RedirectUriLocalhost { .. } => false,
+        ConfigError.RedirectUriHttpNotLoopback { .. } => false,
+        ConfigError.InvalidSnowflake { .. } => false,
+        ConfigError.InvalidVolume { .. } => false,
+        ConfigError.VolumeOutOfRange { .. } => false,
+        ConfigError.InvalidLogLevel { .. } => false,
+        ConfigError.InvalidIdleLeaveTimeout { .. } => true,
+        ConfigError.IdleLeaveTimeoutNegative { .. } => false,
+    }
+    assert overflow
 }
 
 test "removed youtube env vars are ignored" {
