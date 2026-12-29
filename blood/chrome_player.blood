@@ -1,0 +1,248 @@
+namespace musicbot
+
+// Pure helpers for task 12 (Chrome / Widevine Web Playback SDK), ported
+// from `internal/spotify/manager.go` and `internal/spotify/web/player.html`.
+//
+// Package search:
+// - First-party Blood catalog has no Chrome/Widevine/Xvfb package.
+// - `thirtyfour-blood` exists but `blood pkg add` refuses it: external
+//   deps must use locked names, not workspace paths.
+// - `bloodwright` v0.1.1 installs and `blood check`s on Blood 0.0.26, but
+//   the Go manager never speaks CDP. It spawns Chrome with `--app=` and
+//   talks to the embedded player over WebSocket. Bloodwright is unused.
+//
+// Runtime Chrome spawn, Xvfb/`DISPLAY`, Pulse sink wiring, HTTP/WS
+// servers, and Widevine itself stay unported: this Windows host cannot
+// run the Linux Chrome+Xvfb player, and `manager.go` is `//go:build !windows`.
+
+@derive(std.Json)
+pub struct WsTrack {
+    pub name: str = ""
+    pub artists: Vec<str> = []
+    pub album: str = ""
+    pub cover_url: str = ""
+    pub uri: str = ""
+}
+
+@derive(std.Json)
+pub struct WsInboundMsg {
+    pub type: str = ""
+    pub id: i64 = 0
+    pub device_id: str = ""
+    pub kind: str = ""
+    pub message: str = ""
+    pub level: str = ""
+    pub text: str = ""
+    pub ok: bool = false
+    pub error: str = ""
+    pub stopped: bool = false
+    pub paused: bool = false
+    pub loading: bool = false
+    pub uri: str = ""
+    pub position_ms: i64 = 0
+    pub duration_ms: i64 = 0
+    pub context_uri: str = ""
+    pub volume: Option<f64> = .None
+    pub track: Option<WsTrack> = .None
+}
+
+@derive(std.Json)
+pub struct PlayerPageConfig {
+    @std.Json(rename: "sessionToken")
+    pub session_token: str
+    @std.Json(rename: "deviceName")
+    pub device_name: str
+    @std.Json(rename: "initialVolume")
+    pub initial_volume: f64
+}
+
+@derive(Copy, Eq)
+pub enum WsPlayerFatal {
+    AuthExpired
+    PremiumRequired
+    PlayerError
+}
+
+/// Chrome flags from `manager.go` session start, plus profile dir and player URL.
+pub fn chrome_player_args(profile_dir: str, player_url: str) -> Vec<str> {
+    [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-gpu",
+        "--autoplay-policy=no-user-gesture-required",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--audio-buffer-size=4096",
+        "--disable-features=Translate,MediaRouter,CalculateNativeWinOcclusion",
+        "--window-size=800,600",
+        "--user-data-dir=$profile_dir",
+        "--app=$player_url",
+    ]
+}
+
+pub fn chrome_player_url(internal_base_url: str, session_token: str) -> str {
+    "$internal_base_url/player/$session_token"
+}
+
+/// Env overrides applied on top of the process environment for Chrome.
+pub fn chrome_player_env(chrome_display: str, sink_name: str) -> Vec<str> {
+    [
+        "DISPLAY=$chrome_display",
+        "PULSE_SINK=$sink_name",
+        "PULSE_PROP_OVERRIDE=musicbot.role=spotify",
+        "PULSE_LATENCY_MSEC=120",
+    ]
+}
+
+priv fn env_entry_key(entry: str) -> Option<str> {
+    let eq = entry.find("=") ?? entry.len()
+    if eq == 0 || eq == entry.len() {
+        return .None
+    }
+    .Some(entry[0..eq].clone())
+}
+
+/// Drop base entries whose keys appear in `overrides`, then append overrides.
+/// Matches Go `withEnvOverrides`: a key is the text before the first `=`,
+/// and only when `=` is not the first byte.
+pub fn with_env_overrides(base: Vec<str>, overrides: Vec<str>) -> Vec<str> {
+    let keys = Set.new<str>()
+    for ov in overrides {
+        if env_entry_key(ov) is .Some(k) {
+            keys.insert(k)
+        }
+    }
+    let out: Vec<str> = []
+    for entry in base {
+        if env_entry_key(entry) is .Some(k) {
+            if keys.contains(k) {
+                continue
+            }
+        }
+        out.push(entry.clone())
+    }
+    for ov in overrides {
+        out.push(ov.clone())
+    }
+    out
+}
+
+pub fn clamp_float(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    v
+}
+
+/// Volume from a `state_changed` payload: missing or NaN is ignored.
+pub fn chrome_player_volume(volume: Option<f64>) -> Option<f64> {
+    let .Some(v) = volume else { return .None }
+    if v != v {
+        return .None
+    }
+    .Some(clamp_float(v, 0.0, 1.0))
+}
+
+pub fn decode_ws_inbound(raw: str) -> WsInboundMsg fails { std.json.Bad } {
+    std.json.decode<WsInboundMsg>(raw)?
+}
+
+pub fn encode_player_page_config(cfg: PlayerPageConfig) -> str {
+    std.json.encode(cfg)
+}
+
+/// Fatal SDK error kinds from `handleWSMessage`. Other kinds stay non-fatal.
+pub fn ws_player_fatal(kind: str) -> Option<WsPlayerFatal> {
+    if kind == "authentication_error" {
+        return .Some(.AuthExpired)
+    }
+    if kind == "account_error" {
+        return .Some(.PremiumRequired)
+    }
+    if kind == "initialization_error" || kind == "autoplay_failed" {
+        return .Some(.PlayerError)
+    }
+    .None
+}
+
+pub fn ws_player_error_text(kind: str, message: str) -> str {
+    let trimmed = trim_unicode(message)
+    let detail = if trimmed.is_empty() { kind.clone() } else { trimmed }
+    "$kind: $detail"
+}
+
+test "chrome player args match Go flags" {
+    let args = chrome_player_args("/tmp/profile", "http://127.0.0.1:9/player/tok")
+    assert args.len() == 14
+    assert args[0] == "--no-sandbox"
+    assert args[11] == "--window-size=800,600"
+    assert args[12] == "--user-data-dir=/tmp/profile"
+    assert args[13] == "--app=http://127.0.0.1:9/player/tok"
+}
+
+test "chrome player url and env" {
+    assert chrome_player_url("http://127.0.0.1:9", "tok") == "http://127.0.0.1:9/player/tok"
+    let env = chrome_player_env(":99", "sink1")
+    assert env[0] == "DISPLAY=:99"
+    assert env[1] == "PULSE_SINK=sink1"
+    assert env[2] == "PULSE_PROP_OVERRIDE=musicbot.role=spotify"
+    assert env[3] == "PULSE_LATENCY_MSEC=120"
+}
+
+test "with_env_overrides replaces matching keys" {
+    let base: Vec<str> = ["PATH=/bin", "DISPLAY=:0", "HOME=/home/bot"]
+    let over = chrome_player_env(":99", "sink1")
+    let got = with_env_overrides(base, over)
+    assert got.len() == 6
+    assert got[0] == "PATH=/bin"
+    assert got[1] == "HOME=/home/bot"
+    assert got[2] == "DISPLAY=:99"
+    assert got[5] == "PULSE_LATENCY_MSEC=120"
+}
+
+test "decode ready and state_changed payloads" {
+    let ready = decode_ws_inbound("{\"type\":\"ready\",\"device_id\":\"dev1\"}")?
+    assert ready.type == "ready" && ready.device_id == "dev1"
+    let state = decode_ws_inbound("{\"type\":\"state_changed\",\"paused\":true,\"volume\":0.25,\"track\":{\"uri\":\"spotify:track:x\",\"name\":\"Song\",\"artists\":[\"A\"]}}")?
+    assert state.paused
+    assert chrome_player_volume(state.volume) == .Some(0.25)
+    let .Some(track) = state.track else { assert false; return }
+    assert track.uri == "spotify:track:x" && track.name == "Song" && track.artists.len() == 1
+}
+
+test "missing track stays none" {
+    let state = decode_ws_inbound("{\"type\":\"state_changed\",\"stopped\":true}")?
+    assert state.stopped
+    assert state.track.is_none()
+}
+
+test "player page config encodes camelCase" {
+    let raw = encode_player_page_config(PlayerPageConfig { session_token: "tok", device_name: "Bot", initial_volume: 0.8 })
+    assert raw.contains("sessionToken")
+    assert raw.contains("deviceName")
+    assert raw.contains("initialVolume")
+}
+
+test "fatal sdk error kinds" {
+    assert ws_player_fatal("authentication_error") == .Some(.AuthExpired)
+    assert ws_player_fatal("account_error") == .Some(.PremiumRequired)
+    assert ws_player_fatal("initialization_error") == .Some(.PlayerError)
+    assert ws_player_fatal("autoplay_failed") == .Some(.PlayerError)
+    assert ws_player_fatal("playback_error") == .None
+    assert ws_player_error_text("authentication_error", "  bad token  ") == "authentication_error: bad token"
+    assert ws_player_error_text("account_error", "") == "account_error: account_error"
+}
+
+test "volume clamp and nan ignore" {
+    assert chrome_player_volume(.None) == .None
+    assert chrome_player_volume(.Some(1.5)) == .Some(1.0)
+    assert chrome_player_volume(.Some(-0.2)) == .Some(0.0)
+    let nan = 0.0 / 0.0
+    assert chrome_player_volume(.Some(nan)) == .None
+}
