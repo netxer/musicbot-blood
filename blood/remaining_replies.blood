@@ -50,8 +50,8 @@ pub fn skip_resume_snapshot(status_ok: bool, stopped: bool, track_uri: str, cont
     .None
 }
 
-pub fn should_resume_saved_spotify(audio_only: bool, snap: Option<SpotifyResumeSnapshot>) -> bool {
-    if audio_only {
+pub fn should_resume_saved_spotify(audio_only: bool, has_ext_restore: bool, snap: Option<SpotifyResumeSnapshot>) -> bool {
+    if audio_only || has_ext_restore {
         return false
     }
     let .Some(s) = snap else { return false }
@@ -111,8 +111,9 @@ test "remaining reply and skip snapshot helpers" {
     assert skip_resume_snapshot(true, false, "spotify:track:1", "", "", "") is .None
     let fallback = skip_resume_snapshot(false, true, "", "", "ctx", "trk")
     assert fallback.is_some()
-    assert should_resume_saved_spotify(false, fallback)
-    assert !should_resume_saved_spotify(true, fallback)
+    assert should_resume_saved_spotify(false, false, fallback)
+    assert !should_resume_saved_spotify(true, false, fallback)
+    assert !should_resume_saved_spotify(false, true, fallback)
     assert oauth_denied_message("access_denied", "") == "spotify authorization denied: access_denied"
     assert oauth_denied_message("access_denied", " user ") == "spotify authorization denied: user"
     assert callback_url_valid("http://127.0.0.1/callback?code=abc&state=xyz")
@@ -127,5 +128,6 @@ test "remaining reply and skip snapshot helpers" {
     assert unknown_quality_preset_message("a${std.text.from_scalar(10)}b") == "Unknown quality preset \"a\\nb\"."
     assert unknown_quality_preset_message("café") == "Unknown quality preset \"café\"."
     assert unknown_quality_preset_message("a${std.text.from_scalar(160)}b") == "Unknown quality preset \"a\\u00a0b\"."
+    assert unknown_quality_preset_message("a${std.text.from_scalar(2192)}b") == "Unknown quality preset \"a\\u0890b\"."
     assert quality_update_failed_message("busy") == "Could not update audio quality: busy"
 }
