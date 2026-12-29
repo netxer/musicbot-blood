@@ -28,12 +28,14 @@ yet — they are listed last as blocked decisions, not silently dropped.
 - [x] 7. Config loading — `blood/config.blood`
       (port of `internal/config/config.go`)
 
+- [x] 8. Spotify pure data + OAuth URL building — `blood/spotify.blood`
+      (pure parts of `internal/spotify/{types, oauth, user_store}.go`)
+
 ## Next (only one active)
 
-- [ ] 8. Spotify pure data + OAuth URL building — `internal/spotify/{types, oauth, user_store}.go`
-
-## Queued (do not start early)
 - [ ] 9. Queue / session state — `internal/state/store.go`, `internal/discordbot/{queue_controller, sessions}.go` (needs a storage decision: Blood `sql` package vs keeping SQLite in a Go shim)
+
+## Queued (do not start early) — `internal/state/store.go`, `internal/discordbot/{queue_controller, sessions}.go` (needs a storage decision: Blood `sql` package vs keeping SQLite in a Go shim)
 
 ## Blocked — decision needed before any work
 

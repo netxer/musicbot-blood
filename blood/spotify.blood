@@ -1,0 +1,227 @@
+namespace musicbot
+
+// Port of the pure parts of `internal/spotify/{types,oauth,user_store}.go`:
+// data types, OAuth URL building, token-expiry defaults, and user-ID /
+// path helpers. HTTP token exchange and profile fetching, JSON file
+// persistence, the TokenProvider cache, and all Manager/Session
+// interfaces are not ported yet. Go `time.Time` values are represented
+// as `i64` nanoseconds since the epoch; Go `time.Duration` likewise
+// as `i64` nanoseconds. Go sentinel errors map to `SpotifyError`.
+
+pub const SPOTIFY_AUTHORIZE_URL: str = "https://accounts.spotify.com/authorize"
+pub const SPOTIFY_TOKEN_URL: str = "https://accounts.spotify.com/api/token"
+pub const SPOTIFY_ME_URL: str = "https://api.spotify.com/v1/me"
+pub const SPOTIFY_OAUTH_SCOPES: str = "streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state"
+pub const TOKEN_REFRESH_MARGIN_NS: i64 = 60 * 1000 * 1000 * 1000
+pub const DEFAULT_TOKEN_EXPIRES_IN_S: i64 = 3600
+
+pub enum SpotifyError {
+    AlreadyLinked
+    NotLinked
+    AuthExpired
+    PremiumRequired
+    NoMatch
+    InvalidUserId { value: str }
+}
+
+pub struct QueueResult {
+    pub uri: str
+    pub title: str
+    pub artists: Vec<str>
+    pub duration_ms: i64
+    pub thumbnail_url: str
+    pub started_direct: bool
+}
+
+pub struct LinkStatus {
+    pub linked: bool
+    pub username: str
+    pub pending: bool
+}
+
+pub struct AuthPrompt {
+    pub url: str
+    pub code: str
+    pub expires_at_ns: i64
+}
+
+pub struct TrackInfo {
+    pub uri: str
+    pub name: str
+    pub artists: Vec<str>
+    pub album: str
+    pub album_cover_url: str
+    pub position_ms: i64
+    pub duration_ms: i64
+}
+
+pub struct Status {
+    pub connected: bool
+    pub username: str
+    pub device_name: str
+    pub stopped: bool
+    pub paused: bool
+    pub buffering: bool
+    pub volume: u64
+    pub volume_steps: u64
+    pub context_uri: str
+    pub last_error: str
+    pub track: Option<TrackInfo>
+}
+
+pub struct PositionTick {
+    pub track_uri: str
+    pub position_ms: i64
+    pub duration_ms: i64
+    pub paused: bool
+    pub loading: bool
+}
+
+pub struct WebMetrics {
+    pub servers: i64
+    pub active_sessions: i64
+    pub songs_played: i64
+    pub uptime_ns: i64
+    pub invite_url: str
+}
+
+pub struct UserTokens {
+    pub access_token: str
+    pub refresh_token: str
+    pub expires_at_ns: i64
+    pub spotify_user_id: str
+    pub display_name: str
+}
+
+pub struct OAuthClient {
+    pub authorize_url: str
+    pub token_url: str
+    pub me_url: str
+    pub client_id: str
+    pub client_secret: str
+    pub redirect_uri: str
+}
+
+pub fn new_oauth_client(client_id: str, client_secret: str, redirect_uri: str) -> OAuthClient {
+    OAuthClient {
+        authorize_url: SPOTIFY_AUTHORIZE_URL,
+        token_url: SPOTIFY_TOKEN_URL,
+        me_url: SPOTIFY_ME_URL,
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        redirect_uri: redirect_uri.clone(),
+    }
+}
+
+/// Build the Spotify OAuth2 authorization URL for a `/link` flow.
+/// Query keys are sorted, as Go's `url.Values.Encode` does; values
+/// are query-escaped (via the priv `query_escape` in resolve.blood).
+pub fn authorize_url(c: OAuthClient, state: str) -> str {
+    let out = c.authorize_url.clone()
+    out.push("?client_id=")
+    out.push(query_escape(c.client_id))
+    out.push("&redirect_uri=")
+    out.push(query_escape(c.redirect_uri))
+    out.push("&response_type=code")
+    out.push("&scope=")
+    out.push(query_escape(SPOTIFY_OAUTH_SCOPES))
+    out.push("&show_dialog=true")
+    out.push("&state=")
+    out.push(query_escape(state))
+    out
+}
+
+/// Expiry offset in nanoseconds for a token response, mirroring
+/// Go's `tokenExpiry`: `expires_in` <= 0 defaults to 3600 seconds.
+/// Add this to the current time in nanoseconds to get `expires_at_ns`.
+pub fn token_expiry_offset_ns(expires_in: i64) -> i64 {
+    let secs = if expires_in <= 0 { DEFAULT_TOKEN_EXPIRES_IN_S } else { expires_in }
+    secs * 1000000000
+}
+
+/// Whether a token should be refreshed: Go refreshes when
+/// `time.Until(expires_at)` is not strictly more than the margin.
+pub fn token_needs_refresh(expires_at_ns: i64, now_ns: i64) -> bool {
+    expires_at_ns - now_ns <= TOKEN_REFRESH_MARGIN_NS
+}
+
+/// Validate a Discord user ID, mirroring Go's `validateUserID`:
+/// 1-32 bytes, all ASCII digits.
+pub fn validate_user_id(user_id: str) -> () fails { SpotifyError } {
+    if user_id.is_empty() || user_id.len() > 32 {
+        fail .InvalidUserId { value: user_id.clone() }
+    }
+    for i in 0..user_id.len() {
+        let b = user_id.byte(i)
+        if b < 48 || b > 57 {
+            fail .InvalidUserId { value: user_id.clone() }
+        }
+    }
+}
+
+pub fn user_dir(data_dir: str, user_id: str) -> str {
+    std.path.join(std.path.join(data_dir, "users"), user_id)
+}
+
+pub fn user_oauth_path(data_dir: str, user_id: str) -> str {
+    std.path.join(user_dir(data_dir, user_id), "oauth.json")
+}
+
+/// Display name, falling back to the Spotify user ID (Go's
+/// `readLinkStatusFromDisk` / `TokenProvider.Username` rule).
+pub fn display_name_or_id(tok: UserTokens) -> str {
+    if !tok.display_name.is_empty() {
+        tok.display_name.clone()
+    } else {
+        tok.spotify_user_id.clone()
+    }
+}
+
+test "oauth client defaults" {
+    let c = new_oauth_client("cid-123", "csec-456", "http://127.0.0.1:8080/callback")
+    assert c.authorize_url == "https://accounts.spotify.com/authorize"
+    assert c.token_url == "https://accounts.spotify.com/api/token"
+    assert c.me_url == "https://api.spotify.com/v1/me"
+    assert c.client_id == "cid-123" && c.client_secret == "csec-456"
+    assert c.redirect_uri == "http://127.0.0.1:8080/callback"
+}
+
+test "authorize url sorted and escaped" {
+    let c = new_oauth_client("cid-123", "csec-456", "http://127.0.0.1:8080/callback")
+    assert authorize_url(c, "state-xyz") == "https://accounts.spotify.com/authorize?client_id=cid-123&redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcallback&response_type=code&scope=streaming+user-read-email+user-read-private+user-read-playback-state+user-modify-playback-state&show_dialog=true&state=state-xyz"
+    assert authorize_url(c, "a b&c") == "https://accounts.spotify.com/authorize?client_id=cid-123&redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcallback&response_type=code&scope=streaming+user-read-email+user-read-private+user-read-playback-state+user-modify-playback-state&show_dialog=true&state=a+b%26c"
+}
+
+test "token expiry offset defaults" {
+    assert token_expiry_offset_ns(3600) == 3600000000000
+    assert token_expiry_offset_ns(120) == 120000000000
+    assert token_expiry_offset_ns(0) == 3600000000000
+    assert token_expiry_offset_ns(-5) == 3600000000000
+}
+
+test "token needs refresh at margin" {
+    assert !token_needs_refresh(61000000000, 0)
+    assert token_needs_refresh(60000000000, 0)
+    assert token_needs_refresh(59000000000, 0)
+    assert token_needs_refresh(0, 0)
+}
+
+test "validate user id" {
+    validate_user_id("111111111111111111")?
+    validate_user_id("1")?
+    let bad = try { validate_user_id("")?; false } catch { SpotifyError.InvalidUserId { .. } => true, _ => ? }
+    assert bad
+    let bad = try { validate_user_id("123abc")?; false } catch { SpotifyError.InvalidUserId { .. } => true, _ => ? }
+    assert bad
+    let bad = try { validate_user_id("123456789012345678901234567890123")?; false } catch { SpotifyError.InvalidUserId { .. } => true, _ => ? }
+    assert bad
+}
+
+test "user paths and display fallback" {
+    assert user_dir("/data", "42") == "/data/users/42"
+    assert user_oauth_path("/data", "42") == "/data/users/42/oauth.json"
+    let tok = UserTokens { access_token: "a", refresh_token: "r", expires_at_ns: 1, spotify_user_id: "spot-1", display_name: "" }
+    assert display_name_or_id(tok) == "spot-1"
+    let tok = UserTokens { access_token: "a", refresh_token: "r", expires_at_ns: 1, spotify_user_id: "spot-1", display_name: "Alice" }
+    assert display_name_or_id(tok) == "Alice"
+}
