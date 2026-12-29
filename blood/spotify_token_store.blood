@@ -1,0 +1,137 @@
+namespace musicbot
+
+// Pure oauth.json codec from `internal/spotify/user_store.go`.
+// File I/O, mkdir, and atomic rename stay out of scope.
+// Go persists `expires_at` as RFC3339; Blood keeps `expires_at_ns`.
+// JSON `null` maps to Go zero values.
+
+@derive(std.Json)
+priv struct UserTokensJson {
+    access_token: Option<str> = .None
+    refresh_token: Option<str> = .None
+    expires_at: Option<str> = .None
+    spotify_user_id: Option<str> = .None
+    display_name: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct UserTokensOut {
+    @std.Json(rename: "access_token")
+    access_token: str
+    @std.Json(rename: "refresh_token")
+    refresh_token: str
+    @std.Json(rename: "expires_at")
+    expires_at: str
+    @std.Json(rename: "spotify_user_id")
+    spotify_user_id: str
+    @std.Json(rename: "display_name")
+    display_name: str
+}
+
+@derive(Show)
+pub enum TokenStoreError {
+    NotLinked
+    EmptyTokens
+    Parse
+    InvalidExpiry
+}
+
+priv fn json_str(value: Option<str>) -> str {
+    (value ?? "").clone()
+}
+
+pub fn encode_user_tokens(tok: UserTokens) -> str fails { TokenStoreError } {
+    if tok.refresh_token.is_empty() {
+        fail .EmptyTokens
+    }
+    let expires = std.time.format_rfc3339(std.time.Timestamp { ns: tok.expires_at_ns })
+    std.json.encode_pretty(UserTokensOut {
+        access_token: tok.access_token.clone(),
+        refresh_token: tok.refresh_token.clone(),
+        expires_at: expires,
+        spotify_user_id: tok.spotify_user_id.clone(),
+        display_name: tok.display_name.clone(),
+    })
+}
+
+pub fn decode_user_tokens(raw: str) -> UserTokens fails { TokenStoreError } {
+    if raw.is_empty() {
+        fail .NotLinked
+    }
+    let parsed = try { std.json.decode<UserTokensJson>(raw)? } catch {
+        std.json.Bad { .. } => fail .Parse,
+    }
+    let refresh = json_str(parsed.refresh_token)
+    if refresh.is_empty() {
+        fail .NotLinked
+    }
+    let expires_at = json_str(parsed.expires_at)
+    let expires_at_ns = if expires_at.is_empty() {
+        0
+    } else {
+        let ts = try { std.time.parse_rfc3339(expires_at)? } catch {
+            std.Malformed { .. } => fail .InvalidExpiry,
+        }
+        ts.ns
+    }
+    UserTokens {
+        access_token: json_str(parsed.access_token),
+        refresh_token: refresh,
+        expires_at_ns,
+        spotify_user_id: json_str(parsed.spotify_user_id),
+        display_name: json_str(parsed.display_name),
+    }
+}
+
+pub fn link_status_from_tokens(tok: Option<UserTokens>) -> LinkStatus {
+    let .Some(t) = tok else {
+        return LinkStatus { linked: false, username: "", pending: false }
+    }
+    LinkStatus { linked: true, username: display_name_or_id(t), pending: false }
+}
+
+test "oauth token json roundtrip matches Go pretty form" {
+    let tok = UserTokens {
+        access_token: "a",
+        refresh_token: "r",
+        expires_at_ns: 3600000000000,
+        spotify_user_id: "u",
+        display_name: "Alice",
+    }
+    let raw = encode_user_tokens(tok)?
+    assert raw.contains("\"expires_at\": \"1970-01-01T01:00:00Z\"")
+    let back = decode_user_tokens(raw)?
+    assert back.access_token == "a" && back.refresh_token == "r"
+    assert back.expires_at_ns == 3600000000000
+    assert back.spotify_user_id == "u" && back.display_name == "Alice"
+}
+
+test "oauth token json empty missing refresh and nulls" {
+    let empty = try { decode_user_tokens("")?; false } catch {
+        TokenStoreError.NotLinked => true,
+        TokenStoreError.EmptyTokens => false,
+        TokenStoreError.Parse => false,
+        TokenStoreError.InvalidExpiry => false,
+    }
+    assert empty
+    let no_refresh = try { decode_user_tokens("{\"access_token\":\"a\"}")?; false } catch {
+        TokenStoreError.NotLinked => true,
+        TokenStoreError.EmptyTokens => false,
+        TokenStoreError.Parse => false,
+        TokenStoreError.InvalidExpiry => false,
+    }
+    assert no_refresh
+    let nulls = decode_user_tokens("{\"access_token\":\"a\",\"refresh_token\":\"r\",\"expires_at\":null,\"spotify_user_id\":\"u\",\"display_name\":null}")?
+    assert nulls.expires_at_ns == 0 && nulls.display_name == ""
+    let status = link_status_from_tokens(.Some(nulls))
+    assert status.linked && status.username == "u"
+    let unlinked = link_status_from_tokens(.None)
+    assert !unlinked.linked && unlinked.username == ""
+    let cannot_save = try { encode_user_tokens(UserTokens { access_token: "a", refresh_token: "", expires_at_ns: 0, spotify_user_id: "", display_name: "" })?; false } catch {
+        TokenStoreError.EmptyTokens => true,
+        TokenStoreError.NotLinked => false,
+        TokenStoreError.Parse => false,
+        TokenStoreError.InvalidExpiry => false,
+    }
+    assert cannot_save
+}
