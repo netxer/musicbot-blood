@@ -52,6 +52,8 @@ yet — they are listed last as blocked decisions, not silently dropped.
       (token form bodies, Basic auth, token/profile JSON, error mapping)
 - [x] OAuth web pure helpers — `blood/oauth_web_pure.blood`
       (device name, redirect path, counts, invite URL, uptime)
+- [x] Spotify player API helpers — `blood/spotify_player_api.blood`
+      (queue/seek/pause/play/search URLs, play payloads, status mapping)
 
 ## Remaining
 
@@ -63,5 +65,5 @@ yet — they are listed last as blocked decisions, not silently dropped.
 - [ ] 13. Remove Go, switch Dockerfile/CI to Blood build (only after remaining Go call sites are ported or explicitly accepted as permanent Go shims)
 
 Not yet on this list, still Go-only: `cmd/musicbot`, Discord bot /
-queue controller wiring, Spotify Web API + OAuth HTTP, media player
-process I/O, and the Chrome manager runtime.
+queue controller wiring, live Spotify/OAuth HTTP, token file I/O,
+media player process I/O, and the Chrome manager runtime.
