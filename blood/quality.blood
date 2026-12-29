@@ -1,0 +1,71 @@
+namespace musicbot
+
+// Port of `internal/audio/quality.go` (Opus bitrate presets only).
+// The Go pipeline/encoder that consumes these presets is not ported yet.
+
+pub const MIN_OPUS_BITRATE: i64 = 64000
+pub const MAX_OPUS_BITRATE: i64 = 510000
+pub const DEFAULT_OPUS_BITRATE: i64 = MAX_OPUS_BITRATE
+
+@derive(Eq)
+pub struct QualityPreset {
+    pub key: str
+    pub label: str
+    pub bitrate: i64
+}
+
+pub fn quality_presets() -> Vec<QualityPreset> {
+    [
+        QualityPreset { key: "max", label: "Max (510 kbps)", bitrate: 510000 },
+        QualityPreset { key: "ultra", label: "Ultra (384 kbps)", bitrate: 384000 },
+        QualityPreset { key: "very_high", label: "Very High (256 kbps)", bitrate: 256000 },
+        QualityPreset { key: "high", label: "High (128 kbps)", bitrate: 128000 },
+        QualityPreset { key: "standard", label: "Standard (96 kbps)", bitrate: 96000 },
+        QualityPreset { key: "low", label: "Low (64 kbps)", bitrate: 64000 },
+    ]
+}
+
+/// Resolve a preset key (case-insensitive, surrounding whitespace ignored).
+pub fn parse_quality_preset(raw: str) -> Option<QualityPreset> {
+    let key = std.text.ascii_lower_str(raw.trim())
+    for p in move quality_presets() {
+        if p.key == key {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// Human-readable label for a bitrate, or `"<n> kbps"` for non-preset values.
+pub fn quality_label(bitrate: i64) -> str {
+    for p in move quality_presets() {
+        if p.bitrate == bitrate {
+            return p.label
+        }
+    }
+    "${bitrate / 1000} kbps"
+}
+
+test "quality constants and presets" {
+    assert MIN_OPUS_BITRATE == 64000
+    assert MAX_OPUS_BITRATE == 510000
+    assert DEFAULT_OPUS_BITRATE == 510000
+    let presets = quality_presets()
+    assert presets.len() == 6
+    assert presets[0].key == "max" && presets[0].bitrate == 510000
+    assert presets[5].key == "low" && presets[5].bitrate == 64000
+}
+
+test "parse_quality_preset is case-insensitive and trims" {
+    assert parse_quality_preset("MAX") == .Some(QualityPreset { key: "max", label: "Max (510 kbps)", bitrate: 510000 })
+    assert parse_quality_preset("ultra") == .Some(QualityPreset { key: "ultra", label: "Ultra (384 kbps)", bitrate: 384000 })
+    assert parse_quality_preset("  Very_High ") == .Some(QualityPreset { key: "very_high", label: "Very High (256 kbps)", bitrate: 256000 })
+    assert parse_quality_preset("lossless_invalid") == .None
+    assert parse_quality_preset("") == .None
+}
+
+test "quality label lookup" {
+    assert quality_label(510000) == "Max (510 kbps)"
+    assert quality_label(96000) == "Standard (96 kbps)"
+    assert quality_label(192000) == "192 kbps"
+}
