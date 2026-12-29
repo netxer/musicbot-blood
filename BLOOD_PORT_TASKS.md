@@ -1,0 +1,38 @@
+# Blood port — task list
+
+Rule: **one task at a time.** One task = one commit, verified with
+`blood test` + `blood check` (+ `blood lint`), then stop and report.
+No task starts until the previous one is verified. Go code is not
+deleted until its Blood replacement is verified.
+
+Scope note: the Go bot is 27,737 lines in 69 files. The pure-logic
+tasks below are portable. Discord gateway / DAVE, Opus FFI,
+PulseAudio, and Chrome/Widevine have no Blood package equivalent
+yet — they are listed last as blocked decisions, not silently dropped.
+
+## Done
+
+- [x] 1. Opus quality presets — `blood/quality.blood`
+      (port of `internal/audio/quality.go`)
+
+## Next (only one active)
+
+- [ ] 2. PCM scaling + volume clamp — `internal/media/pcm.go`
+      (`scale_float32_pcm`, `clamp_volume_percent`, frame-size constant)
+
+## Queued (do not start early)
+
+- [ ] 3. Resampler — `internal/audio/resampler.go` (44.1 kHz -> 48 kHz Catmull-Rom)
+- [ ] 4. ffmpeg / yt-dlp arg builders + `calc_position_ms` — `internal/media/player_common.go`
+- [ ] 5. Input classification + YouTube ID extraction / playlist detection — `internal/media/resolve.go` (pure helpers only)
+- [ ] 6. YouTube metadata cleaning — `internal/media/youtube_resolve.go` (`clean_youtube_metadata` and helpers)
+- [ ] 7. Config loading — `internal/config/config.go` (env, snowflake lists, redirect-URI validation, durations)
+- [ ] 8. Spotify pure data + OAuth URL building — `internal/spotify/{types, oauth, user_store}.go` (data types, `validate_user_id`, `authorize_url`, token-expiry defaults; HTTP/token refresh stays until a Blood HTTP binding is chosen)
+- [ ] 9. Queue / session state — `internal/state/store.go`, `internal/discordbot/{queue_controller, sessions}.go` (needs a storage decision: Blood `sql` package vs keeping SQLite in a Go shim)
+
+## Blocked — decision needed before any work
+
+- [ ] 10. Discord gateway + DAVE voice encryption — `internal/discordbot/bot.go`, `audio_sender.go` (no Blood Discord/DAVE package)
+- [ ] 11. Opus encoder + PulseAudio pipeline — `internal/audio/{opus,pipeline,fifo}_*.go`, `internal/spotify/{pulse,manager}.go` (FFI / Linux-only)
+- [ ] 12. Chrome / Widevine Web Playback SDK — `internal/spotify/manager.go` WS player (headless Chrome + Xvfb)
+- [ ] 13. Remove Go, switch Dockerfile/CI to Blood build (only after 2–12 are done or explicitly accepted as permanent Go shims)
