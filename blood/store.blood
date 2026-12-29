@@ -1,0 +1,661 @@
+namespace musicbot
+
+@derive(sql.Row)
+struct QueueRow {
+    id: i64
+    guild_id: str
+    source: str
+    url: str
+    title: str
+    artist: str
+    duration_ms: i64
+    thumbnail_url: str
+    requested_by: str
+    created_at: i64
+}
+
+@derive(sql.Row, Copy)
+struct SortRow { sort_order: Option<i64> }
+
+@derive(sql.Row, Copy)
+struct IdRow { id: i64 }
+
+@derive(sql.Row, Copy)
+struct CountRow { count: i64 }
+
+@derive(sql.Row)
+struct LastPlaybackRow {
+    guild_id: str
+    owner_user_id: str
+    volume: i64
+    audio_only: bool
+    context_uri: str
+    track_uri: str
+    track_title: str
+    track_artist: str
+    position_ms: i64
+    ext_source: str
+    ext_url: str
+    ext_title: str
+    ext_artist: str
+    ext_duration_ms: i64
+    ext_thumbnail_url: str
+    ext_position_ms: i64
+    left_at: i64
+    expires_at: i64
+}
+
+@derive(sql.Row)
+struct HistoryRow {
+    id: i64
+    guild_id: str
+    source: str
+    url: str
+    title: str
+    artist: str
+    duration_ms: i64
+    requested_by: str
+    played_at: i64
+}
+
+@derive(sql.Row)
+struct LatestHistoryRow { url: str, title: str, artist: str }
+
+@derive(sql.Row, Copy)
+struct MetricRow { value: i64 }
+
+@derive(sql.Row)
+struct ColumnRow { name: str }
+
+@derive(sql.Row)
+struct SessionRow {
+    guild_id: str
+    channel_id: str
+    owner_user_id: str
+    volume: i64
+    context_uri: str
+    track_uri: str
+    position_ms: i64
+    was_playing: bool
+    audio_only: bool
+    ext_source: str
+    ext_url: str
+    ext_title: str
+    ext_artist: str
+    ext_duration_ms: i64
+    ext_thumbnail_url: str
+    ext_position_ms: i64
+    ext_was_playing: bool
+    ext_paused: bool
+    updated_at: i64
+}
+
+@derive(sql.Row)
+struct BenchmarkRow {
+    id: i64
+    guild_id: str
+    track_uri: str
+    track_name: str
+    artists: str
+    expected_duration_ms: i64
+    played_spotify_ms: i64
+    actual_wall_ms: i64
+    drift_ms: i64
+    speed_ratio: f64
+    frames_encoded: i64
+    frames_sent: i64
+    frames_dropped: i64
+    underruns: i64
+    underrun_skips: i64
+    max_read_gap_ms: i64
+    min_send_gap_ms: i64
+    max_send_gap_ms: i64
+    min_queue_depth: i64
+    max_queue_depth: i64
+    avg_cpu_pct: f64
+    peak_cpu_pct: f64
+    cpu_throttled_ms: i64
+    pause_count: i64
+    seek_count: i64
+    end_reason: str
+    anomaly: str
+    started_at: i64
+    ended_at: i64
+}
+
+@derive(Copy)
+pub enum StoreFault { MissingHistoryGuild }
+
+/// Creates the tables and indexes used by the persistent store. Re-running
+/// this function applies the legacy-column migrations without duplicating them.
+pub fn store_init() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS active_sessions (
+ guild_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, owner_user_id TEXT NOT NULL,
+ volume INTEGER NOT NULL DEFAULT 80, context_uri TEXT NOT NULL DEFAULT '', track_uri TEXT NOT NULL DEFAULT '',
+ position_ms INTEGER NOT NULL DEFAULT 0, was_playing INTEGER NOT NULL DEFAULT 0,
+ audio_only INTEGER NOT NULL DEFAULT 0, ext_source TEXT NOT NULL DEFAULT '', ext_url TEXT NOT NULL DEFAULT '',
+ ext_title TEXT NOT NULL DEFAULT '', ext_artist TEXT NOT NULL DEFAULT '', ext_duration_ms INTEGER NOT NULL DEFAULT 0,
+ ext_thumbnail_url TEXT NOT NULL DEFAULT '', ext_position_ms INTEGER NOT NULL DEFAULT 0,
+ ext_was_playing INTEGER NOT NULL DEFAULT 0, ext_paused INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS song_benchmarks (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL, track_uri TEXT NOT NULL DEFAULT '',
+ track_name TEXT NOT NULL DEFAULT '', artists TEXT NOT NULL DEFAULT '', expected_duration_ms INTEGER NOT NULL DEFAULT 0,
+ played_spotify_ms INTEGER NOT NULL DEFAULT 0, actual_wall_ms INTEGER NOT NULL DEFAULT 0, drift_ms INTEGER NOT NULL DEFAULT 0,
+ speed_ratio REAL NOT NULL DEFAULT 1.0, frames_encoded INTEGER NOT NULL DEFAULT 0, frames_sent INTEGER NOT NULL DEFAULT 0,
+ frames_dropped INTEGER NOT NULL DEFAULT 0, underruns INTEGER NOT NULL DEFAULT 0, underrun_skips INTEGER NOT NULL DEFAULT 0,
+ max_read_gap_ms INTEGER NOT NULL DEFAULT 0, min_send_gap_ms INTEGER NOT NULL DEFAULT 0,
+ max_send_gap_ms INTEGER NOT NULL DEFAULT 0, min_queue_depth INTEGER NOT NULL DEFAULT 0,
+ max_queue_depth INTEGER NOT NULL DEFAULT 0, avg_cpu_pct REAL NOT NULL DEFAULT 0, peak_cpu_pct REAL NOT NULL DEFAULT 0,
+ cpu_throttled_ms INTEGER NOT NULL DEFAULT 0, pause_count INTEGER NOT NULL DEFAULT 0, seek_count INTEGER NOT NULL DEFAULT 0,
+ end_reason TEXT NOT NULL DEFAULT '', anomaly TEXT NOT NULL DEFAULT '', started_at INTEGER NOT NULL, ended_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_song_benchmarks_guild_ended ON song_benchmarks (guild_id, ended_at DESC);
+CREATE TABLE IF NOT EXISTS play_queue (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL, source TEXT NOT NULL, url TEXT NOT NULL,
+ title TEXT NOT NULL DEFAULT '', artist TEXT NOT NULL DEFAULT '', duration_ms INTEGER NOT NULL DEFAULT 0,
+ thumbnail_url TEXT NOT NULL DEFAULT '', requested_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+ sort_order INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_play_queue_guild_id ON play_queue (guild_id, id ASC);
+CREATE TABLE IF NOT EXISTS last_playback (
+ guild_id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL DEFAULT '', volume INTEGER NOT NULL DEFAULT 80,
+ audio_only INTEGER NOT NULL DEFAULT 0, context_uri TEXT NOT NULL DEFAULT '', track_uri TEXT NOT NULL DEFAULT '',
+ track_title TEXT NOT NULL DEFAULT '', track_artist TEXT NOT NULL DEFAULT '', position_ms INTEGER NOT NULL DEFAULT 0,
+ ext_source TEXT NOT NULL DEFAULT '', ext_url TEXT NOT NULL DEFAULT '', ext_title TEXT NOT NULL DEFAULT '',
+ ext_artist TEXT NOT NULL DEFAULT '', ext_duration_ms INTEGER NOT NULL DEFAULT 0,
+ ext_thumbnail_url TEXT NOT NULL DEFAULT '', ext_position_ms INTEGER NOT NULL DEFAULT 0,
+ left_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_last_playback_expires ON last_playback (expires_at ASC);
+CREATE TABLE IF NOT EXISTS play_history (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL, source TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '',
+ title TEXT NOT NULL DEFAULT '', artist TEXT NOT NULL DEFAULT '', duration_ms INTEGER NOT NULL DEFAULT 0,
+ requested_by TEXT NOT NULL DEFAULT '', played_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_play_history_guild_played ON play_history (guild_id, played_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS bot_metrics (key TEXT PRIMARY KEY, value INTEGER NOT NULL DEFAULT 0);
+""")?
+    ensure_column("active_sessions", "audio_only", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_column("active_sessions", "ext_source", "TEXT NOT NULL DEFAULT ''")?
+    ensure_column("active_sessions", "ext_url", "TEXT NOT NULL DEFAULT ''")?
+    ensure_column("active_sessions", "ext_title", "TEXT NOT NULL DEFAULT ''")?
+    ensure_column("active_sessions", "ext_artist", "TEXT NOT NULL DEFAULT ''")?
+    ensure_column("active_sessions", "ext_duration_ms", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_column("active_sessions", "ext_thumbnail_url", "TEXT NOT NULL DEFAULT ''")?
+    ensure_column("active_sessions", "ext_position_ms", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_column("active_sessions", "ext_was_playing", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_column("active_sessions", "ext_paused", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_column("play_queue", "sort_order", "INTEGER NOT NULL DEFAULT 0")?
+    sql.exec_script("UPDATE play_queue SET sort_order = id * 1000 WHERE sort_order = 0;
+CREATE INDEX IF NOT EXISTS idx_play_queue_guild_sort ON play_queue (guild_id, sort_order ASC, id ASC);
+INSERT OR IGNORE INTO bot_metrics (key, value)
+VALUES ('songs_played', MAX((SELECT COUNT(*) FROM song_benchmarks), (SELECT COUNT(*) FROM play_history)));")?
+}
+
+fn ensure_column(table: str, column: str, declaration: str) -> () needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<ColumnRow>("PRAGMA table_info(${table})", [])?
+    for row in rows {
+        if row.name == column { return () }
+    }
+    sql.exec_script("ALTER TABLE ${table} ADD COLUMN ${column} ${declaration}")?
+    ()
+}
+
+pub fn upsert_session(sess: SavedSession) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let updated = if sess.updated_at_ns == 0 { std.time.wall_ns() / 1000000000 } else { sess.updated_at_ns / 1000000000 }
+    let _ = sql.exec("INSERT INTO active_sessions (guild_id, channel_id, owner_user_id, volume, context_uri, track_uri, position_ms, was_playing, audio_only, ext_source, ext_url, ext_title, ext_artist, ext_duration_ms, ext_thumbnail_url, ext_position_ms, ext_was_playing, ext_paused, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id, owner_user_id=excluded.owner_user_id, volume=excluded.volume, context_uri=excluded.context_uri, track_uri=excluded.track_uri, position_ms=excluded.position_ms, was_playing=excluded.was_playing, audio_only=excluded.audio_only, ext_source=excluded.ext_source, ext_url=excluded.ext_url, ext_title=excluded.ext_title, ext_artist=excluded.ext_artist, ext_duration_ms=excluded.ext_duration_ms, ext_thumbnail_url=excluded.ext_thumbnail_url, ext_position_ms=excluded.ext_position_ms, ext_was_playing=excluded.ext_was_playing, ext_paused=excluded.ext_paused, updated_at=excluded.updated_at",
+        [sql.text(sess.guild_id), sql.text(sess.channel_id), sql.text(sess.owner_user_id), sql.int(sess.volume), sql.text(sess.context_uri), sql.text(sess.track_uri), sql.int(sess.position_ms), sql.bool(sess.was_playing), sql.bool(sess.audio_only), sql.text(sess.ext_source), sql.text(sess.ext_url), sql.text(sess.ext_title), sql.text(sess.ext_artist), sql.int(sess.ext_duration_ms), sql.text(sess.ext_thumbnail_url), sql.int(sess.ext_position_ms), sql.bool(sess.ext_was_playing), sql.bool(sess.ext_paused), sql.int(updated)])?
+    ()
+}
+
+fn session_from_row(row: SessionRow) -> SavedSession {
+    SavedSession { guild_id: row.guild_id.clone(), channel_id: row.channel_id.clone(), owner_user_id: row.owner_user_id.clone(), volume: row.volume, context_uri: row.context_uri.clone(), track_uri: row.track_uri.clone(), position_ms: row.position_ms, was_playing: row.was_playing, audio_only: row.audio_only, ext_source: row.ext_source.clone(), ext_url: row.ext_url.clone(), ext_title: row.ext_title.clone(), ext_artist: row.ext_artist.clone(), ext_duration_ms: row.ext_duration_ms, ext_thumbnail_url: row.ext_thumbnail_url.clone(), ext_position_ms: row.ext_position_ms, ext_was_playing: row.ext_was_playing, ext_paused: row.ext_paused, updated_at_ns: row.updated_at * 1000000000 }
+}
+
+pub fn get_session(guild_id: str) -> Option<SavedSession> needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<SessionRow>("SELECT guild_id, channel_id, owner_user_id, volume, context_uri, track_uri, position_ms, was_playing, audio_only, ext_source, ext_url, ext_title, ext_artist, ext_duration_ms, ext_thumbnail_url, ext_position_ms, ext_was_playing, ext_paused, updated_at FROM active_sessions WHERE guild_id = ?", [sql.text(guild_id)])?
+    if row is .Some(value) { .Some(session_from_row(value)) } else { .None }
+}
+
+pub fn list_sessions() -> Vec<SavedSession> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<SessionRow>("SELECT guild_id, channel_id, owner_user_id, volume, context_uri, track_uri, position_ms, was_playing, audio_only, ext_source, ext_url, ext_title, ext_artist, ext_duration_ms, ext_thumbnail_url, ext_position_ms, ext_was_playing, ext_paused, updated_at FROM active_sessions ORDER BY updated_at DESC", [])?
+    let out: Vec<SavedSession> = Vec.new()
+    for row in rows { out.push(session_from_row(row)) }
+    out
+}
+
+pub fn update_channel(guild_id: str, channel_id: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.exec("UPDATE active_sessions SET channel_id = ?, updated_at = ? WHERE guild_id = ?", [sql.text(channel_id), sql.int(std.time.wall_ns() / 1000000000), sql.text(guild_id)])?
+    ()
+}
+
+pub fn update_playback(guild_id: str, volume: i64, context_uri: str, track_uri: str, position_ms: i64, was_playing: bool) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.exec("UPDATE active_sessions SET volume=?, context_uri=?, track_uri=?, position_ms=?, was_playing=?, updated_at=? WHERE guild_id=?", [sql.int(volume), sql.text(context_uri), sql.text(track_uri), sql.int(position_ms), sql.bool(was_playing), sql.int(std.time.wall_ns() / 1000000000), sql.text(guild_id)])?
+    ()
+}
+
+pub fn update_position(guild_id: str, position_ms: i64) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.exec("UPDATE active_sessions SET position_ms=?, updated_at=? WHERE guild_id=?", [sql.int(non_negative_ms(position_ms)), sql.int(std.time.wall_ns() / 1000000000), sql.text(guild_id)])?
+    ()
+}
+
+pub fn update_external_playback(guild_id: str, item: Option<QueueItem>, position_ms: i64, was_playing: bool, paused: bool) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let source = ""
+    let url = ""
+    let title = ""
+    let artist = ""
+    let duration = 0
+    let thumb = ""
+    let position = 0
+    let playing = false
+    let is_paused = false
+    if item is .Some(value) {
+        source = value.source.clone()
+        url = value.url.clone()
+        title = value.title.clone()
+        artist = value.artist.clone()
+        duration = value.duration_ms
+        thumb = value.thumbnail_url.clone()
+        position = non_negative_ms(position_ms)
+        playing = was_playing
+        is_paused = paused
+    }
+    let _ = sql.exec("UPDATE active_sessions SET ext_source=?, ext_url=?, ext_title=?, ext_artist=?, ext_duration_ms=?, ext_thumbnail_url=?, ext_position_ms=?, ext_was_playing=?, ext_paused=?, updated_at=? WHERE guild_id=?", [sql.text(source), sql.text(url), sql.text(title), sql.text(artist), sql.int(duration), sql.text(thumb), sql.int(position), sql.bool(playing), sql.bool(is_paused), sql.int(std.time.wall_ns() / 1000000000), sql.text(guild_id)])?
+    ()
+}
+
+pub fn update_external_position(guild_id: str, position_ms: i64) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.exec("UPDATE active_sessions SET ext_position_ms=?, updated_at=? WHERE guild_id=?", [sql.int(non_negative_ms(position_ms)), sql.int(std.time.wall_ns() / 1000000000), sql.text(guild_id)])?
+    ()
+}
+
+pub fn delete_session(guild_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM active_sessions WHERE guild_id=?", [sql.text(guild_id)])?
+    ()
+}
+
+pub fn insert_song_benchmark(b: SongBenchmark) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let ended = if b.ended_at_ns == 0 { std.time.wall_ns() / 1000000 } else { b.ended_at_ns / 1000000 }
+    let started = if b.started_at_ns == 0 { ended } else { b.started_at_ns / 1000000 }
+    let _ = sql.exec("INSERT INTO song_benchmarks (guild_id, track_uri, track_name, artists, expected_duration_ms, played_spotify_ms, actual_wall_ms, drift_ms, speed_ratio, frames_encoded, frames_sent, frames_dropped, underruns, underrun_skips, max_read_gap_ms, min_send_gap_ms, max_send_gap_ms, min_queue_depth, max_queue_depth, avg_cpu_pct, peak_cpu_pct, cpu_throttled_ms, pause_count, seek_count, end_reason, anomaly, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(b.guild_id), sql.text(b.track_uri), sql.text(b.track_name), sql.text(b.artists), sql.int(b.expected_duration_ms), sql.int(b.played_spotify_ms), sql.int(b.actual_wall_ms), sql.int(b.drift_ms), sql.real(b.speed_ratio), sql.int(b.frames_encoded), sql.int(b.frames_sent), sql.int(b.frames_dropped), sql.int(b.underruns), sql.int(b.underrun_skips), sql.int(b.max_read_gap_ms), sql.int(b.min_send_gap_ms), sql.int(b.max_send_gap_ms), sql.int(b.min_queue_depth), sql.int(b.max_queue_depth), sql.real(b.avg_cpu_pct), sql.real(b.peak_cpu_pct), sql.int(b.cpu_throttled_ms), sql.int(b.pause_count), sql.int(b.seek_count), sql.text(b.end_reason), sql.text(b.anomaly), sql.int(started), sql.int(ended)])?
+    ()
+}
+
+pub fn list_song_benchmarks(guild_id: str, limit: i64) -> Vec<SongBenchmark> needs { sql.Db } fails { sql.Error } {
+    let normalized = if limit <= 0 { 5 } else if limit > 50 { 50 } else { limit }
+    let rows = sql.query_as<BenchmarkRow>("SELECT id, guild_id, track_uri, track_name, artists, expected_duration_ms, played_spotify_ms, actual_wall_ms, drift_ms, speed_ratio, frames_encoded, frames_sent, frames_dropped, underruns, underrun_skips, max_read_gap_ms, min_send_gap_ms, max_send_gap_ms, min_queue_depth, max_queue_depth, avg_cpu_pct, peak_cpu_pct, cpu_throttled_ms, pause_count, seek_count, end_reason, anomaly, started_at, ended_at FROM song_benchmarks WHERE guild_id=? ORDER BY ended_at DESC, id DESC LIMIT ?", [sql.text(guild_id), sql.int(normalized)])?
+    let out: Vec<SongBenchmark> = Vec.new()
+    for row in rows {
+        out.push(SongBenchmark { id: row.id, guild_id: row.guild_id.clone(), track_uri: row.track_uri.clone(), track_name: row.track_name.clone(), artists: row.artists.clone(), expected_duration_ms: row.expected_duration_ms, played_spotify_ms: row.played_spotify_ms, actual_wall_ms: row.actual_wall_ms, drift_ms: row.drift_ms, speed_ratio: row.speed_ratio, frames_encoded: row.frames_encoded, frames_sent: row.frames_sent, frames_dropped: row.frames_dropped, underruns: row.underruns, underrun_skips: row.underrun_skips, max_read_gap_ms: row.max_read_gap_ms, min_send_gap_ms: row.min_send_gap_ms, max_send_gap_ms: row.max_send_gap_ms, min_queue_depth: row.min_queue_depth, max_queue_depth: row.max_queue_depth, avg_cpu_pct: row.avg_cpu_pct, peak_cpu_pct: row.peak_cpu_pct, cpu_throttled_ms: row.cpu_throttled_ms, pause_count: row.pause_count, seek_count: row.seek_count, end_reason: row.end_reason.clone(), anomaly: row.anomaly.clone(), started_at_ns: row.started_at * 1000000, ended_at_ns: row.ended_at * 1000000 })
+    }
+    out
+}
+
+fn queue_item(row: QueueRow) -> QueueItem {
+    QueueItem {
+        id: row.id, guild_id: row.guild_id.clone(), source: row.source.clone(), url: row.url.clone(),
+        title: row.title.clone(), artist: row.artist.clone(), duration_ms: row.duration_ms,
+        thumbnail_url: row.thumbnail_url.clone(), requested_by: row.requested_by.clone(),
+        created_at_ns: row.created_at * 1000000,
+    }
+}
+
+fn enqueue_with_order(item: QueueItem, front: bool) -> QueueItem needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> QueueItem {
+        let oq = sql.begin(1, 70)
+        if front { oq.lit("SELECT MIN(sort_order) AS sort_order FROM play_queue WHERE guild_id = ") } else { oq.lit("SELECT MAX(sort_order) AS sort_order FROM play_queue WHERE guild_id = ") }
+        oq.val(item.guild_id)
+        let ord_query = oq.finish()
+        let ord = tx.query_one<SortRow>(ord_query)?
+        let order = if front { front_sort_order(ord.sort_order) } else { next_sort_order(ord.sort_order) }
+        let created_ns = if item.created_at_ns == 0 { std.time.wall_ns() } else { item.created_at_ns }
+        let created_ms = created_ns / 1000000
+        let iq = sql.begin(10, 210)
+        iq.lit("INSERT INTO play_queue (guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at, sort_order) VALUES (")
+        iq.val(item.guild_id)
+        iq.lit(", ")
+        iq.val(item.source)
+        iq.lit(", ")
+        iq.val(item.url)
+        iq.lit(", ")
+        iq.val(item.title)
+        iq.lit(", ")
+        iq.val(item.artist)
+        iq.lit(", ")
+        iq.val(item.duration_ms)
+        iq.lit(", ")
+        iq.val(item.thumbnail_url)
+        iq.lit(", ")
+        iq.val(item.requested_by)
+        iq.lit(", ")
+        iq.val(created_ms)
+        iq.lit(", ")
+        iq.val(order)
+        iq.lit(") RETURNING id")
+        let insert_query = iq.finish()
+        let row = tx.returning_one<IdRow>(insert_query)?
+        QueueItem { id: row.id, created_at_ns: created_ns, ..item.clone() }
+    })?
+}
+
+pub fn enqueue(item: QueueItem) -> QueueItem needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    enqueue_with_order(item, false)?
+}
+
+pub fn enqueue_front(item: QueueItem) -> QueueItem needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    enqueue_with_order(item, true)?
+}
+
+pub fn list_queue(guild_id: str) -> Vec<QueueItem> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<QueueRow>("SELECT id, guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at FROM play_queue WHERE guild_id = ? ORDER BY sort_order ASC, id ASC", [sql.text(guild_id)])?
+    let out: Vec<QueueItem> = Vec.new()
+    for row in rows { out.push(queue_item(row)) }
+    out
+}
+
+pub fn queue_count(guild_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_one<CountRow>("SELECT COUNT(*) AS count FROM play_queue WHERE guild_id = ?", [sql.text(guild_id)])?
+    row.count
+}
+
+pub fn pop_next_queue_item(guild_id: str) -> Option<QueueItem> needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> Option<QueueItem> {
+        let q = sql.begin(1, 130)
+        q.lit("SELECT id, guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at FROM play_queue WHERE guild_id = ")
+        q.val(guild_id)
+        q.lit(" ORDER BY sort_order ASC, id ASC LIMIT 1")
+        let query = q.finish()
+        let row = tx.query_opt<QueueRow>(query)?
+        let .Some(found) = row else { return .None }
+        let dq = sql.begin(1, 36)
+        dq.lit("DELETE FROM play_queue WHERE id = ")
+        dq.val(found.id)
+        let del = dq.finish()
+        tx.exec(del)?
+        .Some(queue_item(found))
+    })?
+}
+
+pub fn remove_queue_item_at(guild_id: str, position: i64) -> Option<QueueItem> needs { sql.Db } fails { sql.Error } {
+    if position < 1 { return .None }
+    sql.tx(|mut tx: sql.Tx| -> Option<QueueItem> {
+        let q = sql.begin(2, 140)
+        q.lit("SELECT id, guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at FROM play_queue WHERE guild_id = ")
+        q.val(guild_id)
+        q.lit(" ORDER BY sort_order ASC, id ASC LIMIT 1 OFFSET ")
+        q.val(position - 1)
+        let query = q.finish()
+        let found = tx.query_opt<QueueRow>(query)?
+        let .Some(item) = found else { return .None }
+        let dq = sql.begin(1, 36)
+        dq.lit("DELETE FROM play_queue WHERE id = ")
+        dq.val(item.id)
+        let del = dq.finish()
+        tx.exec(del)?
+        .Some(queue_item(item))
+    })?
+}
+
+fn queue_rows_tx(mut tx: sql.Tx, guild_id: str) -> Vec<QueueRow> needs { sql.Db } fails { sql.Error } {
+    let q = sql.begin(1, 130)
+    q.lit("SELECT id, guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at FROM play_queue WHERE guild_id = ")
+    q.val(guild_id)
+    q.lit(" ORDER BY sort_order ASC, id ASC")
+    let query = q.finish()
+    tx.query_as<QueueRow>(query)?
+}
+
+pub fn store_move_queue_item(guild_id: str, from_pos: i64, to_pos: i64) -> Option<QueueItem> needs { sql.Db } fails { sql.Error } {
+    if from_pos < 1 || to_pos < 1 { return .None }
+    sql.tx(|mut tx: sql.Tx| -> Option<QueueItem> {
+        let rows = queue_rows_tx(mut tx, guild_id)?
+        if from_pos > rows.len().to_i64() || to_pos > rows.len().to_i64() { return .None }
+        let .Some(moved) = rows.get_cloned((from_pos - 1).to_u64()) else { return .None }
+        if from_pos != to_pos {
+            let moved_item = queue_item(moved)
+            let ordered: Vec<QueueItem> = Vec.new()
+            for i in 0..rows.len() {
+                if i != (from_pos - 1).to_u64() {
+                    if rows.get_cloned(i) is .Some(row) { ordered.push(queue_item(row)) }
+                }
+            }
+            let rebuilt: Vec<QueueItem> = Vec.new()
+            for i in 0..ordered.len() {
+                if i == (to_pos - 1).to_u64() { rebuilt.push(moved_item.clone()) }
+                if ordered.get_cloned(i) is .Some(item) { rebuilt.push(item) }
+            }
+            if (to_pos - 1).to_u64() == ordered.len() { rebuilt.push(moved_item) }
+            for i in 0..rebuilt.len() {
+                if rebuilt.get_view(i) is .Some(item) {
+                    let q = sql.begin(2, 55)
+                    q.lit("UPDATE play_queue SET sort_order = ")
+                    q.val(sort_order_for_index(i))
+                    q.lit(" WHERE id = ")
+                    q.val(item.id)
+                    let query = q.finish()
+                    tx.exec(query)?
+                }
+            }
+        }
+        .Some(queue_item(moved))
+    })?
+}
+
+pub fn store_shuffle_queue(guild_id: str, seed: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> u64 {
+        let rows = queue_rows_tx(mut tx, guild_id)?
+        let items: Vec<QueueItem> = Vec.new()
+        for row in rows { items.push(queue_item(row)) }
+        let shuffled = shuffle_queue(items, seed)
+        for i in 0..shuffled.len() {
+            if shuffled.get_view(i) is .Some(item) {
+                let q = sql.begin(2, 55)
+                q.lit("UPDATE play_queue SET sort_order = ")
+                q.val(sort_order_for_index(i))
+                q.lit(" WHERE id = ")
+                q.val(item.id)
+                let query = q.finish()
+                tx.exec(query)?
+            }
+        }
+        shuffled.len()
+    })?
+}
+
+pub fn store_clear_queue(guild_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM play_queue WHERE guild_id = ?", [sql.text(guild_id)])?
+}
+
+fn playback_from_row(row: LastPlaybackRow) -> LastPlayback {
+    LastPlayback {
+        guild_id: row.guild_id.clone(), owner_user_id: row.owner_user_id.clone(), volume: row.volume,
+        audio_only: row.audio_only, context_uri: row.context_uri.clone(), track_uri: row.track_uri.clone(),
+        track_title: row.track_title.clone(), track_artist: row.track_artist.clone(),
+        position_ms: row.position_ms, ext_source: row.ext_source.clone(), ext_url: row.ext_url.clone(),
+        ext_title: row.ext_title.clone(), ext_artist: row.ext_artist.clone(), ext_duration_ms: row.ext_duration_ms,
+        ext_thumbnail_url: row.ext_thumbnail_url.clone(), ext_position_ms: row.ext_position_ms,
+        left_at_ns: row.left_at * 1000000000, expires_at_ns: row.expires_at * 1000000000,
+    }
+}
+
+pub fn save_last_playback(rec: LastPlayback) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now_ns = std.time.wall_ns()
+    let left_ns = last_playback_left_at(now_ns, rec.left_at_ns)
+    let expires_ns = last_playback_expires_at(left_ns, rec.expires_at_ns)
+    let _ = sql.exec("INSERT INTO last_playback (guild_id, owner_user_id, volume, audio_only, context_uri, track_uri, track_title, track_artist, position_ms, ext_source, ext_url, ext_title, ext_artist, ext_duration_ms, ext_thumbnail_url, ext_position_ms, left_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guild_id) DO UPDATE SET owner_user_id=excluded.owner_user_id, volume=excluded.volume, audio_only=excluded.audio_only, context_uri=excluded.context_uri, track_uri=excluded.track_uri, track_title=excluded.track_title, track_artist=excluded.track_artist, position_ms=excluded.position_ms, ext_source=excluded.ext_source, ext_url=excluded.ext_url, ext_title=excluded.ext_title, ext_artist=excluded.ext_artist, ext_duration_ms=excluded.ext_duration_ms, ext_thumbnail_url=excluded.ext_thumbnail_url, ext_position_ms=excluded.ext_position_ms, left_at=excluded.left_at, expires_at=excluded.expires_at",
+        [sql.text(rec.guild_id), sql.text(rec.owner_user_id), sql.int(rec.volume), sql.bool(rec.audio_only), sql.text(rec.context_uri), sql.text(rec.track_uri), sql.text(rec.track_title), sql.text(rec.track_artist), sql.int(non_negative_ms(rec.position_ms)), sql.text(rec.ext_source), sql.text(rec.ext_url), sql.text(rec.ext_title), sql.text(rec.ext_artist), sql.int(rec.ext_duration_ms), sql.text(rec.ext_thumbnail_url), sql.int(non_negative_ms(rec.ext_position_ms)), sql.int(left_ns / 1000000000), sql.int(expires_ns / 1000000000)])?
+    let _ = prune_expired_last_playback(now_ns)?
+    ()
+}
+
+pub fn get_last_playback(guild_id: str) -> Option<LastPlayback> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let row = sql.query_opt<LastPlaybackRow>("SELECT guild_id, owner_user_id, volume, audio_only, context_uri, track_uri, track_title, track_artist, position_ms, ext_source, ext_url, ext_title, ext_artist, ext_duration_ms, ext_thumbnail_url, ext_position_ms, left_at, expires_at FROM last_playback WHERE guild_id = ?", [sql.text(guild_id)])?
+    let .Some(raw) = row else { return .None }
+    let rec = playback_from_row(raw)
+    if last_playback_expired(std.time.wall_ns(), rec.expires_at_ns) {
+        let _ = delete_last_playback(guild_id)?
+        .None
+    } else {
+        .Some(rec)
+    }
+}
+
+pub fn delete_last_playback(guild_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM last_playback WHERE guild_id = ?", [sql.text(guild_id)])?
+    ()
+}
+
+pub fn prune_expired_last_playback(now_ns: i64) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = if now_ns == 0 { std.time.wall_ns() } else { now_ns }
+    sql.exec("DELETE FROM last_playback WHERE expires_at <= ?", [sql.int(now / 1000000000)])?
+}
+
+fn history_from_row(row: HistoryRow) -> PlayHistoryItem {
+    PlayHistoryItem { id: row.id, guild_id: row.guild_id.clone(), source: row.source.clone(), url: row.url.clone(),
+        title: row.title.clone(), artist: row.artist.clone(), duration_ms: row.duration_ms,
+        requested_by: row.requested_by.clone(), played_at_ns: row.played_at * 1000000 }
+}
+
+pub fn record_play_history(item: PlayHistoryItem) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreFault } {
+    let entry = PlayHistoryItem { guild_id: item.guild_id.trim(), source: item.source.trim(),
+        url: item.url.trim(), title: item.title.trim(), artist: item.artist.trim(),
+        requested_by: item.requested_by.trim(), ..item }
+    if entry.guild_id.is_empty() { fail .MissingHistoryGuild }
+    if entry.url.is_empty() && entry.title.is_empty() { return false }
+    sql.tx(|mut tx: sql.Tx| -> bool {
+        let lq = sql.begin(1, 110)
+        lq.lit("SELECT url, title, artist FROM play_history WHERE guild_id = ")
+        lq.val(entry.guild_id)
+        lq.lit(" ORDER BY id DESC LIMIT 1")
+        let lquery = lq.finish()
+        let latest = tx.query_opt<LatestHistoryRow>(lquery)?
+        let latest_item: Option<PlayHistoryItem> = if latest is .Some(row) { .Some(PlayHistoryItem { id: 0, guild_id: entry.guild_id.clone(), source: "", url: row.url.clone(), title: row.title.clone(), artist: row.artist.clone(), duration_ms: 0, requested_by: "", played_at_ns: 0 }) } else { .None }
+        if !should_record_history(latest_item, entry.clone()) { return false }
+        let played_ms = if entry.played_at_ns == 0 { std.time.wall_ns() / 1000000 } else { entry.played_at_ns / 1000000 }
+        let iq = sql.begin(8, 190)
+        iq.lit("INSERT INTO play_history (guild_id, source, url, title, artist, duration_ms, requested_by, played_at) VALUES (")
+        iq.val(entry.guild_id)
+        iq.lit(", ")
+        iq.val(entry.source)
+        iq.lit(", ")
+        iq.val(entry.url)
+        iq.lit(", ")
+        iq.val(entry.title)
+        iq.lit(", ")
+        iq.val(entry.artist)
+        iq.lit(", ")
+        iq.val(entry.duration_ms)
+        iq.lit(", ")
+        iq.val(entry.requested_by)
+        iq.lit(", ")
+        iq.val(played_ms)
+        iq.lit(")")
+        let insert_query = iq.finish()
+        let _ = tx.exec(insert_query)?
+        let pq = sql.begin(3, 130)
+        pq.lit("DELETE FROM play_history WHERE guild_id = ")
+        pq.val(entry.guild_id)
+        pq.lit(" AND id NOT IN (SELECT id FROM play_history WHERE guild_id = ")
+        pq.val(entry.guild_id)
+        pq.lit(" ORDER BY played_at DESC, id DESC LIMIT ")
+        pq.val(MAX_PLAY_HISTORY_PER_GUILD)
+        pq.lit(")")
+        let prune_query = pq.finish()
+        let _ = tx.exec(prune_query)?
+        let _ = tx.exec(sql.frag("INSERT INTO bot_metrics (key, value) VALUES ('songs_played', 1) ON CONFLICT(key) DO UPDATE SET value = value + 1"))?
+        true
+    })?
+}
+
+pub fn list_play_history(guild_id: str, query: str, limit: i64) -> Vec<PlayHistoryItem> needs { sql.Db } fails { sql.Error } {
+    let normalized = normalize_history_limit(limit)
+    let trimmed = query.trim()
+    let rows = if trimmed.is_empty() {
+        sql.query_as<HistoryRow>("SELECT id, guild_id, source, url, title, artist, duration_ms, requested_by, played_at FROM play_history WHERE guild_id = ? ORDER BY played_at DESC, id DESC LIMIT ?", [sql.text(guild_id), sql.int(normalized.to_i64())])?
+    } else {
+        let pattern = "%${escape_sql_like(std.text.lower(trimmed))}%"
+        sql.query_as<HistoryRow>("SELECT id, guild_id, source, url, title, artist, duration_ms, requested_by, played_at FROM play_history WHERE guild_id = ? AND (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(artist) LIKE ? ESCAPE '\\') ORDER BY played_at DESC, id DESC LIMIT ?", [sql.text(guild_id), sql.text(pattern), sql.text(pattern), sql.int(normalized.to_i64())])?
+    }
+    let out: Vec<PlayHistoryItem> = Vec.new()
+    for row in rows { out.push(history_from_row(row)) }
+    out
+}
+
+pub fn get_total_songs_played() -> i64 needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<MetricRow>("SELECT value FROM bot_metrics WHERE key = 'songs_played'", [])?
+    if row is .Some(metric) { metric.value } else { 0 }
+}
+
+test "store schema and migrations are idempotent" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE active_sessions (guild_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, owner_user_id TEXT NOT NULL, volume INTEGER NOT NULL DEFAULT 80, context_uri TEXT NOT NULL DEFAULT '', track_uri TEXT NOT NULL DEFAULT '', position_ms INTEGER NOT NULL DEFAULT 0, was_playing INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
+CREATE TABLE play_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL, source TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', artist TEXT NOT NULL DEFAULT '', duration_ms INTEGER NOT NULL DEFAULT 0, thumbnail_url TEXT NOT NULL DEFAULT '', requested_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);")?
+        store_init()?
+        store_init()?
+        let n = sql.query_as<ColumnRow>("PRAGMA table_info(active_sessions)", [])?
+        assert n.len() == 19
+        let q = sql.query_as<ColumnRow>("PRAGMA table_info(play_queue)", [])?
+        assert q.len() == 11
+    }
+}
+
+priv fn store_test_item(title: str) -> QueueItem {
+    QueueItem { id: 0, guild_id: "g", source: "spotify", url: title.clone(), title: title.clone(),
+        artist: "artist", duration_ms: 100, thumbnail_url: "", requested_by: "u", created_at_ns: 0 }
+}
+
+test "store queue ordering front pop remove move clear" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        store_init()?
+        let a = enqueue(store_test_item("a"))?
+        let b = enqueue(store_test_item("b"))?
+        let c = enqueue_front(store_test_item("c"))?
+        let rows = list_queue("g")?
+        assert rows.len() == 3 && rows[0].id == c.id && rows[1].id == a.id && rows[2].id == b.id
+        let popped = pop_next_queue_item("g")?
+        assert popped.is_some()
+        let moved = store_move_queue_item("g", 2, 1)?
+        assert moved.is_some()
+        let after_move = list_queue("g")?
+        assert after_move[0].id == b.id && after_move[1].id == a.id
+        let removed = remove_queue_item_at("g", 2)?
+        assert removed.is_some()
+        let .Some(removed_item) = removed else { return }
+        assert removed_item.id == a.id
+        assert store_clear_queue("g")? == 1
+    }
+}
+
+test "store playback expiry" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        store_init()?
+        let expiry = std.time.wall_ns() + 2000000000
+        let rec = LastPlayback { guild_id: "g", owner_user_id: "u", volume: 80, audio_only: false,
+            context_uri: "", track_uri: "uri", track_title: "title", track_artist: "artist", position_ms: 2,
+            ext_source: "", ext_url: "", ext_title: "", ext_artist: "", ext_duration_ms: 0,
+            ext_thumbnail_url: "", ext_position_ms: 0, left_at_ns: 0, expires_at_ns: expiry }
+        save_last_playback(rec)?
+        assert get_last_playback("g")?.is_some()
+        assert prune_expired_last_playback(expiry)? == 1
+        assert get_last_playback("g")?.is_none()
+    }
+}
+
+test "store history dedup prune and limit" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        store_init()?
+        let item = PlayHistoryItem { id: 0, guild_id: "g", source: "spotify", url: "uri1", title: "Song", artist: "Artist", duration_ms: 100, requested_by: "u", played_at_ns: 1 }
+        assert record_play_history(item)?
+        assert !record_play_history(item)?
+        for i in 2..205 {
+            record_play_history(PlayHistoryItem { url: "uri${i}", played_at_ns: i.to_i64() * 1000000, ..item.clone() })?
+        }
+        let count: i64 = sql.scalar("SELECT COUNT(*) FROM play_history WHERE guild_id = ?", [sql.text("g")])?
+        assert count == 200
+        assert list_play_history("g", "", 100)?.len() == 25
+        assert get_total_songs_played()? == 204
+    }
+}
