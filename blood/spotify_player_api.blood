@@ -1,0 +1,233 @@
+namespace musicbot
+
+// Pure request builders and status mapping from
+// `internal/spotify/webapi.go` player/search helpers. Live HTTP stays
+// out of scope. Query escaping reuses `query_escape` from resolve.blood.
+
+pub const DEFAULT_SPOTIFY_API_BASE_URL: str = "https://api.spotify.com"
+
+@derive(Show)
+pub enum SpotifyPlayerAPIError {
+    AuthExpired
+    NoActiveDevice
+    API { status: i64, message: str }
+    PremiumRequired
+}
+
+@derive(std.Json)
+pub struct PlayOffset {
+    pub uri: str
+}
+
+@derive(std.Json)
+pub struct PlayRequestPayload {
+    @std.Json(omit_empty)
+    pub context_uri: str = ""
+    pub offset: Option<PlayOffset> = .None
+    @std.Json(omit_empty)
+    pub uris: Vec<str> = []
+    pub position_ms: Option<i64> = .None
+}
+
+priv fn api_base(base: str) -> str {
+    if base.is_empty() { DEFAULT_SPOTIFY_API_BASE_URL } else { base.clone() }
+}
+
+priv fn with_device_query(move endpoint: str, device_id: str, first: bool) -> str {
+    if device_id.is_empty() {
+        return endpoint
+    }
+    let out = endpoint
+    if first {
+        out.push("?device_id=")
+    } else {
+        out.push("&device_id=")
+    }
+    out.push(query_escape(device_id))
+    out
+}
+
+pub fn spotify_queue_url(base: str, uri: str, device_id: str) -> str {
+    let out = api_base(base)
+    out.push("/v1/me/player/queue?uri=")
+    out.push(query_escape(uri))
+    with_device_query(out, device_id, false)
+}
+
+pub fn spotify_seek_url(base: str, device_id: str, position_ms: i64) -> str {
+    let pos = if position_ms < 0 { 0 } else { position_ms }
+    let out = api_base(base)
+    out.push("/v1/me/player/seek?position_ms=")
+    out.push(std.text.show(pos))
+    with_device_query(out, device_id, false)
+}
+
+pub fn spotify_pause_url(base: str, device_id: str) -> str {
+    let out = api_base(base)
+    out.push("/v1/me/player/pause")
+    with_device_query(out, device_id, true)
+}
+
+pub fn spotify_play_url(base: str, device_id: str) -> str {
+    let out = api_base(base)
+    out.push("/v1/me/player/play")
+    with_device_query(out, device_id, true)
+}
+
+pub fn spotify_search_url(base: str, query: str) -> str {
+    let out = api_base(base)
+    out.push("/v1/search?q=")
+    out.push(query_escape(query))
+    out.push("&type=track&limit=5")
+    out
+}
+
+pub fn spotify_bearer_auth(access_token: str) -> str {
+    let out = "Bearer "
+    out.push(access_token)
+    out
+}
+
+pub fn spotify_search_primary_query(title: str, artist: str) -> Option<str> {
+    let t = trim_unicode(title)
+    let a = trim_unicode(artist)
+    if t.is_empty() && a.is_empty() {
+        return .None
+    }
+    if !t.is_empty() && !a.is_empty() {
+        return .Some(trim_unicode("$t $a"))
+    }
+    if t.is_empty() { .Some(a) } else { .Some(t) }
+}
+
+pub fn play_payload_for_resume(context_uri: str, track_uri: str, position_ms: i64) -> Option<PlayRequestPayload> {
+    let pos = if position_ms < 0 { 0 } else { position_ms }
+    let position: Option<i64> = if pos == 0 { .None } else { .Some(pos) }
+    if !context_uri.is_empty() && !track_uri.is_empty() {
+        return .Some(PlayRequestPayload {
+            context_uri: context_uri.clone(),
+            offset: .Some(PlayOffset { uri: track_uri.clone() }),
+            position_ms: position,
+        })
+    }
+    if !track_uri.is_empty() {
+        return .Some(PlayRequestPayload { uris: [track_uri.clone()], position_ms: position })
+    }
+    if !context_uri.is_empty() {
+        return .Some(PlayRequestPayload { context_uri: context_uri.clone(), position_ms: position })
+    }
+    .None
+}
+
+pub fn play_payload_track_fallback(track_uri: str, position_ms: i64) -> PlayRequestPayload {
+    let pos = if position_ms < 0 { 0 } else { position_ms }
+    let position: Option<i64> = if pos == 0 { .None } else { .Some(pos) }
+    PlayRequestPayload { uris: [track_uri.clone()], position_ms: position }
+}
+
+/// Encode a play payload like Go `encoding/json` with `omitempty`:
+/// empty strings, empty URI lists, nil offset, and `position_ms == 0`
+/// are omitted. Derived Blood JSON would write `null` for `Option.None`.
+pub fn encode_play_payload(payload: PlayRequestPayload) -> str {
+    let out = "{"
+    let wrote = false
+    if !payload.context_uri.is_empty() {
+        out.push("\"context_uri\":")
+        out.push(std.json.encode(payload.context_uri))
+        wrote = true
+    }
+    if payload.offset is .Some(off) {
+        if wrote { out.push(",") }
+        out.push("\"offset\":{\"uri\":")
+        out.push(std.json.encode(off.uri))
+        out.push("}")
+        wrote = true
+    }
+    if !payload.uris.is_empty() {
+        if wrote { out.push(",") }
+        out.push("\"uris\":[")
+        let i: u64 = 0
+        while i < payload.uris.len() {
+            if i > 0 { out.push(",") }
+            out.push(std.json.encode(payload.uris[i]))
+            i += 1
+        }
+        out.push("]")
+        wrote = true
+    }
+    if payload.position_ms is .Some(pos) {
+        if pos != 0 {
+            if wrote { out.push(",") }
+            out.push("\"position_ms\":")
+            out.push(std.text.show(pos))
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn map_player_action_status(status: i64, body: str) -> () fails { SpotifyPlayerAPIError } {
+    if status == 200 || status == 202 || status == 204 {
+        return
+    }
+    if status == 401 {
+        fail .AuthExpired
+    }
+    if status == 404 {
+        fail .NoActiveDevice
+    }
+    match map_spotify_api_error(status, body) {
+        .PremiumRequired => fail .PremiumRequired,
+        .Status { status_code, message } => fail .API { status: status_code, message },
+    }
+}
+
+test "spotify player and search urls" {
+    assert spotify_queue_url("", "spotify:track:abc", "") == "https://api.spotify.com/v1/me/player/queue?uri=spotify%3Atrack%3Aabc"
+    assert spotify_queue_url("https://api.example", "spotify:track:abc", "dev 1") == "https://api.example/v1/me/player/queue?uri=spotify%3Atrack%3Aabc&device_id=dev+1"
+    assert spotify_seek_url("", "dev", -5) == "https://api.spotify.com/v1/me/player/seek?position_ms=0&device_id=dev"
+    assert spotify_pause_url("", "") == "https://api.spotify.com/v1/me/player/pause"
+    assert spotify_pause_url("", "dev") == "https://api.spotify.com/v1/me/player/pause?device_id=dev"
+    assert spotify_play_url("", "dev") == "https://api.spotify.com/v1/me/player/play?device_id=dev"
+    assert spotify_search_url("", "bohemian rhapsody") == "https://api.spotify.com/v1/search?q=bohemian+rhapsody&type=track&limit=5"
+    assert spotify_bearer_auth("tok") == "Bearer tok"
+}
+
+test "search primary query and play payloads" {
+    assert spotify_search_primary_query("  ", "") == .None
+    assert spotify_search_primary_query("Song", "Artist") == .Some("Song Artist")
+    assert spotify_search_primary_query("", "Artist") == .Some("Artist")
+    let .Some(ctx) = play_payload_for_resume("spotify:album:1", "spotify:track:2", 1500) else { assert false; return }
+    let ctx_json = encode_play_payload(ctx)
+    assert ctx_json == "{\"context_uri\":\"spotify:album:1\",\"offset\":{\"uri\":\"spotify:track:2\"},\"position_ms\":1500}"
+    let .Some(track) = play_payload_for_resume("", "spotify:track:2", -1) else { assert false; return }
+    assert encode_play_payload(track) == "{\"uris\":[\"spotify:track:2\"]}"
+    assert play_payload_for_resume("", "", 0) is .None
+    let fallback = encode_play_payload(play_payload_track_fallback("spotify:track:2", 9))
+    assert fallback == "{\"uris\":[\"spotify:track:2\"],\"position_ms\":9}"
+}
+
+test "player action status mapping" {
+    map_player_action_status(204, "")?
+    let unauth = try { map_player_action_status(401, "")?; false } catch {
+        SpotifyPlayerAPIError.AuthExpired => true,
+        SpotifyPlayerAPIError.NoActiveDevice => false,
+        SpotifyPlayerAPIError.API { .. } => false,
+        SpotifyPlayerAPIError.PremiumRequired => false,
+    }
+    assert unauth
+    let missing = try { map_player_action_status(404, "")?; false } catch {
+        SpotifyPlayerAPIError.NoActiveDevice => true,
+        SpotifyPlayerAPIError.AuthExpired => false,
+        SpotifyPlayerAPIError.API { .. } => false,
+        SpotifyPlayerAPIError.PremiumRequired => false,
+    }
+    assert missing
+    let premium = try { map_player_action_status(403, "{\"error\":{\"reason\":\"PREMIUM_REQUIRED\"}}")?; false } catch {
+        SpotifyPlayerAPIError.PremiumRequired => true,
+        SpotifyPlayerAPIError.AuthExpired => false,
+        SpotifyPlayerAPIError.NoActiveDevice => false,
+        SpotifyPlayerAPIError.API { .. } => false,
+    }
+    assert premium
+}
