@@ -60,6 +60,8 @@ yet — they are listed last as blocked decisions, not silently dropped.
       (track/episode/oEmbed/search URLs and JSON parsers)
 - [x] yt-dlp metadata parsers — `blood/ytdlp_meta.blood`
       (track/playlist JSON, thumbnails, source detection, host-checked URLs)
+- [x] yt-dlp stream format picking — `blood/ytdlp_stream.blood`
+      (direct HTTP stream checks, best audio format, header key trim)
 
 ## Remaining
 
