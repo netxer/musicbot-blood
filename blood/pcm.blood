@@ -1,0 +1,91 @@
+namespace musicbot
+
+// Port of `internal/media/pcm.go` (PCM scaling + volume clamp only).
+// Callers (PulseAudio / ffmpeg playback) are not ported yet.
+
+pub const PCM_FRAME_BYTES_48K_FLOAT32: u64 = 960 * 2 * 4
+
+priv fn read_u32_le(buf: [u8], at: u64) -> u32 {
+    buf[at].to_u32() | (buf[at + 1].to_u32() << 8) | (buf[at + 2].to_u32() << 16) | (buf[at + 3].to_u32() << 24)
+}
+
+priv fn write_u32_le(mut buf: Vec<u8>, at: u64, v: u32) {
+    buf[at] = (v & 0xFF).to_u8()
+    buf[at + 1] = ((v >> 8) & 0xFF).to_u8()
+    buf[at + 2] = ((v >> 16) & 0xFF).to_u8()
+    buf[at + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+priv fn read_f32_le(buf: [u8], at: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(buf, at))
+}
+
+/// Scale little-endian float32 PCM samples in `buf` by `gain` (0.0..1.0), in place.
+/// Gains >= 0.9999 are a no-op (as in Go); gains <= 0 zero the whole buffer.
+/// A trailing partial sample (< 4 bytes) is left untouched.
+pub fn scale_float32_pcm(mut buf: Vec<u8>, gain: f32) {
+    if gain >= 0.9999 {
+        return
+    }
+    if gain <= 0.0 {
+        for i in 0..buf.len() {
+            buf[i] = 0
+        }
+        return
+    }
+    let i: u64 = 0
+    while i + 4 <= buf.len() {
+        let sample = read_f32_le(buf, i) * gain
+        write_u32_le(mut buf, i, std.f32.to_bits(sample))
+        i += 4
+    }
+}
+
+/// Clamp a volume percentage to 0..100.
+pub fn clamp_volume_percent(percent: i64) -> i64 {
+    if percent < 0 {
+        return 0
+    }
+    if percent > 100 {
+        return 100
+    }
+    percent
+}
+
+test "pcm frame size constant" {
+    assert PCM_FRAME_BYTES_48K_FLOAT32 == 7680
+}
+
+test "clamp volume percent" {
+    assert clamp_volume_percent(-10) == 0
+    assert clamp_volume_percent(0) == 0
+    assert clamp_volume_percent(50) == 50
+    assert clamp_volume_percent(100) == 100
+    assert clamp_volume_percent(150) == 100
+}
+
+test "scale_float32_pcm halves samples" {
+    let buf: Vec<u8> = []
+    for _ in 0..8 {
+        buf.push(0)
+    }
+    write_u32_le(mut buf, 0, std.f32.to_bits(0.8))
+    write_u32_le(mut buf, 4, std.f32.to_bits(-0.4))
+    scale_float32_pcm(mut buf, 0.5)
+    assert (read_f32_le(buf, 0) - 0.4).abs() < 0.000001
+    assert (read_f32_le(buf, 4) - (-0.2)).abs() < 0.000001
+}
+
+test "scale_float32_pcm zero gain clears and near-one gain is a no-op" {
+    let buf: Vec<u8> = []
+    for _ in 0..8 {
+        buf.push(0)
+    }
+    write_u32_le(mut buf, 0, std.f32.to_bits(0.8))
+    scale_float32_pcm(mut buf, 1.0)
+    assert read_f32_le(buf, 0) == 0.8
+    scale_float32_pcm(mut buf, 0.0)
+    for i in 0..buf.len() {
+        assert buf[i] == 0
+    }
+}
