@@ -163,6 +163,45 @@ pub fn frame_queue_push(mut q: FrameQueue, move frame: Vec<u8>, now_ns: i64) -> 
     dropped
 }
 
+pub fn frame_queue_reset(mut q: FrameQueue) {
+    q.frames = []
+    q.stream_active = false
+    q.prebuffering = q.prebuffer_target > 0
+    q.current_prebuf_target = q.prebuffer_target
+    q.rebuffering = false
+    q.prebuffer_since_ns = 0
+    q.transition_until_ns = 0
+    q.min_queue_len = 0
+    q.max_queue_len = 0
+    q.has_queue_stats = false
+}
+
+pub fn frame_queue_reset_for_transition(mut q: FrameQueue, now_ns: i64) {
+    q.frames = []
+    q.stream_active = false
+    q.prebuffering = q.prebuffer_target > 0
+    q.current_prebuf_target = q.prebuffer_target
+    q.rebuffering = false
+    q.prebuffer_since_ns = 0
+    q.transition_until_ns = if q.prebuffering { now_ns + PREBUFFER_MAX_WAIT_NS } else { 0 }
+}
+
+pub fn frame_queue_is_prebuffering(q: FrameQueue, now_ns: i64) -> bool {
+    if !q.prebuffering || q.rebuffering {
+        return false
+    }
+    if q.stream_active {
+        return true
+    }
+    q.transition_until_ns != 0 && now_ns < q.transition_until_ns
+}
+
+pub fn frame_queue_reset_stats(mut q: FrameQueue) {
+    q.min_queue_len = 0
+    q.max_queue_len = 0
+    q.has_queue_stats = false
+}
+
 pub fn frame_queue_mark_idle(mut q: FrameQueue) {
     q.stream_active = false
     q.rebuffering = false
@@ -247,4 +286,11 @@ test "pcm decode silence and frame queue" {
     assert second.frame is .Some(_)
     let underrun = frame_queue_pop(mut q, 31)
     assert underrun.underrun_now && underrun.rebuffering
+    assert frame_queue_push(mut q, move [3], 40) == 0
+    frame_queue_reset(mut q)
+    assert q.frames.is_empty() && q.prebuffering && q.transition_until_ns == 0
+    frame_queue_reset_for_transition(mut q, 100)
+    assert q.frames.is_empty() && q.transition_until_ns == 100 + PREBUFFER_MAX_WAIT_NS
+    assert frame_queue_is_prebuffering(q, 100)
+    assert !frame_queue_is_prebuffering(q, 100 + PREBUFFER_MAX_WAIT_NS)
 }
