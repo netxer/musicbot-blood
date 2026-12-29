@@ -274,6 +274,114 @@ test "history url title and markdown helpers" {
     assert first_non_empty_raw(["  ", " keep ", ""]) == " keep "
 }
 
+pub const DEFAULT_IDLE_CHECK_INTERVAL_NS: i64 = 5000000000
+pub const MIN_IDLE_CHECK_INTERVAL_NS: i64 = 100000000
+
+pub struct PlaybackFields {
+    pub volume: i64
+    pub context_uri: str
+    pub track_uri: str
+    pub position_ms: i64
+    pub was_playing: bool
+}
+
+pub struct SpotifyControlSnapshot {
+    pub valid: bool
+    pub track_uri: str
+    pub pos_ms: i64
+    pub paused: bool
+    pub stopped: bool
+}
+
+pub fn effective_idle_leave_timeout_ns(configured: bool, idle_leave_timeout_ns: i64, cfg_timeout_ns: i64) -> i64 {
+    if configured {
+        if idle_leave_timeout_ns <= 0 {
+            return 0
+        }
+        return idle_leave_timeout_ns
+    }
+    if idle_leave_timeout_ns > 0 {
+        return idle_leave_timeout_ns
+    }
+    if idle_leave_timeout_ns < 0 {
+        return 0
+    }
+    if cfg_timeout_ns > 0 {
+        return cfg_timeout_ns
+    }
+    DEFAULT_IDLE_LEAVE_TIMEOUT_NS
+}
+
+pub fn effective_idle_check_interval_ns(idle_check_interval_ns: i64, timeout_ns: i64) -> i64 {
+    if idle_check_interval_ns > 0 {
+        return idle_check_interval_ns
+    }
+    let interval = DEFAULT_IDLE_CHECK_INTERVAL_NS
+    if timeout_ns > 0 && timeout_ns < interval {
+        let quarter = timeout_ns / 4
+        interval = if quarter > MIN_IDLE_CHECK_INTERVAL_NS { quarter } else { MIN_IDLE_CHECK_INTERVAL_NS }
+    }
+    interval
+}
+
+pub fn volume_percent_from_status(status: Option<Status>, fallback: i64) -> i64 {
+    let .Some(st) = status else { return fallback }
+    let pct = if st.volume_steps > 0 {
+        ((st.volume * 100) / st.volume_steps).to_i64()
+    } else {
+        st.volume.to_i64()
+    }
+    if pct < 0 {
+        return 0
+    }
+    if pct > 100 {
+        return 100
+    }
+    pct
+}
+
+pub fn extract_playback_fields(status: Option<Status>, fallback_volume: i64) -> PlaybackFields {
+    let .Some(st) = status else {
+        return PlaybackFields { volume: fallback_volume, context_uri: "", track_uri: "", position_ms: 0, was_playing: false }
+    }
+    let vol = volume_percent_from_status(.Some(st.clone()), fallback_volume)
+    let track_uri = if st.track is .Some(t) { t.uri.clone() } else { "" }
+    let pos = if st.track is .Some(t) { t.position_ms } else { 0 }
+    let was_playing = st.connected && !st.stopped && !st.paused && (!track_uri.is_empty() || !st.context_uri.is_empty())
+    PlaybackFields { volume: vol, context_uri: st.context_uri.clone(), track_uri, position_ms: pos, was_playing }
+}
+
+pub fn invite_message_description(invite_url: str, guild_ids_configured: bool) -> str {
+    let desc = "Click **Add Bot to Server** below or open the [Discord OAuth2 Invite Link](${invite_url}) to add this bot to another server.\n\n**Permissions requested:** `View Channels`, `Connect`, `Speak`"
+    if guild_ids_configured {
+        desc.push("\n\n**Note:** `GUILD_IDS` is currently set on this instance, so add the new server ID to `GUILD_IDS` (or clear `GUILD_IDS`) for commands to work there.")
+    }
+    desc
+}
+
+pub fn spotify_control_state_changed(action: str, before: SpotifyControlSnapshot, status: Option<Status>) -> bool {
+    let .Some(st) = status else { return false }
+    let cur_stopped = st.stopped || st.track is .None
+    let cur_uri = if st.track is .Some(t) { t.uri.clone() } else { "" }
+    let cur_pos = if st.track is .Some(t) { t.position_ms } else { 0 }
+    if action == "next" {
+        if before.stopped {
+            return !cur_stopped
+        }
+        return cur_stopped || cur_uri != before.track_uri
+    }
+    if action == "prev" {
+        if before.stopped {
+            return !cur_stopped
+        }
+        return cur_stopped || cur_uri != before.track_uri || (before.pos_ms > 3000 && cur_pos < 2000)
+    }
+    if action == "toggle" {
+        return cur_stopped != before.stopped || st.paused != before.paused
+    }
+    true
+}
+
 test "history embed text" {
     let items: Vec<PlayHistoryItem> = [
         PlayHistoryItem { id: 1, guild_id: "g", source: "spotify", url: "spotify:track:abc", title: "Song [Live]", artist: "Artist", duration_ms: 90000, requested_by: "42", played_at_ns: 1700000000000000000 },
@@ -286,4 +394,21 @@ test "history embed text" {
     assert embed.description.contains("Artist")
     assert embed.description.contains("1:30")
     assert embed.footer.contains("Showing 1 song(s)")
+}
+
+test "idle timeout volume and invite helpers" {
+    assert effective_idle_leave_timeout_ns(true, 0, 999) == 0
+    assert effective_idle_leave_timeout_ns(true, 500, 999) == 500
+    assert effective_idle_leave_timeout_ns(false, 0, 90000000000) == 90000000000
+    assert effective_idle_leave_timeout_ns(false, 0, 0) == DEFAULT_IDLE_LEAVE_TIMEOUT_NS
+    assert effective_idle_check_interval_ns(250000000, 1000000000) == 250000000
+    assert effective_idle_check_interval_ns(0, 200000000) == MIN_IDLE_CHECK_INTERVAL_NS
+    let st = Status { connected: true, username: "", device_name: "", stopped: false, paused: false, buffering: false, volume: 32768, volume_steps: 65535, context_uri: "spotify:playlist:1", last_error: "", track: .Some(TrackInfo { uri: "spotify:track:1", name: "Song", artists: [], album: "", album_cover_url: "", position_ms: 1500, duration_ms: 200000 }) }
+    assert volume_percent_from_status(.Some(st.clone()), 80) == 50
+    let fields = extract_playback_fields(.Some(st.clone()), 80)
+    assert fields.was_playing && fields.track_uri == "spotify:track:1" && fields.volume == 50
+    assert invite_message_description("https://discord.com/oauth2/authorize?client_id=1", false).contains("Add Bot to Server")
+    assert invite_message_description("https://x", true).contains("GUILD_IDS")
+    let before = SpotifyControlSnapshot { valid: true, track_uri: "spotify:track:1", pos_ms: 4000, paused: false, stopped: false }
+    assert spotify_control_state_changed("prev", before, .Some(st))
 }
