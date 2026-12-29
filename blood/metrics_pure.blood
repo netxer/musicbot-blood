@@ -1,0 +1,101 @@
+namespace musicbot
+
+// Pure cgroup CPU parsers from `internal/metrics/cpu.go`.
+// Live cgroup file reads stay out of scope.
+
+pub struct CpuSample {
+    pub usage_usec: u64
+    pub throttled_usec: u64
+    pub sampled_at_ns: i64
+}
+
+pub struct CpuDelta {
+    pub cpu_pct: f64
+    pub throttled_ms: i64
+}
+
+priv fn unicode_fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if is_space_cp(d.c.to_u64()) {
+            i += d.len
+            continue
+        }
+        let start = i
+        while i < s.len() {
+            let dd = std.text.decode_char(s, i)
+            if is_space_cp(dd.c.to_u64()) {
+                break
+            }
+            i += dd.len
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+pub fn parse_cgroup_cpu_stat(content: str) -> Option<(u64, u64)> {
+    let usage_usec: u64 = 0
+    let throttled_usec: u64 = 0
+    let has_usage = false
+    for line in content.split("\n") {
+        let fields = unicode_fields(line)
+        if fields.len() != 2 {
+            continue
+        }
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(fields[1])?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let .Some(v) = parsed else { continue }
+        if fields[0] == "usage_usec" {
+            usage_usec = v
+            has_usage = true
+        } else if fields[0] == "throttled_usec" {
+            throttled_usec = v
+        }
+    }
+    if !has_usage {
+        return .None
+    }
+    .Some((usage_usec, throttled_usec))
+}
+
+pub fn compute_cpu_delta(prev: CpuSample, cur: CpuSample) -> Option<CpuDelta> {
+    if prev.sampled_at_ns == 0 || cur.sampled_at_ns <= prev.sampled_at_ns {
+        return .None
+    }
+    if cur.usage_usec < prev.usage_usec {
+        return .None
+    }
+    let wall_usec = (cur.sampled_at_ns - prev.sampled_at_ns).to_f64() / 1000.0
+    if wall_usec <= 0.0 {
+        return .None
+    }
+    let cpu_pct = ((cur.usage_usec - prev.usage_usec).to_f64() / wall_usec) * 100.0
+    let throttled_ms = if cur.throttled_usec >= prev.throttled_usec {
+        ((cur.throttled_usec - prev.throttled_usec) / 1000).to_i64()
+    } else {
+        0
+    }
+    .Some(CpuDelta { cpu_pct, throttled_ms })
+}
+
+test "parse cgroup cpu.stat" {
+    let sample = "usage_usec 19119809\nuser_usec 9760136\nsystem_usec 9359672\nnr_periods 10\nnr_throttled 2\nthrottled_usec 45000\nnr_bursts 0\nburst_usec 0\n"
+    let .Some(parsed) = parse_cgroup_cpu_stat(sample) else { assert false }
+    assert parsed.0 == 19119809 && parsed.1 == 45000
+    assert parse_cgroup_cpu_stat("user_usec 100\n") == .None
+}
+
+test "compute cpu delta" {
+    let prev = CpuSample { usage_usec: 1000000, throttled_usec: 10000, sampled_at_ns: 1000000000000 }
+    let cur = CpuSample { usage_usec: 1500000, throttled_usec: 25000, sampled_at_ns: 1002000000000 }
+    let .Some(delta) = compute_cpu_delta(prev, cur) else { assert false }
+    assert delta.cpu_pct > 24.999 && delta.cpu_pct < 25.001
+    assert delta.throttled_ms == 15
+    assert compute_cpu_delta(cur, prev) is .None
+    assert compute_cpu_delta(CpuSample { usage_usec: 0, throttled_usec: 0, sampled_at_ns: 0 }, cur) is .None
+}

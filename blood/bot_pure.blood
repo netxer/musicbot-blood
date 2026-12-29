@@ -396,6 +396,143 @@ test "history embed text" {
     assert embed.footer.contains("Showing 1 song(s)")
 }
 
+pub struct ExternalNowPlaying {
+    pub item: QueueItem
+    pub position_ms: i64
+    pub volume: i64
+    pub paused: bool
+}
+
+pub struct SessionSnapshot {
+    pub guild_id: str
+    pub channel_id: str
+    pub owner_user_id: str
+    pub audio_only: bool
+}
+
+pub fn is_duplicate_column_err(msg: str) -> bool {
+    std.text.lower(msg).contains("duplicate column name")
+}
+
+pub fn format_spotify_link_text(status: Option<LinkStatus>, unavailable: bool) -> str {
+    if unavailable {
+        return "Unavailable"
+    }
+    let .Some(st) = status else { return "Not linked (optional — run `/link` for Spotify)" }
+    if st.linked {
+        if !st.username.is_empty() {
+            return "Linked (`${st.username}`)"
+        }
+        return "Linked"
+    }
+    if st.pending {
+        return "Pairing in progress (run `/link`)"
+    }
+    "Not linked (optional — run `/link` for Spotify)"
+}
+
+pub fn build_saved_session(sess: SessionSnapshot, status: Option<Status>, default_volume: i64, audio_only_session: bool, ext: Option<ExternalNowPlaying>) -> SavedSession {
+    let fields = extract_playback_fields(status, default_volume)
+    let saved = SavedSession {
+        guild_id: sess.guild_id.clone(),
+        channel_id: sess.channel_id.clone(),
+        owner_user_id: sess.owner_user_id.clone(),
+        volume: fields.volume,
+        context_uri: fields.context_uri,
+        track_uri: fields.track_uri,
+        position_ms: fields.position_ms,
+        was_playing: fields.was_playing,
+        audio_only: sess.audio_only || audio_only_session,
+        ext_source: "",
+        ext_url: "",
+        ext_title: "",
+        ext_artist: "",
+        ext_duration_ms: 0,
+        ext_thumbnail_url: "",
+        ext_position_ms: 0,
+        ext_was_playing: false,
+        ext_paused: false,
+        updated_at_ns: 0,
+    }
+    if ext is .Some(e) {
+        saved.volume = e.volume
+        saved.ext_source = e.item.source.clone()
+        saved.ext_url = e.item.url.clone()
+        saved.ext_title = e.item.title.clone()
+        saved.ext_artist = e.item.artist.clone()
+        saved.ext_duration_ms = e.item.duration_ms
+        saved.ext_thumbnail_url = e.item.thumbnail_url.clone()
+        saved.ext_position_ms = e.position_ms
+        saved.ext_was_playing = !e.paused
+        saved.ext_paused = e.paused
+    }
+    saved
+}
+
+pub fn build_last_playback(sess: SessionSnapshot, status: Option<Status>, default_volume: i64, audio_only_session: bool, ext: Option<ExternalNowPlaying>, last_item: Option<QueueItem>, last_vol: i64) -> LastPlayback {
+    let fields = extract_playback_fields(status, default_volume)
+    let rec = LastPlayback {
+        guild_id: sess.guild_id.clone(),
+        owner_user_id: sess.owner_user_id.clone(),
+        volume: fields.volume,
+        audio_only: sess.audio_only || audio_only_session,
+        context_uri: fields.context_uri,
+        track_uri: fields.track_uri,
+        track_title: "",
+        track_artist: "",
+        position_ms: fields.position_ms,
+        ext_source: "",
+        ext_url: "",
+        ext_title: "",
+        ext_artist: "",
+        ext_duration_ms: 0,
+        ext_thumbnail_url: "",
+        ext_position_ms: 0,
+        left_at_ns: 0,
+        expires_at_ns: 0,
+    }
+    if status is .Some(st) {
+        if st.track is .Some(t) {
+            rec.track_title = t.name.clone()
+            rec.track_artist = std.text.join(t.artists, ", ")
+        }
+    }
+    if ext is .Some(e) {
+        rec.volume = e.volume
+        rec.context_uri = ""
+        rec.track_uri = ""
+        rec.track_title = ""
+        rec.track_artist = ""
+        rec.position_ms = 0
+        rec.ext_source = e.item.source.clone()
+        rec.ext_url = e.item.url.clone()
+        rec.ext_title = e.item.title.clone()
+        rec.ext_artist = e.item.artist.clone()
+        rec.ext_duration_ms = e.item.duration_ms
+        rec.ext_thumbnail_url = e.item.thumbnail_url.clone()
+        rec.ext_position_ms = e.position_ms
+    } else if !last_playback_has_track(rec) {
+        if last_item is .Some(item) {
+            rec.volume = last_vol
+            if item.source == "spotify" {
+                rec.track_uri = item.url.clone()
+                rec.track_title = item.title.clone()
+                rec.track_artist = item.artist.clone()
+                rec.position_ms = 0
+            } else {
+                rec.ext_source = item.source.clone()
+                rec.ext_url = item.url.clone()
+                rec.ext_title = item.title.clone()
+                rec.ext_artist = item.artist.clone()
+                rec.ext_duration_ms = item.duration_ms
+                rec.ext_thumbnail_url = item.thumbnail_url.clone()
+                rec.ext_position_ms = 0
+            }
+        }
+    }
+    rec
+}
+
 test "idle timeout volume and invite helpers" {
     assert effective_idle_leave_timeout_ns(true, 0, 999) == 0
     assert effective_idle_leave_timeout_ns(true, 500, 999) == 500
@@ -411,4 +548,18 @@ test "idle timeout volume and invite helpers" {
     assert invite_message_description("https://x", true).contains("GUILD_IDS")
     let before = SpotifyControlSnapshot { valid: true, track_uri: "spotify:track:1", pos_ms: 4000, paused: false, stopped: false }
     assert spotify_control_state_changed("prev", before, .Some(st))
+}
+
+test "saved session and last playback snapshots" {
+    let sess = SessionSnapshot { guild_id: "111", channel_id: "222", owner_user_id: "333", audio_only: false }
+    let saved = build_saved_session(sess, .None, 80, false, .None)
+    assert saved.guild_id == "111" && saved.channel_id == "222" && saved.owner_user_id == "333" && saved.volume == 80 && !saved.was_playing
+    let playing = Status { connected: true, username: "", device_name: "", stopped: false, paused: false, buffering: false, volume: 65, volume_steps: 100, context_uri: "spotify:playlist:abc", last_error: "", track: .Some(TrackInfo { uri: "spotify:track:xyz", name: "", artists: [], album: "", album_cover_url: "", position_ms: 12345, duration_ms: 0 }) }
+    let saved_playing = build_saved_session(sess, .Some(playing), 80, false, .None)
+    assert saved_playing.volume == 65 && saved_playing.context_uri == "spotify:playlist:abc" && saved_playing.track_uri == "spotify:track:xyz" && saved_playing.position_ms == 12345 && saved_playing.was_playing
+    let paused = Status { connected: true, username: "", device_name: "", stopped: false, paused: true, buffering: false, volume: 40, volume_steps: 100, context_uri: "spotify:playlist:abc", last_error: "", track: .Some(TrackInfo { uri: "spotify:track:xyz", name: "", artists: [], album: "", album_cover_url: "", position_ms: 22222, duration_ms: 0 }) }
+    let saved_paused = build_saved_session(sess, .Some(paused), 80, false, .None)
+    assert saved_paused.volume == 40 && saved_paused.position_ms == 22222 && !saved_paused.was_playing
+    assert is_duplicate_column_err("duplicate column name: foo")
+    assert format_spotify_link_text(.Some(LinkStatus { linked: true, username: "dj", pending: false }), false) == "Linked (`dj`)"
 }
