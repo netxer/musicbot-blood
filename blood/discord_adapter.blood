@@ -1,0 +1,319 @@
+namespace musicbot
+
+// Thin Bloodcord adapter for Task 10 (Discord gateway + DAVE voice),
+// wired strictly to the disgo/voice surface used in:
+//   - `internal/discordbot/bot.go`
+//   - `internal/discordbot/audio_sender.go`
+//
+// Package: `github.com/Logan9312/Bloodcord` pinned at `main` commit
+// `a5bea8ee29f574d620a787de29a3b9bedf7b6e51` (targets Blood `0.0.26`).
+// `Bloodcord` implements DAVE v1 + MLS 1.0 end-to-end encryption in pure
+// Blood (`voice/dave/`, `voice/mls/`, using `std.crypto` + `tls`) with no
+// `libdave` C/C++ dependency.
+//
+// Not exposed by Bloodcord (handled internally inside `bloodcord.voice.Live`):
+//   - Low-level DAVE handshake/session hooks (`voice.WithDaveSessionCreateFunc`,
+//     `conn.DAVE().Ready()`)
+//   - Raw UDP writer / OS socket buffer tuning (`conn.UDP().Write`,
+//     `voice.WithUDPConnDialer` / `voiceUDPSockControl`)
+//   - Explicit speaking-flag setter (`conn.SetSpeaking`)
+//   - Custom `voice.AudioSender` pacing hook (`voice.WithConnAudioSenderCreateFunc`);
+//     `Call.send` backpressures via an internal 5-frame channel.
+//   - Separate `GuildReady` vs `GuildJoin` dispatch events; Bloodcord exposes
+//     `Events.guild_create` for both initial guild load and subsequent joins.
+
+/// Opus comfort-silence frame matching `voice.SilenceAudioFrame` and
+/// Bloodcord's internal `SILENCE`.
+pub const DISCORD_OPUS_SILENCE: [u8; 3] = [0xf8, 0xff, 0xfe]
+
+/// Frame cadence from `internal/discordbot/audio_sender.go` (`opusFrameInterval`).
+pub const DISCORD_OPUS_FRAME_INTERVAL_MS: u64 = 20
+
+/// Trailing silence frames sent before stopping speaking (`silenceFramesToSend`).
+pub const DISCORD_TRAILING_SILENCE_FRAMES: u64 = 5
+
+/// Consecutive active-playback underrun ticks before falling back to idle
+/// silence (`maxActiveUnderrunTicks`, 3s at 20ms).
+pub const DISCORD_MAX_ACTIVE_UNDERRUN_TICKS: u64 = 150
+
+/// DAVE protocol version implemented by `bloodcord.voice` (`DAVE_VERSION`).
+pub const DISCORD_DAVE_PROTOCOL_VERSION: u16 = 1
+
+/// Gateway config matching `bot.go:191` (`IntentGuilds`, `IntentGuildVoiceStates`).
+pub fn discord_gateway_config() -> bloodcord.GatewayConfig {
+    bloodcord.GatewayConfig {
+        extra_intents: [.Guilds, .GuildVoiceStates],
+    }
+}
+
+/// Cache config matching `bot.go:194` (`FlagGuilds`, `FlagVoiceStates`,
+/// `FlagChannels`, `FlagMembers`). Guilds, channels, and roles are cached by
+/// default in `bloodcord.Cached`.
+pub fn discord_cache_options() -> bloodcord.CacheOptions {
+    bloodcord.CacheOptions {
+        members: true,
+        voice: true,
+    }
+}
+
+/// Construct a Bloodcord bot handle for the given token.
+pub fn discord_bot_create(token: str) -> bloodcord.Bot {
+    bloodcord.bot(token)
+}
+
+/// Wrap a raw snowflake as a `bloodcord.GuildId`.
+pub fn discord_guild_id(raw: u64) -> bloodcord.GuildId {
+    bloodcord.GuildId { value: raw }
+}
+
+/// Wrap a raw snowflake as a `bloodcord.ChannelId`.
+pub fn discord_channel_id(raw: u64) -> bloodcord.ChannelId {
+    bloodcord.ChannelId { value: raw }
+}
+
+/// Wrap a raw snowflake as a `bloodcord.UserId`.
+pub fn discord_user_id(raw: u64) -> bloodcord.UserId {
+    bloodcord.UserId { value: raw }
+}
+
+/// Connect to the Discord gateway, identify, maintain caches, run the
+/// pure-Blood DAVE voice manager, and dispatch events to `bloodcord.Handler`.
+///
+/// Mirrors `client.OpenGateway(ctx)` in `bot.go:225`.
+pub fn discord_connect_and_run(bot: bloodcord.Bot)
+    needs { bloodcord.Handler, bloodcord.Host }
+    fails { bloodcord.GatewayError } {
+    provide { bloodcord.Live(bot, discord_gateway_config()) } {
+        provide { bloodcord.Cached(discord_cache_options()) } {
+            provide { bloodcord.voice.Live } {
+                bloodcord.run()?
+            }
+        }
+    }
+}
+
+/// Return the slash command name if `data` is a chat-input (`Slash`)
+/// application command, mirroring `bot.go:598`
+/// (`e.Data.Type() != discord.ApplicationCommandTypeSlash`).
+pub fn discord_slash_command_name(data: bloodcord.InteractionData) -> Option<str> {
+    if data is .ApplicationCommand(cmd) && cmd.type == .Chat {
+        return .Some(cmd.name.clone())
+    }
+    .None
+}
+
+/// Return the component `custom_id` if `data` is a message component
+/// interaction, mirroring `onComponentInteraction` in `bot.go:211`.
+pub fn discord_component_custom_id(data: bloodcord.InteractionData) -> Option<str> {
+    if data is .MessageComponent(comp) {
+        return .Some(comp.custom_id.clone())
+    }
+    .None
+}
+
+/// Return the voice/stage channel bitrate in bps if `ch` is a guild audio
+/// channel with a positive bitrate, mirroring `bot.go:3585`
+/// (`discord.GuildAudioChannel`).
+pub fn discord_audio_channel_bitrate(ch: bloodcord.Channel) -> Option<i64> {
+    let is_audio = ch.type == .GuildVoice || ch.type == .GuildStageVoice
+    if !is_audio {
+        return .None
+    }
+    if ch.bitrate is .Some(bps) && bps > 0 {
+        return .Some(bps)
+    }
+    .None
+}
+
+/// True when `vs` indicates the bot itself left voice (`ChannelID == nil`),
+/// mirroring `bot.go:2368-2369`.
+pub fn discord_is_self_disconnect(vs: bloodcord.VoiceState, self_id: u64) -> bool {
+    vs.user_id.value == self_id && vs.channel_id is .None
+}
+
+/// Return the new channel ID when `vs` indicates the bot itself moved to a
+/// voice channel, mirroring `bot.go:2368,2388`.
+pub fn discord_self_moved_channel(vs: bloodcord.VoiceState, self_id: u64) -> Option<u64> {
+    if vs.user_id.value != self_id {
+        return .None
+    }
+    if vs.channel_id is .Some(ch) {
+        return .Some(ch.value)
+    }
+    .None
+}
+
+/// Return the bot's own cached user ID, mirroring `selfBotID()`.
+pub fn discord_self_user_id() -> Option<u64> needs { bloodcord.Cache } {
+    if bloodcord.Cache.me() is .Some(me) {
+        return .Some(me.id.value)
+    }
+    .None
+}
+
+/// Return the number of cached guilds, mirroring `b.client.Caches.GuildsLen()`.
+pub fn discord_guild_count() -> u64 needs { bloodcord.Cache } {
+    bloodcord.Cache.guild_count()
+}
+
+/// Return the cached voice channel ID for a user in a guild, mirroring
+/// `b.client.Caches.VoiceState(guildID, userID)` in `bot.go:849,1098`.
+pub fn discord_user_voice_channel(guild_id: u64, user_id: u64) -> Option<u64>
+    needs { bloodcord.Cache } {
+    if bloodcord.Cache.voice_state(discord_guild_id(guild_id), discord_user_id(user_id)) is .Some(vs) {
+        if vs.channel_id is .Some(ch) {
+            return .Some(ch.value)
+        }
+    }
+    .None
+}
+
+/// Return the count of cached voice states in a guild, mirroring iteration of
+/// `b.client.Caches.VoiceStates(guildID)` in `bot.go:3342`.
+pub fn discord_voice_state_count(guild_id: u64) -> u64 needs { bloodcord.Cache } {
+    bloodcord.Cache.voice_states(discord_guild_id(guild_id)).len()
+}
+
+/// Join a voice channel with `self_mute: false, self_deaf: true`, mirroring
+/// `conn.Open(ctx, channelID, false, true)` in `bot.go:829`.
+/// DAVE v1 E2EE negotiation happens automatically inside `bloodcord.voice.Live`.
+pub fn discord_join_voice(guild_id: u64, channel_id: u64) -> bloodcord.voice.Call
+    needs { bloodcord.voice.Voice }
+    fails { bloodcord.voice.VoiceError } {
+    bloodcord.voice.join(
+        discord_guild_id(guild_id),
+        discord_channel_id(channel_id),
+        bloodcord.voice.JoinOptions { self_mute: false, self_deaf: true },
+    )?
+}
+
+/// Leave a voice channel and release the call handle, mirroring `conn.Close(ctx)`.
+pub fn discord_leave_voice(move call: bloodcord.voice.Call) {
+    call.leave()
+}
+
+/// Send one Opus frame over the DAVE-encrypted voice call, mirroring
+/// `conn.UDP().Write(frame)` in `audio_sender.go:57`.
+pub fn discord_send_opus(call: bloodcord.voice.Call, frame: [u8])
+    fails { bloodcord.voice.VoiceError } {
+    call.send(frame)?
+}
+
+/// Send one Opus comfort-silence frame, mirroring
+/// `writeOpus(voice.SilenceAudioFrame)` in `audio_sender.go:246,315`.
+pub fn discord_send_silence(call: bloodcord.voice.Call)
+    fails { bloodcord.voice.VoiceError } {
+    call.send(DISCORD_OPUS_SILENCE[..])?
+}
+
+priv fn sample_voice_state(user_id: u64, channel_id: Option<u64>) -> bloodcord.VoiceState {
+    bloodcord.VoiceState {
+        channel_id: channel_id.map { move id => discord_channel_id(id) },
+        deaf: false,
+        guild_id: .Some(discord_guild_id(10)),
+        mute: false,
+        request_to_speak_timestamp: .None,
+        suppress: false,
+        self_stream: .None,
+        self_deaf: true,
+        self_mute: false,
+        self_video: false,
+        session_id: "sess",
+        user_id: discord_user_id(user_id),
+    }
+}
+
+test "gateway and cache config match Go bot intents and flags" {
+    let gw = discord_gateway_config()
+    assert gw.extra_intents.len() == 2
+    assert gw.extra_intents[0] == .Guilds
+    assert gw.extra_intents[1] == .GuildVoiceStates
+
+    let cache = discord_cache_options()
+    assert cache.members
+    assert cache.voice
+
+    assert DISCORD_OPUS_SILENCE[0] == 0xf8
+    assert DISCORD_OPUS_SILENCE[1] == 0xff
+    assert DISCORD_OPUS_SILENCE[2] == 0xfe
+    assert DISCORD_OPUS_FRAME_INTERVAL_MS == 20
+    assert DISCORD_TRAILING_SILENCE_FRAMES == 5
+    assert DISCORD_MAX_ACTIVE_UNDERRUN_TICKS == 150
+    assert DISCORD_DAVE_PROTOCOL_VERSION == 1
+}
+
+test "snowflake id wrappers preserve raw values" {
+    assert discord_guild_id(123).value == 123
+    assert discord_channel_id(456).value == 456
+    assert discord_user_id(789).value == 789
+}
+
+test "interaction classifiers isolate slash commands and components" {
+    let slash = bloodcord.InteractionData.ApplicationCommand(bloodcord.ApplicationCommandData {
+        id: bloodcord.ApplicationCommandId { value: 1 },
+        name: "join",
+        type: .Chat,
+    })
+    let user_cmd = bloodcord.InteractionData.ApplicationCommand(bloodcord.ApplicationCommandData {
+        id: bloodcord.ApplicationCommandId { value: 2 },
+        name: "profile",
+        type: .User,
+    })
+    let comp = bloodcord.InteractionData.MessageComponent(bloodcord.MessageComponentData {
+        custom_id: "btn_pause",
+        component_type: .Button,
+    })
+    assert discord_slash_command_name(slash) == .Some("join")
+    assert discord_slash_command_name(user_cmd) is .None
+    assert discord_slash_command_name(comp) is .None
+    assert discord_component_custom_id(comp) == .Some("btn_pause")
+    assert discord_component_custom_id(slash) is .None
+}
+
+test "audio channel bitrate filters non-audio and non-positive values" {
+    let voice_ch = bloodcord.Channel {
+        id: discord_channel_id(10),
+        type: .GuildVoice,
+        bitrate: .Some(96000),
+    }
+    let stage_ch = bloodcord.Channel {
+        id: discord_channel_id(11),
+        type: .GuildStageVoice,
+        bitrate: .Some(64000),
+    }
+    let zero_ch = bloodcord.Channel {
+        id: discord_channel_id(12),
+        type: .GuildVoice,
+        bitrate: .Some(0),
+    }
+    let text_ch = bloodcord.Channel {
+        id: discord_channel_id(13),
+        type: .GuildText,
+        bitrate: .Some(64000),
+    }
+    assert discord_audio_channel_bitrate(voice_ch) == .Some(96000)
+    assert discord_audio_channel_bitrate(stage_ch) == .Some(64000)
+    assert discord_audio_channel_bitrate(zero_ch) is .None
+    assert discord_audio_channel_bitrate(text_ch) is .None
+}
+
+test "voice state self disconnect and move detection" {
+    let self_id: u64 = 99
+    let left = sample_voice_state(self_id, .None)
+    let moved = sample_voice_state(self_id, .Some(777))
+    let other_left = sample_voice_state(42, .None)
+    let other_moved = sample_voice_state(42, .Some(777))
+
+    assert discord_is_self_disconnect(left, self_id)
+    assert !discord_is_self_disconnect(moved, self_id)
+    assert !discord_is_self_disconnect(other_left, self_id)
+
+    assert discord_self_moved_channel(moved, self_id) == .Some(777)
+    assert discord_self_moved_channel(left, self_id) is .None
+    assert discord_self_moved_channel(other_moved, self_id) is .None
+}
+
+test "bloodcord voice entry point links and rejects non-ogg input offline" {
+    let res = try bloodcord.voice.opus_frames(b"not-ogg")
+    assert res == .Err(.NotOpus)
+}

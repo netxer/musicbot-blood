@@ -5,6 +5,17 @@ Package {
     deps: [
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep {
+            name: "bloodcord"
+            source: .Git { url: "https://github.com/Logan9312/Bloodcord", rev: "a5bea8ee29f574d620a787de29a3b9bedf7b6e51" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
     ]
-    grants: [Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["bloodcord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["bloodcord", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["bloodcord", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["bloodcord", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }
