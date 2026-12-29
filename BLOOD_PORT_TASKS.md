@@ -19,14 +19,16 @@ yet — they are listed last as blocked decisions, not silently dropped.
 
 - [x] 3. Resampler — `blood/resampler.blood`
       (port of `internal/audio/resampler.go`)
+- [x] 4. ffmpeg / yt-dlp arg builders + `calc_position_ms` — `blood/player_common.blood`
+      (port of `internal/media/player_common.go`)
+- [x] 5. Input classification + YouTube ID extraction / playlist detection — `blood/resolve.blood`
+      (pure helpers from `internal/media/resolve.go` / `youtube_resolve.go`)
 
 ## Next (only one active)
 
-- [ ] 4. ffmpeg / yt-dlp arg builders + `calc_position_ms` — `internal/media/player_common.go`
+- [ ] 6. YouTube metadata cleaning — `internal/media/youtube_resolve.go` (`clean_youtube_metadata` and helpers)
 
 ## Queued (do not start early)
-- [ ] 5. Input classification + YouTube ID extraction / playlist detection — `internal/media/resolve.go` (pure helpers only)
-- [ ] 6. YouTube metadata cleaning — `internal/media/youtube_resolve.go` (`clean_youtube_metadata` and helpers)
 - [ ] 7. Config loading — `internal/config/config.go` (env, snowflake lists, redirect-URI validation, durations)
 - [ ] 8. Spotify pure data + OAuth URL building — `internal/spotify/{types, oauth, user_store}.go` (data types, `validate_user_id`, `authorize_url`, token-expiry defaults; HTTP/token refresh stays until a Blood HTTP binding is chosen)
 - [ ] 9. Queue / session state — `internal/state/store.go`, `internal/discordbot/{queue_controller, sessions}.go` (needs a storage decision: Blood `sql` package vs keeping SQLite in a Go shim)
