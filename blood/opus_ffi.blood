@@ -1,0 +1,73 @@
+namespace musicbot
+
+// Host probe: opus.dll exists under Moonlight, but opus.h and opus.lib are
+// absent. Blood requires each imported C symbol in package.blood's ffi list;
+// that existing manifest is outside this task's allowed files. Intended ABI:
+// opus_encoder_create(i32, i32, i32, i32*) -> OpusEncoder*
+// opus_encode(OpusEncoder*, i16*, i32, u8*, i32) -> i32
+// opus_encode_float(OpusEncoder*, f32*, i32, u8*, i32) -> i32
+// opus_encoder_destroy(OpusEncoder*) -> void
+// None of these calls is linked or runtime-verified by this slice.
+
+pub const OPUS_SAMPLE_RATE: i64 = 48000
+pub const OPUS_CHANNELS: i64 = 2
+
+/// Return the supported Opus frame duration in milliseconds for a 48 kHz frame.
+pub fn opus_frame_duration_ms(frame_samples: i64) -> Option<f64> {
+    if frame_samples == 120 { return .Some(2.5) }
+    if frame_samples == 240 { return .Some(5.0) }
+    if frame_samples == 480 { return .Some(10.0) }
+    if frame_samples == 960 { return .Some(20.0) }
+    if frame_samples == 1920 { return .Some(40.0) }
+    if frame_samples == 2880 { return .Some(60.0) }
+    .None
+}
+
+/// Resolve an existing named quality preset to the bitrate configured on Opus.
+pub fn opus_bitrate_for_preset(key: str) -> Option<i64> {
+    let .Some(preset) = parse_quality_preset(key) else { return .None }
+    .Some(preset.bitrate)
+}
+
+/// Validate interleaved stereo PCM and an output buffer before opus_encode.
+pub fn opus_encode_args_valid(pcm_samples: i64, output_capacity: i64, channels: i64) -> bool {
+    if pcm_samples <= 0 || output_capacity <= 0 || (channels != 1 && channels != 2) {
+        return false
+    }
+    if pcm_samples % channels != 0 {
+        return false
+    }
+    opus_frame_duration_ms(pcm_samples / channels).is_some()
+}
+
+test "opus frame duration validation" {
+    assert opus_frame_duration_ms(120) == .Some(2.5)
+    assert opus_frame_duration_ms(240) == .Some(5.0)
+    assert opus_frame_duration_ms(480) == .Some(10.0)
+    assert opus_frame_duration_ms(960) == .Some(20.0)
+    assert opus_frame_duration_ms(1920) == .Some(40.0)
+    assert opus_frame_duration_ms(2880) == .Some(60.0)
+    assert opus_frame_duration_ms(121) == .None
+    assert opus_frame_duration_ms(0) == .None
+}
+
+test "opus bitrate preset mapping" {
+    assert opus_bitrate_for_preset("max") == .Some(510000)
+    assert opus_bitrate_for_preset("ultra") == .Some(384000)
+    assert opus_bitrate_for_preset("very_high") == .Some(256000)
+    assert opus_bitrate_for_preset("high") == .Some(128000)
+    assert opus_bitrate_for_preset("standard") == .Some(96000)
+    assert opus_bitrate_for_preset("low") == .Some(64000)
+    assert opus_bitrate_for_preset("unknown") == .None
+}
+
+test "opus encode argument validation" {
+    assert opus_encode_args_valid(1920, 4000, 2)
+    assert opus_encode_args_valid(240, 1, 2)
+    assert !opus_encode_args_valid(0, 4000, 2)
+    assert !opus_encode_args_valid(1920, 0, 2)
+    assert !opus_encode_args_valid(1919, 4000, 2)
+    assert !opus_encode_args_valid(100, 4000, 2)
+    assert !opus_encode_args_valid(1920, 4000, 0)
+    assert !opus_encode_args_valid(1920, 4000, 3)
+}

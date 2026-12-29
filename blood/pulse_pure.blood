@@ -1,0 +1,73 @@
+namespace musicbot
+
+// Pure buffering and accounting decisions from internal/audio/pipeline.go.
+// The pa_simple calls are declared separately and are blocked on Linux here.
+@derive(Copy)
+pub struct PulseQueueDepthStats {
+    pub min_depth: i64
+    pub max_depth: i64
+    pub observed: bool
+}
+
+@derive(Copy)
+pub struct PulseUnderrunDelta {
+    pub underruns: i64
+    pub rebuffers: i64
+}
+
+/// Decide whether the queue can leave prebuffering by depth or timeout.
+pub fn pulse_prebuffer_ready(queue_depth: i64, target_depth: i64, elapsed_ms: i64, max_wait_ms: i64) -> bool {
+    if target_depth <= 0 { return true }
+    queue_depth >= target_depth || elapsed_ms >= max_wait_ms
+}
+
+/// Record one active queue depth in cumulative interval min/max metrics.
+pub fn pulse_record_queue_depth(stats: PulseQueueDepthStats, depth: i64) -> PulseQueueDepthStats {
+    if !stats.observed {
+        return PulseQueueDepthStats { min_depth: depth, max_depth: depth, observed: true }
+    }
+    PulseQueueDepthStats {
+        min_depth: if depth < stats.min_depth { depth } else { stats.min_depth },
+        max_depth: if depth > stats.max_depth { depth } else { stats.max_depth },
+        observed: true,
+    }
+}
+
+/// Count an underrun only for active playback outside prebuffering.
+priv fn pulse_underrun_accounting(stream_active: bool, prebuffering: bool, rebuffer_target: i64) -> PulseUnderrunDelta {
+    if !stream_active || prebuffering {
+        return PulseUnderrunDelta { underruns: 0, rebuffers: 0 }
+    }
+    PulseUnderrunDelta {
+        underruns: 1,
+        rebuffers: if rebuffer_target > 0 { 1 } else { 0 },
+    }
+}
+
+test "pulse prebuffer depth and timeout decisions" {
+    assert pulse_prebuffer_ready(50, 50, 0, 1200)
+    assert !pulse_prebuffer_ready(49, 50, 1199, 1200)
+    assert pulse_prebuffer_ready(49, 50, 1200, 1200)
+    assert pulse_prebuffer_ready(0, 0, 0, 1200)
+}
+
+test "pulse queue depth metrics" {
+    let empty = PulseQueueDepthStats { min_depth: 0, max_depth: 0, observed: false }
+    let one = pulse_record_queue_depth(empty, 8)
+    assert one.observed && one.min_depth == 8 && one.max_depth == 8
+    let two = pulse_record_queue_depth(one, 3)
+    assert two.min_depth == 3 && two.max_depth == 8
+    let three = pulse_record_queue_depth(two, 12)
+    assert three.min_depth == 3 && three.max_depth == 12
+}
+
+test "pulse underrun and rebuffer accounting" {
+    let active = pulse_underrun_accounting(true, false, 25)
+    assert active.underruns == 1 && active.rebuffers == 1
+    let no_rebuffer = pulse_underrun_accounting(true, false, 0)
+    assert no_rebuffer.underruns == 1 && no_rebuffer.rebuffers == 0
+    let buffering = pulse_underrun_accounting(true, true, 25)
+    assert buffering.underruns == 0 && buffering.rebuffers == 0
+    let idle = pulse_underrun_accounting(false, false, 25)
+    assert idle.underruns == 0 && idle.rebuffers == 0
+}

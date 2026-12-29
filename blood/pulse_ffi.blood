@@ -1,0 +1,17 @@
+namespace musicbot
+
+// PulseAudio's simple API is Linux-only in this project. pulse/simple.h and
+// libpulse-simple are absent on this Windows host. Blood also requires
+// package.blood ffi symbols before it can import these C calls; the existing
+// manifest is outside this task's allowed files. Intended calls are
+// pa_simple_new(..., pa_sample_spec*, ..., int*) -> pa_simple*
+// pa_simple_write(pa_simple*, void*, size_t, int*) -> int
+// pa_simple_free(pa_simple*) -> void
+// No PulseAudio call is linked or verified by this slice.
+@repr(C) @derive(Copy)
+pub struct PulseSampleSpec {
+    pub format: i32
+    pub rate: u32
+    pub channels: u8
+}
+
