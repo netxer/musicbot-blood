@@ -59,6 +59,10 @@ pub fn join_need_voice_message() -> str {
     "Join a voice channel first, then run `/join`."
 }
 
+pub fn rejoin_need_voice_message() -> str {
+    "Join a voice channel first, then run `/rejoin`."
+}
+
 pub fn join_not_linked_message() -> str {
     "You haven't linked Spotify yet. Run `/link` first to connect your Spotify Premium account."
 }
@@ -95,5 +99,6 @@ test "status field and remaining join reply helpers" {
     assert q.value.contains("3 song(s)")
     assert status_quality_field(510000, 96000).value.contains("channel cap 96 kbps")
     assert moved_channel_message("9") == "Moved to <#9>."
-    assert join_need_voice_message().contains("/join")
+    assert join_need_voice_message() == "Join a voice channel first, then run `/join`."
+    assert rejoin_need_voice_message() == "Join a voice channel first, then run `/rejoin`."
 }
