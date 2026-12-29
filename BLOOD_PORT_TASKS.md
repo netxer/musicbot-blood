@@ -44,12 +44,20 @@ yet — they are listed last as blocked decisions, not silently dropped.
       (pure frame/bitrate validation and Pulse buffering/underrun helpers.
       C FFI is documented but unlinked: this Windows host has no `opus.h`
       / PulseAudio headers)
+- [x] Discord control pure helpers — `blood/controls_pure.blood`
+      (seek parse, control button IDs, status/last-playback formatting)
+- [x] Spotify Web API pure helpers — `blood/spotify_webapi_pure.blood`
+      (track/episode URI parse, search ranking, API error mapping)
 
 ## Remaining
 
-- [ ] 12. Chrome / Widevine Web Playback SDK — `internal/spotify/manager.go` WS player (headless Chrome + Xvfb)
+- [ ] 12. Chrome / Widevine Web Playback SDK — `internal/spotify/manager.go` WS player (headless Chrome + Xvfb).
+      Pure helpers landed in `blood/chrome_player.blood` (Chrome flags,
+      env overrides, WS JSON decode, script-safe player-page config).
+      Chrome spawn, Xvfb/`DISPLAY`, Pulse sink wiring, and Widevine
+      runtime are still unported.
 - [ ] 13. Remove Go, switch Dockerfile/CI to Blood build (only after remaining Go call sites are ported or explicitly accepted as permanent Go shims)
 
-Not yet on this list, still Go-only: `cmd/musicbot`, Discord controls /
-queue controller / bot command wiring, Spotify Web API + OAuth HTTP,
-media player process I/O, and the Chrome manager runtime.
+Not yet on this list, still Go-only: `cmd/musicbot`, Discord bot /
+queue controller wiring, Spotify Web API + OAuth HTTP, media player
+process I/O, and the Chrome manager runtime.
