@@ -68,7 +68,12 @@ priv fn first_non_empty(values: Vec<str>) -> str {
 
 priv fn is_http_url(raw: str) -> bool {
     let s = trim_unicode(raw)
-    std.text.lower(s).starts_with("http://") || std.text.lower(s).starts_with("https://")
+    let .Some(parts) = parse_url_parts(s) else { return false }
+    if parts.host.is_empty() {
+        return false
+    }
+    let scheme = std.text.lower(parts.scheme)
+    scheme == "http" || scheme == "https"
 }
 
 pub fn pick_thumbnail(primary: str, thumbs: Vec<(str, i64, i64)>) -> str {
@@ -281,6 +286,8 @@ test "parse ytdlp playlist skips unavailable and builds watch urls" {
     assert tracks.len() == 2
     assert tracks[0].url == "https://www.youtube.com/watch?v=vid1" && tracks[0].title == "Keep"
     assert tracks[1].source == .SoundCloud
+    let hostless = parse_ytdlp_playlist("{\"extractor_key\":\"Youtube\",\"entries\":[{\"title\":\"Keep\",\"id\":\"vid2\",\"webpage_url\":\"https://\"}]}", .Some(.YouTube), 10)?
+    assert hostless.len() == 1 && hostless[0].url == "https://www.youtube.com/watch?v=vid2"
 }
 
 test "thumbnail and source helpers" {
