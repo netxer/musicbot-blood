@@ -1,0 +1,555 @@
+namespace musicbot
+
+// Port of the pure helpers from `internal/media/resolve.go` and
+// `internal/media/youtube_resolve.go` (YouTube ID extraction only).
+// The Resolver, yt-dlp execution, HTTP fetching, and metadata cleaning
+// are not ported yet. Blood std has no URL parser, so a small priv
+// scheme/host/path/query parser and percent-decoding query helper live
+// in this file.
+
+@derive(Copy, Eq)
+pub enum Source {
+    Spotify
+    YouTube
+    SoundCloud
+    Search
+}
+
+pub fn Source.label(s: Source) -> str {
+    match s {
+        .Spotify => "Spotify"
+        .YouTube => "YouTube"
+        .SoundCloud => "SoundCloud"
+        .Search => "Search"
+    }
+}
+
+@derive(Show)
+pub enum ClassifyError {
+    Empty
+    UnsupportedScheme { scheme: str }
+    UnsupportedHost { host: str }
+}
+
+@derive(Eq)
+pub struct ClassifyResult {
+    pub source: Source
+    pub normalized: str
+    pub is_search: bool
+}
+
+priv struct UrlParts {
+    scheme: str
+    host: str
+    path: str
+    query: str
+}
+
+/// Classify raw input as a Spotify, YouTube, or SoundCloud link, or a
+/// plain-text search query. A `spotify:` prefix (any case) wins first;
+/// otherwise a URL counts only in `scheme://host` form with an
+/// http(s) scheme and a known host. Anything else that is not a URL
+/// is a search query.
+pub fn classify_input(raw: str) -> ClassifyResult fails { ClassifyError } {
+    let cleaned = trim_angle_brackets(raw.trim())
+    if cleaned.is_empty() {
+        fail .Empty
+    }
+    if std.text.ascii_lower_str(cleaned).starts_with("spotify:") {
+        return ClassifyResult { source: .Spotify, normalized: cleaned, is_search: false }
+    }
+    if parse_url_parts(cleaned) is .Some(parts) {
+        let scheme = std.text.ascii_lower_str(parts.scheme)
+        if scheme != "http" && scheme != "https" {
+            fail .UnsupportedScheme { scheme: parts.scheme }
+        }
+        let host = std.text.ascii_lower_str(parts.host)
+        if is_spotify_host(host) {
+            return ClassifyResult { source: .Spotify, normalized: cleaned, is_search: false }
+        }
+        if is_soundcloud_host(host) {
+            return ClassifyResult { source: .SoundCloud, normalized: cleaned, is_search: false }
+        }
+        if is_youtube_host(host) {
+            return ClassifyResult { source: .YouTube, normalized: cleaned, is_search: false }
+        }
+        fail .UnsupportedHost { host }
+    }
+    ClassifyResult { source: .Search, normalized: cleaned, is_search: true }
+}
+
+/// Whether raw is a YouTube playlist URL (`/playlist?list=...` or
+/// `/watch` with `list=` and no `v`) or a SoundCloud set URL
+/// (`/sets/<slug>`). A SoundCloud track played in a set (`?in=...`)
+/// does not count.
+pub fn is_playlist_url(raw: str) -> bool {
+    let cleaned = trim_angle_brackets(raw.trim())
+    if cleaned.is_empty() {
+        return false
+    }
+    if parse_url_parts(cleaned) is .Some(parts) {
+        let scheme = std.text.ascii_lower_str(parts.scheme)
+        if scheme != "http" && scheme != "https" {
+            return false
+        }
+        let host = std.text.ascii_lower_str(parts.host)
+        let lower_path = std.text.ascii_lower_str(parts.path)
+        let trimmed_path = trim_trailing_slashes(lower_path)
+        if is_youtube_host(host) {
+            let list_id = query_param(parts.query, "list").trim()
+            if list_id.is_empty() {
+                return false
+            }
+            if trimmed_path == "/playlist" {
+                return true
+            }
+            if (trimmed_path.is_empty() || trimmed_path == "/watch") && query_param(parts.query, "v").trim().is_empty() {
+                return true
+            }
+            return false
+        }
+        if is_soundcloud_host(host) {
+            if find_substr(lower_path, "/sets/") is .Some(idx) {
+                return !trim_slashes(lower_path[idx + 6..lower_path.len()]).is_empty()
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// Whether raw is a YouTube video or playlist URL.
+pub fn is_youtube_url(raw: str) -> bool {
+    let cleaned = trim_angle_brackets(raw.trim())
+    if cleaned.is_empty() {
+        return false
+    }
+    if extract_youtube_video_id(cleaned).is_some() {
+        return true
+    }
+    if parse_url_parts(cleaned) is .Some(parts) {
+        return is_youtube_host(std.text.ascii_lower_str(parts.host))
+    }
+    false
+}
+
+/// Extract the video ID (6-32 chars of `[A-Za-z0-9_-]`) from a YouTube
+/// `watch?v=`, `youtu.be/<id>`, or `/shorts|live|embed|v/<id>` URL.
+pub fn extract_youtube_video_id(raw: str) -> Option<str> {
+    let cleaned = trim_angle_brackets(raw.trim())
+    if cleaned.is_empty() {
+        return .None
+    }
+    if parse_url_parts(cleaned) is .Some(parts) {
+        let host = std.text.ascii_lower_str(parts.host)
+        if !is_youtube_host(host) {
+            return .None
+        }
+        if host == "youtu.be" {
+            let id = first_segment(trim_slashes(parts.path)).clone()
+            if is_valid_youtube_id(id) {
+                return .Some(id)
+            }
+            return .None
+        }
+        let v = query_param(parts.query, "v").trim()
+        if is_valid_youtube_id(v) {
+            return .Some(v)
+        }
+        let trimmed_path = trim_slashes(parts.path).clone()
+        if !trimmed_path.is_empty() {
+            let segments = trimmed_path.split("/")
+            if segments.len() >= 2 {
+                let first = std.text.ascii_lower_str(segments[0])
+                if first == "shorts" || first == "live" || first == "embed" || first == "v" {
+                    if is_valid_youtube_id(segments[1]) {
+                        return .Some(segments[1].clone())
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Extract the `list` parameter from any YouTube URL that carries a
+/// non-empty one. As in Go, the path is not restricted.
+pub fn extract_youtube_playlist_id(raw: str) -> Option<str> {
+    let cleaned = trim_angle_brackets(raw.trim())
+    if cleaned.is_empty() {
+        return .None
+    }
+    if parse_url_parts(cleaned) is .Some(parts) {
+        if !is_youtube_host(std.text.ascii_lower_str(parts.host)) {
+            return .None
+        }
+        let list_id = query_param(parts.query, "list").trim()
+        if !list_id.is_empty() {
+            return .Some(list_id)
+        }
+    }
+    .None
+}
+
+/// The canonical watch URL for a video ID (query-escaped, as Go's
+/// `url.QueryEscape` does).
+pub fn canonical_youtube_url(video_id: str) -> str {
+    let out = "https://www.youtube.com/watch?v="
+    out.push(query_escape(video_id.trim()))
+    out
+}
+
+priv fn is_spotify_host(host: str) -> bool {
+    host == "open.spotify.com" || host == "play.spotify.com" || host == "spotify.link" || host == "spoti.fi"
+}
+
+priv fn is_youtube_host(host: str) -> bool {
+    host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be"
+}
+
+priv fn is_soundcloud_host(host: str) -> bool {
+    host == "soundcloud.com" || host.ends_with(".soundcloud.com")
+}
+
+priv fn is_valid_youtube_id(id: str) -> bool {
+    if id.len() < 6 || id.len() > 32 {
+        return false
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 95) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_angle_brackets(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == 60 && s.byte(s.len() - 1) == 62 {
+        return s[1..s.len() - 1].trim().clone()
+    }
+    s.clone()
+}
+
+// A URL counts only in `scheme://host` form: scheme and host must be
+// non-empty. Path and query are kept raw (undecoded), as Go's
+// `url.Parse` keeps `u.Path` decoded only for the pieces callers
+// inspect here; IDs are charset-checked, so decoding them would
+// only matter for percent-encoded forms, which callers reject or
+// decode via `query_param` instead.
+priv fn parse_url_parts(raw: str) -> Option<UrlParts> {
+    let .Some(sep) = find_substr(raw, "://") else { return .None }
+    let scheme = raw[0..sep].clone()
+    if scheme.is_empty() {
+        return .None
+    }
+    let rest_start = sep + 3
+    let authority_end = first_delim_index(raw, rest_start) ?? raw.len()
+    let authority = raw[rest_start..authority_end].clone()
+    if authority.is_empty() {
+        return .None
+    }
+    let host = hostname_of(authority)
+    if host.is_empty() {
+        return .None
+    }
+    let path = ""
+    let query = ""
+    if authority_end < raw.len() && raw.byte(authority_end) == 47 {
+        let pq_end = first_query_or_frag_index(raw, authority_end) ?? raw.len()
+        path = raw[authority_end..pq_end].clone()
+        if pq_end < raw.len() && raw.byte(pq_end) == 63 {
+            let q_end = first_query_or_frag_index(raw, pq_end + 1) ?? raw.len()
+            query = raw[pq_end + 1..q_end].clone()
+        }
+    } else if authority_end < raw.len() && raw.byte(authority_end) == 63 {
+        let q_end = first_query_or_frag_index(raw, authority_end + 1) ?? raw.len()
+        query = raw[authority_end + 1..q_end].clone()
+    }
+    .Some(UrlParts { scheme, host, path, query })
+}
+
+priv fn hostname_of(authority: str) -> str {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < authority.len() {
+        if authority.byte(i) == 64 {
+            start = i + 1
+        }
+        i += 1
+    }
+    let host_part = authority[start..authority.len()]
+    if host_part.starts_with("[") {
+        let .Some(end) = find_substr(host_part, "]") else { return host_part.clone() }
+        return host_part[1..end].clone()
+    }
+    if find_substr(host_part, ":") is .Some(colon) {
+        return host_part[0..colon].clone()
+    }
+    host_part.clone()
+}
+
+priv fn find_substr(s: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > s.len() {
+        return .None
+    }
+    let idx: u64 = 0
+    while idx + needle.len() <= s.len() {
+        if s.matches_at(idx, needle) {
+            return .Some(idx)
+        }
+        idx += 1
+    }
+    .None
+}
+
+priv fn first_query_or_frag_index(s: str, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 63 || b == 35 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn first_delim_index(s: str, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn first_segment(s: str) -> str {
+    if find_substr(s, "/") is .Some(idx) {
+        return s[0..idx]
+    }
+    s.clone()
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == 47 {
+        start += 1
+    }
+    let end: u64 = s.len()
+    while end > start && s.byte(end - 1) == 47 {
+        end -= 1
+    }
+    s[start..end]
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == 47 {
+        end -= 1
+    }
+    s[0..end]
+}
+
+priv fn query_param(query: str, key: str) -> str {
+    for pair in query.split("&") {
+        if pair.is_empty() {
+            continue
+        }
+        let eq = find_substr(pair, "=") ?? pair.len()
+        let k = pair[0..eq]
+        let v = if eq < pair.len() { pair[eq + 1..pair.len()] } else { "" }
+        if percent_decode(k) == key {
+            return percent_decode(v)
+        }
+    }
+    ""
+}
+
+priv fn percent_decode(s: str) -> str {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 43 {
+            bytes.push(32)
+            i += 1
+        } else if b == 37 && i + 2 < s.len() {
+            let hi = hex_value(s.byte(i + 1))
+            let lo = hex_value(s.byte(i + 2))
+            let decoded: Option<u8> = match (hi, lo) {
+                (.Some(h), .Some(l)) => .Some((h * 16 + l).to_u8()),
+                _ => .None
+            }
+            if decoded is .Some(d) {
+                bytes.push(d)
+                i += 3
+            } else {
+                bytes.push(b)
+                i += 1
+            }
+        } else {
+            bytes.push(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn hex_value(b: u8) -> Option<u64> {
+    if b >= 48 && b <= 57 {
+        return .Some((b - 48).to_u64())
+    }
+    if b >= 65 && b <= 70 {
+        return .Some((b - 55).to_u64())
+    }
+    if b >= 97 && b <= 102 {
+        return .Some((b - 87).to_u64())
+    }
+    .None
+}
+
+priv fn query_escape(s: str) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126 {
+            bytes.push(b)
+        } else if b == 32 {
+            bytes.push(43)
+        } else {
+            bytes.push(37)
+            bytes.push(hex_digit_byte((b >> 4) & 15))
+            bytes.push(hex_digit_byte(b & 15))
+        }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn hex_digit_byte(n: u8) -> u8 {
+    if n < 10 {
+        48 + n
+    } else {
+        55 + n
+    }
+}
+
+test "source labels" {
+    assert Source.Spotify.label() == "Spotify"
+    assert Source.YouTube.label() == "YouTube"
+    assert Source.SoundCloud.label() == "SoundCloud"
+    assert Source.Search.label() == "Search"
+}
+
+test "trim angle brackets" {
+    assert trim_angle_brackets("< hello >") == "hello"
+    assert trim_angle_brackets("hello") == "hello"
+    assert trim_angle_brackets("<hello") == "<hello"
+    assert trim_angle_brackets("<>") == ""
+    assert trim_angle_brackets("<<x>>") == "<x>"
+}
+
+test "classify known links" {
+    let r = classify_input("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=123")?
+    assert r.source == .Spotify && r.normalized == "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=123" && !r.is_search
+    let r = classify_input("spotify:track:4cOdK2wGLETKBW3PvgPWqT")?
+    assert r.source == .Spotify && r.normalized == "spotify:track:4cOdK2wGLETKBW3PvgPWqT" && !r.is_search
+    let r = classify_input("SPOTIFY:track:4cOdK2wGLETKBW3PvgPWqT")?
+    assert r.source == .Spotify && r.normalized == "SPOTIFY:track:4cOdK2wGLETKBW3PvgPWqT" && !r.is_search
+    let r = classify_input("<https://spotify.link/abc123>")?
+    assert r.source == .Spotify && r.normalized == "https://spotify.link/abc123" && !r.is_search
+    let r = classify_input("https://www.youtube.com/watch?v=dQw4w9WgXcQ")?
+    assert r.source == .YouTube && !r.is_search
+    let r = classify_input("https://youtu.be/dQw4w9WgXcQ")?
+    assert r.source == .YouTube && !r.is_search
+    let r = classify_input("https://music.youtube.com/watch?v=dQw4w9WgXcQ")?
+    assert r.source == .YouTube && !r.is_search
+    let r = classify_input("https://soundcloud.com/artist/track-name")?
+    assert r.source == .SoundCloud && !r.is_search
+    let r = classify_input("https://on.soundcloud.com/xyz999")?
+    assert r.source == .SoundCloud && !r.is_search
+    let r = classify_input("https://WWW.YOUTUBE.COM/watch?v=dQw4w9WgXcQ")?
+    assert r.source == .YouTube && !r.is_search
+}
+
+test "classify plain text as search" {
+    let r = classify_input("daft punk around the world")?
+    assert r.source == .Search && r.normalized == "daft punk around the world" && r.is_search
+    let r = classify_input("example.com/track")?
+    assert r.source == .Search && r.is_search
+    let r = classify_input("https:///no-host")?
+    assert r.source == .Search && r.is_search
+}
+
+test "classify rejects empty and unsupported links" {
+    let empty = try { classify_input("   ")?; false } catch { ClassifyError.Empty => true, ClassifyError.UnsupportedScheme { .. } => false, ClassifyError.UnsupportedHost { .. } => false }
+    assert empty
+    let bad_host = try { classify_input("https://example.com/song.mp3")?; false } catch { ClassifyError.Empty => false, ClassifyError.UnsupportedScheme { .. } => false, ClassifyError.UnsupportedHost { .. } => true }
+    assert bad_host
+    let bad_scheme = try { classify_input("ftp://www.youtube.com/watch?v=dQw4w9WgXcQ")?; false } catch { ClassifyError.Empty => false, ClassifyError.UnsupportedScheme { .. } => true, ClassifyError.UnsupportedHost { .. } => false }
+    assert bad_scheme
+}
+
+test "playlist detection youtube and soundcloud" {
+    assert is_playlist_url("https://www.youtube.com/playlist?list=PL1234567890")
+    assert is_playlist_url("https://music.youtube.com/playlist?list=OLAK5uy_abc123")
+    assert is_playlist_url("<https://m.youtube.com/playlist?list=PL1234567890>")
+    assert is_playlist_url("https://www.youtube.com/watch?list=PL1234567890")
+    assert !is_playlist_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ")
+    assert !is_playlist_url("https://youtu.be/dQw4w9WgXcQ?list=PL1234567890")
+    assert !is_playlist_url("https://www.youtube.com/playlist")
+    assert is_playlist_url("https://soundcloud.com/djtest/sets/late-night-mix")
+    assert is_playlist_url("https://m.soundcloud.com/djtest/sets/late-night-mix/")
+    assert is_playlist_url("https://soundcloud.com/djtest/sets/late-night-mix/s-secretToken")
+    assert !is_playlist_url("https://soundcloud.com/djtest/sets/")
+    assert !is_playlist_url("https://soundcloud.com/djtest/midnight-vibes")
+    assert !is_playlist_url("https://soundcloud.com/djtest/midnight-vibes?in=djtest/sets/late-night-mix")
+    assert !is_playlist_url("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")
+    assert !is_playlist_url("lofi beats playlist")
+    assert !is_playlist_url("   ")
+}
+
+test "is youtube url" {
+    assert is_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert is_youtube_url("https://youtu.be/dQw4w9WgXcQ")
+    assert is_youtube_url("https://www.youtube.com/playlist?list=PL1234567890")
+    assert !is_youtube_url("https://soundcloud.com/artist/track")
+    assert !is_youtube_url("daft punk around the world")
+    assert !is_youtube_url("   ")
+    assert !is_youtube_url("www.youtube.com/watch?v=dQw4w9WgXcQ")
+}
+
+test "extract youtube video ids" {
+    assert extract_youtube_video_id("https://www.youtube.com/watch?v=aCz8mXA524o") == .Some("aCz8mXA524o")
+    assert extract_youtube_video_id("https://youtu.be/dQw4w9WgXcQ?t=42") == .Some("dQw4w9WgXcQ")
+    assert extract_youtube_video_id("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RD123") == .Some("dQw4w9WgXcQ")
+    assert extract_youtube_video_id("https://www.youtube.com/shorts/abcDEF12345") == .Some("abcDEF12345")
+    assert extract_youtube_video_id("https://www.youtube.com/live/xyz98765432") == .Some("xyz98765432")
+    assert extract_youtube_video_id("https://www.youtube.com/embed/abcDEF12345") == .Some("abcDEF12345")
+    assert extract_youtube_video_id("https://www.youtube.com/v/abcDEF12345") == .Some("abcDEF12345")
+    assert extract_youtube_video_id("https://youtu.be/dQw4w9WgXcQ/extra") == .Some("dQw4w9WgXcQ")
+    assert extract_youtube_video_id("https://www.youtube.com/watch?v=%64Qw4w9WgXcQ") == .Some("dQw4w9WgXcQ")
+    assert extract_youtube_video_id("https://www.youtube.com/playlist?list=PL1234") == .None
+    assert extract_youtube_video_id("https://soundcloud.com/artist/track") == .None
+    assert extract_youtube_video_id("https://www.youtube.com/watch?v=short") == .None
+    assert extract_youtube_video_id("https://www.youtube.com/watch?v=bad!chars123") == .None
+    assert extract_youtube_video_id("https://www.youtube.com/shorts/") == .None
+    assert extract_youtube_video_id("   ") == .None
+}
+
+test "extract youtube playlist ids" {
+    assert extract_youtube_playlist_id("https://www.youtube.com/playlist?list=PL1234567890") == .Some("PL1234567890")
+    assert extract_youtube_playlist_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ") == .Some("RDdQw4w9WgXcQ")
+    assert extract_youtube_playlist_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == .None
+    assert extract_youtube_playlist_id("https://soundcloud.com/djtest/sets/late-night-mix") == .None
+    assert extract_youtube_playlist_id("   ") == .None
+}
+
+test "canonical youtube url" {
+    assert canonical_youtube_url("dQw4w9WgXcQ") == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert canonical_youtube_url("  dQw4w9WgXcQ ") == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert canonical_youtube_url("a b") == "https://www.youtube.com/watch?v=a+b"
+}
