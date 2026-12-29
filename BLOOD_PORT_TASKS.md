@@ -30,16 +30,26 @@ yet — they are listed last as blocked decisions, not silently dropped.
 
 - [x] 8. Spotify pure data + OAuth URL building — `blood/spotify.blood`
       (pure parts of `internal/spotify/{types, oauth, user_store}.go`)
-- [x] 9. Queue / session state (pure parts) — `blood/sessions.blood`,
+- [x] 9. Queue / session state — `blood/sessions.blood`,
       `blood/state_types.blood`, `blood/queue_pure.blood`,
-      `blood/history_pure.blood` (session registry, state data types,
-      pure queue and play-history helpers). The SQLite `Store` itself
-      is still blocked on a storage decision: Blood `sql` package vs
-      keeping SQLite in a Go shim.
+      `blood/history_pure.blood`, `blood/store.blood`
+      (session registry, state data types, pure queue and play-history
+      helpers, SQLite `Store` over `sql` + `sql.sqlite`)
+- [x] 10. Discord gateway + DAVE voice — `blood/discord_adapter.blood`
+      (thin adapter over Bloodcord `main` `a5bea8ee`; pure-Blood DAVE/MLS.
+      Bloodcord does not expose low-level DAVE handshake hooks, raw UDP,
+      `SetSpeaking`, or a custom AudioSender — those stay internal)
+- [x] 11. Opus encoder + PulseAudio pipeline — `blood/opus_ffi.blood`,
+      `blood/pulse_ffi.blood`, `blood/pulse_pure.blood`
+      (pure frame/bitrate validation and Pulse buffering/underrun helpers.
+      C FFI is documented but unlinked: this Windows host has no `opus.h`
+      / PulseAudio headers)
 
-## Blocked — decision needed before any work
+## Remaining
 
-- [ ] 10. Discord gateway + DAVE voice encryption — `internal/discordbot/bot.go`, `audio_sender.go` (no Blood Discord/DAVE package)
-- [ ] 11. Opus encoder + PulseAudio pipeline — `internal/audio/{opus,pipeline,fifo}_*.go`, `internal/spotify/{pulse,manager}.go` (FFI / Linux-only)
 - [ ] 12. Chrome / Widevine Web Playback SDK — `internal/spotify/manager.go` WS player (headless Chrome + Xvfb)
-- [ ] 13. Remove Go, switch Dockerfile/CI to Blood build (only after 2–12 are done or explicitly accepted as permanent Go shims)
+- [ ] 13. Remove Go, switch Dockerfile/CI to Blood build (only after remaining Go call sites are ported or explicitly accepted as permanent Go shims)
+
+Not yet on this list, still Go-only: `cmd/musicbot`, Discord controls /
+queue controller / bot command wiring, Spotify Web API + OAuth HTTP,
+media player process I/O, and the Chrome manager runtime.
