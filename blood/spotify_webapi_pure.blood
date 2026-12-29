@@ -1,17 +1,19 @@
 ﻿namespace musicbot
 
 // Pure helpers ported from internal/spotify/webapi.go.
+// Reuses `trim_unicode` from config.blood and `parse_url_parts` from
+// resolve.blood so URL parsing matches the earlier Go `net/url` port.
 
 @derive(std.Json)
 priv struct SpotifyAPIErrorPayload {
-    error: SpotifyAPIErrorDetail
+    error: SpotifyAPIErrorDetail = SpotifyAPIErrorDetail {}
 }
 
 @derive(std.Json)
 priv struct SpotifyAPIErrorDetail {
-    status: i64
-    message: str
-    reason: str
+    status: i64 = 0
+    message: str = ""
+    reason: str = ""
 }
 
 @derive(Show)
@@ -37,18 +39,26 @@ pub struct SpotifyTrackURI {
     pub id: str
 }
 
+priv fn clean_spotify_input(raw: str) -> str {
+    let cleaned = trim_unicode(raw)
+    if cleaned.len() >= 2 && cleaned.byte(0) == 60 && cleaned.byte(cleaned.len() - 1) == 62 {
+        return trim_unicode(cleaned[1..cleaned.len() - 1])
+    }
+    cleaned
+}
+
 /// Parse a Spotify track or episode URL/URI into its canonical URI, kind, and ID.
 pub fn parse_track_or_episode_uri(raw: str) -> SpotifyTrackURI fails { SpotifyURIError } {
-    let cleaned = trim_angle_brackets(std.text.trim(raw))
+    let cleaned = clean_spotify_input(raw)
     if cleaned.is_empty() {
         fail .Empty
     }
-    if std.text.ascii_lower_str(cleaned).starts_with("spotify:") {
+    if std.text.lower(cleaned).starts_with("spotify:") {
         let parts = cleaned.split(":")
         if parts.len() != 3 {
             fail .InvalidURI { value: cleaned }
         }
-        let kind = std.text.ascii_lower_str(parts[1]).clone()
+        let kind = std.text.lower(parts[1])
         let id = parts[2].clone()
         if kind != "track" && kind != "episode" {
             fail .UnsupportedKind { kind }
@@ -58,19 +68,22 @@ pub fn parse_track_or_episode_uri(raw: str) -> SpotifyTrackURI fails { SpotifyUR
         }
         return SpotifyTrackURI { uri: std.text.join(["spotify", kind.clone(), id.clone()], ":"), kind, id }
     }
-    let .Some(url) = spotify_url_parts(cleaned) else { fail .InvalidLink { value: cleaned } }
-    let scheme = std.text.ascii_lower_str(url.scheme)
+    let .Some(url) = parse_url_parts(cleaned) else { fail .InvalidLink { value: cleaned } }
+    if url.scheme.is_empty() || url.host.is_empty() {
+        fail .InvalidLink { value: cleaned }
+    }
+    let scheme = std.text.lower(url.scheme)
     if scheme != "http" && scheme != "https" {
         fail .InvalidScheme { scheme }
     }
-    let host = std.text.ascii_lower_str(url.host)
+    let host = std.text.lower(url.host)
     if host != "open.spotify.com" && host != "play.spotify.com" {
         fail .UnexpectedHost { host }
     }
     let segments = split_non_empty_path(url.path)
     let offset: u64 = 0
     while offset < segments.len() {
-        let first = std.text.ascii_lower_str(segments[offset])
+        let first = std.text.lower(segments[offset])
         if first == "embed" || first.starts_with("intl-") {
             offset += 1
         } else {
@@ -80,7 +93,7 @@ pub fn parse_track_or_episode_uri(raw: str) -> SpotifyTrackURI fails { SpotifyUR
     if segments.len() < offset + 2 {
         fail .MissingPath
     }
-    let kind = std.text.ascii_lower_str(segments[offset]).clone()
+    let kind = std.text.lower(segments[offset])
     let id = segments[offset + 1].clone()
     if kind != "track" && kind != "episode" {
         fail .UnsupportedKind { kind }
@@ -103,14 +116,6 @@ pub enum SpotifyURIError {
     MissingPath
 }
 
-/// Remove surrounding angle brackets and trim the enclosed value.
-pub fn trim_angle_brackets(s: str) -> str {
-    if s.len() >= 2 && s.byte(0) == 60 && s.byte(s.len() - 1) == 62 {
-        return std.text.trim(s[1..s.len() - 1])
-    }
-    s.clone()
-}
-
 pub fn split_non_empty_path(path: str) -> Vec<str> {
     let out: Vec<str> = []
     for segment in path.split("/") {
@@ -119,85 +124,6 @@ pub fn split_non_empty_path(path: str) -> Vec<str> {
         }
     }
     out
-}
-
-priv struct SpotifyURLParts {
-    scheme: str
-    host: str
-    path: str
-}
-
-priv fn spotify_url_parts(raw: str) -> Option<SpotifyURLParts> {
-    let sep = raw.find("://") catch { NotFound { .. } => return .None }
-    let scheme = raw[0..sep].clone()
-    if !valid_spotify_url_scheme(scheme) {
-        return .None
-    }
-    let authority_start = sep + 3
-    let authority_end = first_spotify_url_delimiter(raw, authority_start) ?? raw.len()
-    let authority = raw[authority_start..authority_end]
-    if authority.is_empty() {
-        return .None
-    }
-    let at = authority.find("@") catch { NotFound { .. } => authority.len() }
-    let host_port = if at < authority.len() { authority[at + 1..authority.len()] } else { authority }
-    let colon = host_port.find(":") catch { NotFound { .. } => host_port.len() }
-    let host = host_port[0..colon].clone()
-    if host.is_empty() {
-        return .None
-    }
-    if colon < host_port.len() {
-        let port = host_port[colon + 1..host_port.len()]
-        if port.is_empty() {
-            return .None
-        }
-        for i in 0..port.len() {
-            let c = port.byte(i)
-            if c < 48 || c > 57 { return .None }
-        }
-    }
-    let path = if authority_end < raw.len() && raw.byte(authority_end) == 47 {
-        let path_end = first_spotify_query_delimiter(raw, authority_end) ?? raw.len()
-        raw[authority_end..path_end].clone()
-    } else { "" }
-    .Some(SpotifyURLParts { scheme, host, path })
-}
-
-priv fn first_spotify_query_delimiter(raw: str, start: u64) -> Option<u64> {
-    for i in start..raw.len() {
-        let c = raw.byte(i)
-        if c == 63 || c == 35 {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
-priv fn valid_spotify_url_scheme(scheme: str) -> bool {
-    if scheme.is_empty() {
-        return false
-    }
-    let first = scheme.byte(0)
-    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122)) {
-        return false
-    }
-    for i in 1..scheme.len() {
-        let c = scheme.byte(i)
-        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46) {
-            return false
-        }
-    }
-    true
-}
-
-priv fn first_spotify_url_delimiter(raw: str, start: u64) -> Option<u64> {
-    for i in start..raw.len() {
-        let c = raw.byte(i)
-        if c == 47 || c == 63 || c == 35 {
-            return .Some(i)
-        }
-    }
-    .None
 }
 
 pub fn is_valid_spotify_id(id: str) -> bool {
@@ -231,8 +157,9 @@ pub fn pick_best_spotify_track(items: Vec<SpotifySearchTrackItem>, title: str, a
         }
         let artist_names: Vec<str> = []
         for a in item.artists {
-            if !std.text.trim(a.name).is_empty() {
-                artist_names.push(std.text.trim(a.name))
+            let name = trim_unicode(a.name)
+            if !name.is_empty() {
+                artist_names.push(name)
             }
         }
         let candidate_artist_set = to_token_set(tokenize_search_words(std.text.join(artist_names, " ")))
@@ -312,8 +239,8 @@ pub fn map_spotify_api_error(status_code: i64, body: str) -> SpotifyWebAPIError 
     if status_code == 403 && (reason_premium || premium_text) {
         return .PremiumRequired
     }
-    let api_message = if decoded is .Some(payload) { std.text.trim(payload.error.message) } else { "" }
-    let message = if !api_message.is_empty() { api_message } else { std.text.trim(body) }
+    let api_message = if decoded is .Some(payload) { trim_unicode(payload.error.message) } else { "" }
+    let message = if !api_message.is_empty() { api_message } else { trim_unicode(body) }
     if message.is_empty() {
         let message = "spotify API returned HTTP "
         message.push(std.text.show(status_code))
@@ -352,14 +279,34 @@ test "parse Spotify track and episode URIs" {
     assert episode.uri == "spotify:episode:4rOoJ6Egrf8K2IrywzwOMk"
     let uri = parse_track_or_episode_uri("SPOTIFY:TRACK:1wC3rXC305hGINI0cBFrK6")?
     assert uri.uri == "spotify:track:1wC3rXC305hGINI0cBFrK6"
-    let invalid = try { parse_track_or_episode_uri("https://open.spotify.com/track/bad")?; false } catch { SpotifyURIError.InvalidID { .. } => true, _ => false }
+    let invalid = try { parse_track_or_episode_uri("https://open.spotify.com/track/bad")?; false } catch {
+        SpotifyURIError.InvalidID { .. } => true,
+        SpotifyURIError.Empty => false,
+        SpotifyURIError.InvalidURI { .. } => false,
+        SpotifyURIError.UnsupportedKind { .. } => false,
+        SpotifyURIError.InvalidLink { .. } => false,
+        SpotifyURIError.InvalidScheme { .. } => false,
+        SpotifyURIError.UnexpectedHost { .. } => false,
+        SpotifyURIError.MissingPath => false,
+    }
     assert invalid
-    let unsupported = try { parse_track_or_episode_uri("spotify:album:1DFixLWuPkv3KT3TnV35m3")?; false } catch { SpotifyURIError.UnsupportedKind { .. } => true, _ => false }
+    let unsupported = try { parse_track_or_episode_uri("spotify:album:1DFixLWuPkv3KT3TnV35m3")?; false } catch {
+        SpotifyURIError.UnsupportedKind { .. } => true,
+        SpotifyURIError.Empty => false,
+        SpotifyURIError.InvalidURI { .. } => false,
+        SpotifyURIError.InvalidID { .. } => false,
+        SpotifyURIError.InvalidLink { .. } => false,
+        SpotifyURIError.InvalidScheme { .. } => false,
+        SpotifyURIError.UnexpectedHost { .. } => false,
+        SpotifyURIError.MissingPath => false,
+    }
     assert unsupported
+    let nbsp = parse_track_or_episode_uri("${std.text.from_scalar(160)}spotify:track:1wC3rXC305hGINI0cBFrK6${std.text.from_scalar(160)}")?
+    assert nbsp.uri == "spotify:track:1wC3rXC305hGINI0cBFrK6"
 }
 
 test "Spotify pure path and ID helpers" {
-    assert trim_angle_brackets("< hello >") == "hello"
+    assert clean_spotify_input("< hello >") == "hello"
     let parts = split_non_empty_path("//track///id/")
     assert parts.len() == 2 && parts[0] == "track" && parts[1] == "id"
     assert is_valid_spotify_id("1wC3rXC305hGINI0cBFrK6")
@@ -377,7 +324,7 @@ test "Spotify search ranking and token helpers" {
         SpotifySearchTrackItem { uri: "spotify:track:snippet", name: "Bohemian Rhapsody", duration_ms: 30000, artists: [SpotifySearchArtist { name: "Queen" }] },
         SpotifySearchTrackItem { uri: "spotify:track:original", name: "Bohemian Rhapsody", duration_ms: 354000, artists: [SpotifySearchArtist { name: "Queen" }] }
     ]
-    let best = pick_best_spotify_track(items, "Bohemian Rhapsody", "Queen", 355000) ?? fail .NoMatch
+    let .Some(best) = pick_best_spotify_track(items, "Bohemian Rhapsody", "Queen", 355000) else { assert false; return }
     assert best.uri == "spotify:track:original"
     assert pick_best_spotify_track([SpotifySearchTrackItem { uri: "x", name: "other", duration_ms: 0, artists: [] }], "unrelated", "", 0) is .None
 }
