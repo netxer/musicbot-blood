@@ -64,6 +64,8 @@ yet — they are listed last as blocked decisions, not silently dropped.
       (direct HTTP stream checks, best audio format, header key trim)
 - [x] YouTube HTML/JSON parsers — `blood/youtube_html.blood`
       (oEmbed, watch player response, playlist data, chapters, multi-track)
+- [x] Remaining resolve helpers — `blood/resolve.blood`
+      (dedupe, first line, SoundCloud/YouTube search targets)
 
 ## Remaining
 
