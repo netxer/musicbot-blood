@@ -1,0 +1,60 @@
+namespace musicbot
+
+// Pure slash-command catalog from `internal/discordbot/bot.go` slashCommands.
+// Discord registration stays out of scope.
+
+pub struct SlashCommandOption {
+    pub name: str
+    pub description: str
+    pub required: bool
+}
+
+pub struct SlashCommandSpec {
+    pub name: str
+    pub description: str
+    pub options: Vec<SlashCommandOption>
+}
+
+pub fn slash_commands() -> Vec<SlashCommandSpec> {
+    [
+        SlashCommandSpec { name: "link", description: "Get a private link to connect your personal Spotify account", options: [SlashCommandOption { name: "callback_url", description: "Optional: paste the redirected callback URL if linking from another device", required: false }] },
+        SlashCommandSpec { name: "unlink", description: "Disconnect and delete your saved Spotify account credentials", options: [] },
+        SlashCommandSpec { name: "join", description: "Join your voice channel (Spotify if linked, or SoundCloud mode)", options: [SlashCommandOption { name: "force", description: "Switch host, upgrade to Spotify, or move your active stream from another server", required: false }] },
+        SlashCommandSpec { name: "rejoin", description: "Rejoin your voice channel and resume the last song played before leaving (kept 24h)", options: [] },
+        SlashCommandSpec { name: "leave", description: "Leave this server's voice channel and end the active playback session", options: [] },
+        SlashCommandSpec { name: "que", description: "Add a Spotify/SoundCloud song, YouTube link (matched to Spotify/SoundCloud), or search query", options: [SlashCommandOption { name: "song", description: "Spotify or SoundCloud URL/playlist, YouTube link/playlist, or a search query", required: true }, SlashCommandOption { name: "play_next", description: "Insert at the front of the queue so it plays next", required: false }] },
+        SlashCommandSpec { name: "queue", description: "View the currently playing song and upcoming queue", options: [] },
+        SlashCommandSpec { name: "history", description: "Show recently played songs in this server (with optional search filter)", options: [SlashCommandOption { name: "query", description: "Optional: filter by song title or artist name", required: false }, SlashCommandOption { name: "limit", description: "Number of recent songs to show (1-25, default 10)", required: false }] },
+        SlashCommandSpec { name: "remove", description: "Remove a song from the queue by its position number", options: [SlashCommandOption { name: "position", description: "Queue position number from /queue (starting at 1)", required: true }] },
+        SlashCommandSpec { name: "move", description: "Reorder a queued song from one position to another", options: [SlashCommandOption { name: "from", description: "Current 1-based queue position from /queue", required: true }, SlashCommandOption { name: "to", description: "Target 1-based queue position", required: true }] },
+        SlashCommandSpec { name: "shuffle", description: "Randomly shuffle all upcoming songs in this server's queue", options: [] },
+        SlashCommandSpec { name: "clear", description: "Clear all upcoming songs from the queue", options: [] },
+        SlashCommandSpec { name: "pause", description: "Pause the currently playing Spotify or SoundCloud track", options: [] },
+        SlashCommandSpec { name: "resume", description: "Resume a paused Spotify or SoundCloud track", options: [] },
+        SlashCommandSpec { name: "seek", description: "Seek within the current track (e.g. 90, 1:30, or 1:02:30)", options: [SlashCommandOption { name: "position", description: "Target timestamp (seconds like 90, MM:SS like 1:30, or HH:MM:SS)", required: true }] },
+        SlashCommandSpec { name: "next", description: "Skip to the next song", options: [] },
+        SlashCommandSpec { name: "previous", description: "Go back to the previous song", options: [] },
+        SlashCommandSpec { name: "volume", description: "Set playback volume for this server (0-100%)", options: [SlashCommandOption { name: "percent", description: "Volume percentage (0-100)", required: true }] },
+        SlashCommandSpec { name: "quality", description: "View or change the bot's Discord audio quality (starts at 510 kbps max)", options: [SlashCommandOption { name: "level", description: "Opus encoder bitrate preset (applies live mid-song)", required: false }] },
+        SlashCommandSpec { name: "status", description: "Show this server's playback status and your Spotify link status", options: [] },
+        SlashCommandSpec { name: "benchmarks", description: "Show recent per-song playback duration, jitter, and CPU benchmarks", options: [SlashCommandOption { name: "count", description: "Number of recent tracks to show (1-10, default 5)", required: false }] },
+        SlashCommandSpec { name: "invite", description: "Get a link and button to add this bot to a Discord server", options: [SlashCommandOption { name: "public", description: "Post the invite link visibly in this channel (default: only visible to you)", required: false }] },
+    ]
+}
+
+pub fn slash_command_names() -> Vec<str> {
+    let names: Vec<str> = []
+    for cmd in slash_commands() {
+        names.push(cmd.name.clone())
+    }
+    names
+}
+
+test "slash command catalog has 22 commands" {
+    let cmds = slash_commands()
+    assert cmds.len() == 22
+    let names = slash_command_names()
+    assert names.contains("link") && names.contains("que") && names.contains("invite")
+    let que = cmds[5]
+    assert que.name == "que" && que.options.len() == 2 && que.options[0].name == "song" && que.options[0].required
+}
