@@ -1,0 +1,133 @@
+namespace musicbot
+
+// Pure remaining session/control reply strings and small decision helpers.
+// Live Discord/Spotify I/O stays out of scope.
+
+pub const STATUS_MENU_VOLUME_STEP: i64 = 10
+pub const LAST_PLAYBACK_UNAVAILABLE_MSG: str = "Last-playback memory is unavailable. Run `/join` instead."
+pub const SOUNDCLOUD_ONLY_UNAVAILABLE_MSG: str = "SoundCloud-only mode is unavailable."
+pub const CONTROL_NOT_CONNECTED_MSG: str = "I'm not connected to a voice channel in this server. Run `/join` first"
+pub const LINK_PREMIUM_FAILED_MSG: str = "Spotify linking failed: an active **Spotify Premium** subscription is required.\nRun `/link` again with a Premium account."
+pub const YOUTUBE_STREAM_DISABLED_MSG: str = "direct YouTube audio streaming is disabled"
+pub const AUDIO_SINK_UNAVAILABLE_MSG: str = "audio sink unavailable for SoundCloud playback"
+pub const EXTERNAL_PLAYER_UNAVAILABLE_MSG: str = "external audio player is unavailable"
+
+pub fn empty_leave_delay_ns(configured_ns: i64) -> i64 {
+    if configured_ns <= 0 { EMPTY_LEAVE_GRACE_NS } else { configured_ns }
+}
+
+pub fn next_volume_percent(current: i64, delta: i64) -> i64 {
+    clamp_volume_percent(current + delta)
+}
+
+pub fn volume_step_delta(up: bool) -> i64 {
+    if up { STATUS_MENU_VOLUME_STEP } else { 0 - STATUS_MENU_VOLUME_STEP }
+}
+
+pub fn session_start_error_message(auth_expired: bool, premium_required: bool, not_linked: bool, audio_only: bool, err: str) -> str {
+    if auth_expired {
+        return "Your Spotify login expired or was revoked. Run `/unlink` and then `/link` to reconnect."
+    }
+    if premium_required {
+        return "Your Spotify account does not have an active **Spotify Premium** subscription, which is required for playback."
+    }
+    if not_linked {
+        return "Run `/link` first to connect your Spotify account."
+    }
+    if audio_only {
+        return "Failed to start SoundCloud audio session: ${err}"
+    }
+    "Failed to start Spotify Connect session: ${err}"
+}
+
+pub fn rejoin_start_error_message(auth_expired: bool, premium_required: bool, not_linked: bool, err: str) -> str {
+    if auth_expired {
+        return "Your Spotify login expired or was revoked. Run `/unlink` and then `/link` to reconnect."
+    }
+    if premium_required {
+        return "Your Spotify account does not have an active **Spotify Premium** subscription, which is required for playback."
+    }
+    if not_linked {
+        return "Run `/link` first to connect your Spotify account."
+    }
+    "Failed to start playback session: ${err}"
+}
+
+pub fn failed_join_channel_message(channel_id: str, err: str) -> str {
+    "Failed to join <#${channel_id}>: ${err}"
+}
+
+pub fn failed_move_channel_message(channel_id: str, err: str) -> str {
+    "Failed to move to <#${channel_id}>: ${err}"
+}
+
+pub fn link_completion_message(username: str, premium_required: bool, canceled: bool, err: str) -> Option<str> {
+    if canceled {
+        return .None
+    }
+    if err.is_empty() {
+        return .Some(link_success_message(username))
+    }
+    if premium_required {
+        return .Some(LINK_PREMIUM_FAILED_MSG)
+    }
+    .Some("Spotify pairing did not complete: ${err}\nRun `/link` again to get a new link.")
+}
+
+pub fn control_action_error(action: str, has_queue: bool, audio_only: bool, shuffle_count: i64) -> Option<str> {
+    if action == "prev" && !has_queue && audio_only {
+        return .Some("no previous track available")
+    }
+    if action == "next" && !has_queue && audio_only {
+        return .Some("nothing is currently playing and the queue is empty")
+    }
+    if action == "toggle" && !has_queue && audio_only {
+        return .Some("nothing is currently playing")
+    }
+    if action == "shuffle" {
+        if !has_queue {
+            return .Some("queue storage is unavailable on this session")
+        }
+        if shuffle_count == 0 {
+            return .Some("the queue is empty — nothing to shuffle")
+        }
+        if shuffle_count == 1 {
+            return .Some("need at least 2 songs in the queue to shuffle")
+        }
+    }
+    if action != "prev" && action != "next" && action != "toggle" && action != "shuffle" && action != "voldown" && action != "volup" && action != "leave" && action != "refresh" {
+        return .Some("unknown control action \"${action}\"")
+    }
+    .None
+}
+
+pub fn control_timeout_is_resume(action: str) -> bool {
+    action == "next" || action == "prev"
+}
+
+test "session control and link reply helpers" {
+    assert empty_leave_delay_ns(0) == EMPTY_LEAVE_GRACE_NS
+    assert empty_leave_delay_ns(1000) == 1000
+    assert next_volume_percent(95, volume_step_delta(true)) == 100
+    assert next_volume_percent(5, volume_step_delta(false)) == 0
+    assert session_start_error_message(true, false, false, false, "x").contains("login expired")
+    assert session_start_error_message(false, false, false, true, "boom") == "Failed to start SoundCloud audio session: boom"
+    assert rejoin_start_error_message(false, false, false, "boom") == "Failed to start playback session: boom"
+    assert failed_join_channel_message("9", "timeout") == "Failed to join <#9>: timeout"
+    assert failed_move_channel_message("9", "timeout") == "Failed to move to <#9>: timeout"
+    let ok_opt = link_completion_message("dj", false, false, "")
+    assert ok_opt.is_some()
+    let .Some(ok) = ok_opt else { return }
+    assert ok.contains("**dj**")
+    assert link_completion_message("", false, true, "x") is .None
+    let prem_opt = link_completion_message("", true, false, "premium")
+    assert prem_opt.is_some()
+    let .Some(prem) = prem_opt else { return }
+    assert prem == LINK_PREMIUM_FAILED_MSG
+    let shuf_opt = control_action_error("shuffle", true, false, 1)
+    assert shuf_opt.is_some()
+    let .Some(shuf) = shuf_opt else { return }
+    assert shuf.contains("at least 2")
+    assert control_action_error("refresh", true, false, 0) is .None
+    assert control_timeout_is_resume("next") && !control_timeout_is_resume("toggle")
+}
