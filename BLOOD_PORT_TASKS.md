@@ -70,6 +70,7 @@ yet — they are listed last as blocked decisions, not silently dropped.
       (invite URL, queue-add messages, history embed text, bitrate/position clamps)
 - [x] Access control, Pulse sink selection, clamp helpers — `blood/access_pure.blood`,
       `blood/pulse_pure.blood`, `blood/manager_pure.blood`
+- [x] Idle timeout, volume, invite, Spotify control helpers — `blood/bot_pure.blood`
 
 ## Remaining
 
