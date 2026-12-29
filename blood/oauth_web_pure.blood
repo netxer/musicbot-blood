@@ -1,0 +1,172 @@
+namespace musicbot
+
+// Pure helpers ported from `internal/spotify/oauth_web.go`.
+// Reuses `trim_unicode` and `DEFAULT_DEVICE_NAME` from `config.blood`.
+// Go `time.Duration` values are represented as `i64` nanoseconds,
+// matching `config.blood` and `spotify.blood`.
+
+priv const NANOS_PER_MINUTE: i64 = 60 * 1000 * 1000 * 1000
+
+/// Normalize the configured Spotify device display name, defaulting to
+/// `DEFAULT_DEVICE_NAME` when blank after Unicode whitespace trimming.
+pub fn normalize_device_name(name: str) -> str {
+    let trimmed = trim_unicode(name)
+    if trimmed.is_empty() {
+        return DEFAULT_DEVICE_NAME
+    }
+    trimmed
+}
+
+/// Normalize an OAuth callback redirect path to start with `"/"`,
+/// defaulting to `"/"` when blank after Unicode whitespace trimming.
+pub fn normalize_redirect_path(path: str) -> str {
+    let trimmed = trim_unicode(path)
+    if trimmed.is_empty() {
+        return "/"
+    }
+    if !trimmed.starts_with("/") {
+        return "/$trimmed"
+    }
+    trimmed
+}
+
+/// Format a non-negative count with comma thousands separators.
+/// Negative values are clamped to `0`.
+pub fn format_count(n: i64) -> str {
+    let value = if n < 0 { 0 } else { n }
+    let s = std.text.show(value)
+    if s.len() <= 3 {
+        return s
+    }
+    let out = ""
+    let rem = s.len() % 3
+    if rem > 0 {
+        out.push(s[0..rem])
+        out.push(",")
+    }
+    let i = rem
+    while i < s.len() {
+        if i > rem {
+            out.push(",")
+        }
+        out.push(s[i..i + 3])
+        i += 3
+    }
+    out
+}
+
+/// Return a trimmed Discord OAuth2 authorize URL if it starts with the
+/// expected prefix and contains no ASCII spaces, tabs, or newlines;
+/// otherwise return `""`.
+pub fn safe_discord_invite_url(raw: str) -> str {
+    let trimmed = trim_unicode(raw)
+    if !trimmed.starts_with("https://discord.com/oauth2/authorize?") {
+        return ""
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        // Reject ' ', '\t', '\r', '\n'
+        if b == 32 || b == 9 || b == 13 || b == 10 {
+            return ""
+        }
+    }
+    trimmed
+}
+
+/// Format an uptime duration in nanoseconds for display on the OAuth
+/// landing page, matching Go's `formatUptime`.
+pub fn format_uptime(duration_ns: i64) -> str {
+    if duration_ns <= 0 {
+        return "0m"
+    }
+    let total_mins = duration_ns / NANOS_PER_MINUTE
+    if total_mins < 1 {
+        return "<1m"
+    }
+    let days = total_mins / (60 * 24)
+    let hours = (total_mins % (60 * 24)) / 60
+    let mins = total_mins % 60
+    if days > 0 {
+        return "${days}d ${hours}h"
+    }
+    if hours > 0 {
+        return "${hours}h ${mins}m"
+    }
+    "${mins}m"
+}
+
+test "normalize_device_name trims unicode and defaults" {
+    let nbsp = std.text.from_scalar(160)
+    assert normalize_device_name("") == "Discord Music Bot"
+    assert normalize_device_name("  \t\r\n ") == "Discord Music Bot"
+    assert normalize_device_name("${nbsp}${nbsp}") == "Discord Music Bot"
+    assert normalize_device_name("  Sinofage MusicBot  ") == "Sinofage MusicBot"
+    assert normalize_device_name("${nbsp}Bot${nbsp}") == "Bot"
+}
+
+test "normalize_redirect_path trims unicode and ensures leading slash" {
+    let nbsp = std.text.from_scalar(160)
+    assert normalize_redirect_path("") == "/"
+    assert normalize_redirect_path("  \t\n ") == "/"
+    assert normalize_redirect_path("${nbsp}") == "/"
+    assert normalize_redirect_path("/") == "/"
+    assert normalize_redirect_path("callback") == "/callback"
+    assert normalize_redirect_path("  callback/spotify  ") == "/callback/spotify"
+    assert normalize_redirect_path("  /callback  ") == "/callback"
+    assert normalize_redirect_path("${nbsp}link${nbsp}") == "/link"
+}
+
+test "format_count clamps negatives and inserts commas" {
+    assert format_count(std.i64.MIN) == "0"
+    assert format_count(-42) == "0"
+    assert format_count(0) == "0"
+    assert format_count(12) == "12"
+    assert format_count(999) == "999"
+    assert format_count(1000) == "1,000"
+    assert format_count(1420) == "1,420"
+    assert format_count(12345) == "12,345"
+    assert format_count(123456) == "123,456"
+    assert format_count(1234567) == "1,234,567"
+    assert format_count(std.i64.MAX) == "9,223,372,036,854,775,807"
+}
+
+test "safe_discord_invite_url validates prefix and rejects whitespace" {
+    let nbsp = std.text.from_scalar(160)
+    let valid = "https://discord.com/oauth2/authorize?client_id=123456&permissions=3146752&integration_type=0&scope=bot%20applications.commands"
+    assert safe_discord_invite_url(valid) == valid
+    assert safe_discord_invite_url("  ${valid}\n") == valid
+    assert safe_discord_invite_url("${nbsp}${valid}${nbsp}") == valid
+    assert safe_discord_invite_url("") == ""
+    assert safe_discord_invite_url("javascript:alert(1)") == ""
+    assert safe_discord_invite_url("http://discord.com/oauth2/authorize?client_id=1") == ""
+    assert safe_discord_invite_url("https://discord.com/oauth2/authorize") == ""
+    assert safe_discord_invite_url("https://discord.com/oauth2/authorize?client_id=1&scope=bot apps") == ""
+    assert safe_discord_invite_url("https://discord.com/oauth2/authorize?a=1\tb=2") == ""
+    assert safe_discord_invite_url("https://discord.com/oauth2/authorize?a=1\rb=2") == ""
+    assert safe_discord_invite_url("https://discord.com/oauth2/authorize?a=1\nb=2") == ""
+    // Non-ASCII whitespace inside the URL is preserved like Go's ContainsAny(" \t\r\n").
+    let with_inner_nbsp = "https://discord.com/oauth2/authorize?a=1${nbsp}b=2"
+    assert safe_discord_invite_url(with_inner_nbsp) == with_inner_nbsp
+}
+
+test "format_uptime matches Go duration buckets" {
+    let sec: i64 = 1000 * 1000 * 1000
+    let min: i64 = 60 * sec
+    let hour: i64 = 60 * min
+    let day: i64 = 24 * hour
+    assert format_uptime(std.i64.MIN) == "0m"
+    assert format_uptime(-sec) == "0m"
+    assert format_uptime(0) == "0m"
+    assert format_uptime(1) == "<1m"
+    assert format_uptime(59 * sec) == "<1m"
+    assert format_uptime(min - 1) == "<1m"
+    assert format_uptime(min) == "1m"
+    assert format_uptime(59 * min + 59 * sec) == "59m"
+    assert format_uptime(hour) == "1h 0m"
+    assert format_uptime(2 * hour + 15 * min) == "2h 15m"
+    assert format_uptime(23 * hour + 59 * min) == "23h 59m"
+    assert format_uptime(day) == "1d 0h"
+    assert format_uptime(day + hour + 30 * min) == "1d 1h"
+    assert format_uptime(3 * day + 59 * min) == "3d 0h"
+    assert format_uptime(std.i64.MAX) == "106751d 23h"
+}
