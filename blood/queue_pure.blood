@@ -1,0 +1,329 @@
+namespace musicbot
+
+// Pure `Vec<QueueItem>` queue operations mirroring the queue semantics of
+// `internal/state/store.go`: Enqueue/EnqueueFront sort-order arithmetic,
+// PopNextQueueItem, RemoveQueueItemAt, MoveQueueItem, ShuffleQueue, and
+// ClearQueue, without any SQL. The input vector is assumed to already be
+// ordered by `(sort_order ASC, id ASC)`; `sort_order` is not a field of
+// `QueueItem`, so the re-normalization arithmetic used after moves and
+// shuffles is exposed separately as `sort_order_for_index`.
+
+/// Sort order for a new tail item (Go `Enqueue`): 1000 when the queue is
+/// empty, otherwise `current_max + 1000`, wrapping 0 to 1000.
+pub fn next_sort_order(current_max: Option<i64>) -> i64 {
+    if current_max is .Some(m) {
+        let next = m + 1000
+        if next == 0 { 1000 } else { next }
+    } else {
+        1000
+    }
+}
+
+/// Sort order for a new front item (Go `EnqueueFront`): 1000 when the
+/// queue is empty, otherwise `current_min - 1000`, mapping 0 to -1000.
+pub fn front_sort_order(current_min: Option<i64>) -> i64 {
+    if current_min is .Some(m) {
+        let prev = m - 1000
+        if prev == 0 { -1000 } else { prev }
+    } else {
+        1000
+    }
+}
+
+/// Re-normalized sort order for the 0-based index after a move or shuffle:
+/// `(index + 1) * 1000` (Go `MoveQueueItem` / `ShuffleQueue`).
+pub fn sort_order_for_index(index: u64) -> i64 {
+    (index + 1).to_i64() * 1000
+}
+
+/// Remove and return the first item (Go `PopNextQueueItem`): the queue is
+/// already ordered, so the first element is the next item.
+pub fn pop_next(q: Vec<QueueItem>) -> (Vec<QueueItem>, Option<QueueItem>) {
+    if q.is_empty() {
+        return (q.clone(), .None)
+    }
+    let first = q.get_cloned(0)
+    let rest: Vec<QueueItem> = Vec.new()
+    let i = 1
+    while i < q.len() {
+        if q.get_cloned(i) is .Some(item) {
+            rest.push(item)
+        }
+        i += 1
+    }
+    (rest, first)
+}
+
+/// Remove and return the item at 1-based `position` (Go
+/// `RemoveQueueItemAt`); position 0 or greater than the length returns the
+/// queue unchanged and `.None`.
+pub fn remove_at(q: Vec<QueueItem>, position: u64) -> (Vec<QueueItem>, Option<QueueItem>) {
+    if position == 0 || position > q.len() {
+        return (q.clone(), .None)
+    }
+    let rest: Vec<QueueItem> = Vec.new()
+    let removed: Option<QueueItem> = .None
+    let i = 0
+    while i < q.len() {
+        if q.get_cloned(i) is .Some(item) {
+            if i + 1 == position {
+                removed = .Some(item)
+            } else {
+                rest.push(item)
+            }
+        }
+        i += 1
+    }
+    (rest, removed)
+}
+
+/// Move the 1-based `from_pos` item to 1-based `to_pos` (Go
+/// `MoveQueueItem`): remove `from_pos`, then insert at the same 1-based
+/// position in the shortened queue. Returns `(q, Some(moved))` unchanged
+/// when the positions are equal; 0 or greater than the length returns
+/// `(q, .None)`.
+pub fn move_queue_item(q: Vec<QueueItem>, from_pos: u64, to_pos: u64) -> (Vec<QueueItem>, Option<QueueItem>) {
+    if from_pos == 0 || to_pos == 0 || from_pos > q.len() || to_pos > q.len() {
+        return (q.clone(), .None)
+    }
+    let moved = q.get_cloned(from_pos - 1)
+    if from_pos == to_pos {
+        return (q.clone(), moved)
+    }
+    let without: Vec<QueueItem> = Vec.new()
+    let i = 0
+    while i < q.len() {
+        if i + 1 != from_pos {
+            if q.get_cloned(i) is .Some(item) {
+                without.push(item)
+            }
+        }
+        i += 1
+    }
+    let reordered: Vec<QueueItem> = Vec.new()
+    let j = 0
+    while j < without.len() {
+        if j + 1 == to_pos {
+            if moved is .Some(m) {
+                reordered.push(m.clone())
+            }
+        }
+        if without.get_cloned(j) is .Some(item) {
+            reordered.push(item)
+        }
+        j += 1
+    }
+    (reordered, moved)
+}
+
+/// Drop every item (Go `ClearQueue`), returning an empty queue and the old
+/// length.
+pub fn clear_queue(q: Vec<QueueItem>) -> (Vec<QueueItem>, u64) {
+    let empty: Vec<QueueItem> = Vec.new()
+    (empty, q.len())
+}
+
+/// Deterministic Fisher-Yates shuffle of the queue items using
+/// `std.rand.seeded(seed)`. Mirrors Go `ShuffleQueue`'s permutation; the
+/// re-normalized `sort_order` for each resulting position is
+/// `sort_order_for_index(index)`.
+pub fn shuffle_queue(q: Vec<QueueItem>, seed: u64) -> Vec<QueueItem> {
+    if q.len() < 2 {
+        return q.clone()
+    }
+    let out = q.clone()
+    let rng = std.rand.seeded(seed)
+    rng.shuffle(mut out.items.slice_mut(0, out.len()))
+    out
+}
+
+priv fn test_item(id: i64) -> QueueItem {
+    QueueItem {
+        id: id, guild_id: "guild", source: "youtube", url: "https://example.test/v",
+        title: "title", artist: "artist", duration_ms: 1000, thumbnail_url: "",
+        requested_by: "user", created_at_ns: 0,
+    }
+}
+
+priv fn test_queue(ids: Vec<i64>) -> Vec<QueueItem> {
+    let q: Vec<QueueItem> = Vec.new()
+    let i = 0
+    while i < ids.len() {
+        if ids.get_cloned(i) is .Some(id) {
+            q.push(test_item(id))
+        }
+        i += 1
+    }
+    q
+}
+
+priv fn test_queue_ids(q: Vec<QueueItem>) -> Vec<i64> {
+    let ids: Vec<i64> = Vec.new()
+    let i = 0
+    while i < q.len() {
+        if q.get_view(i) is .Some(item) {
+            ids.push(item.id)
+        }
+        i += 1
+    }
+    ids
+}
+
+priv fn test_ids_list(ids: Vec<i64>) -> Vec<i64> {
+    ids.clone()
+}
+
+priv fn test_same_ids(a: Vec<i64>, b: Vec<i64>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0
+    while i < a.len() {
+        let av = a.get_cloned(i)
+        let bv = b.get_cloned(i)
+        if av != bv {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "queue sort order edge cases" {
+    assert next_sort_order(.None) == 1000
+    assert next_sort_order(.Some(1000)) == 2000
+    assert next_sort_order(.Some(0)) == 1000
+    assert next_sort_order(.Some(-1000)) == 1000
+    assert front_sort_order(.None) == 1000
+    assert front_sort_order(.Some(1000)) == -1000
+    assert front_sort_order(.Some(0)) == -1000
+    assert front_sort_order(.Some(2000)) == 1000
+    assert sort_order_for_index(0) == 1000
+    assert sort_order_for_index(1) == 2000
+    assert sort_order_for_index(4) == 5000
+}
+
+test "queue pop next empty and first" {
+    let empty: Vec<QueueItem> = Vec.new()
+    let (rest, popped) = pop_next(empty)
+    assert rest.is_empty()
+    assert popped.is_none()
+
+    let q = test_queue(test_ids_list([1, 2, 3]))
+    let (rest, popped) = pop_next(q)
+    assert popped.is_some()
+    let .Some(first) = popped else { return }
+    assert first.id == 1
+    assert test_same_ids(test_queue_ids(rest), test_ids_list([2, 3]))
+}
+
+test "queue remove at positions" {
+    let q = test_queue(test_ids_list([1, 2, 3, 4]))
+
+    let (rest, removed) = remove_at(q, 0)
+    assert removed.is_none()
+    assert rest.len() == 4
+
+    let (rest, removed) = remove_at(q, 1)
+    assert removed.is_some()
+    let .Some(first) = removed else { return }
+    assert first.id == 1
+    assert test_same_ids(test_queue_ids(rest), test_ids_list([2, 3, 4]))
+
+    let (rest, removed) = remove_at(q, 2)
+    assert removed.is_some()
+    let .Some(mid) = removed else { return }
+    assert mid.id == 2
+    assert test_same_ids(test_queue_ids(rest), test_ids_list([1, 3, 4]))
+
+    let (rest, removed) = remove_at(q, 4)
+    assert removed.is_some()
+    let .Some(last) = removed else { return }
+    assert last.id == 4
+    assert test_same_ids(test_queue_ids(rest), test_ids_list([1, 2, 3]))
+
+    let (rest, removed) = remove_at(q, 5)
+    assert removed.is_none()
+    assert rest.len() == 4
+
+    let empty: Vec<QueueItem> = Vec.new()
+    let (rest, removed) = remove_at(empty, 1)
+    assert removed.is_none()
+    assert rest.is_empty()
+}
+
+test "queue move forward backward same and out of range" {
+    let q = test_queue(test_ids_list([1, 2, 3, 4]))
+
+    let (moved_q, moved) = move_queue_item(q, 1, 3)
+    assert moved.is_some()
+    let .Some(item) = moved else { return }
+    assert item.id == 1
+    assert test_same_ids(test_queue_ids(moved_q), test_ids_list([2, 3, 1, 4]))
+
+    let (moved_q, moved) = move_queue_item(q, 4, 2)
+    assert moved.is_some()
+    let .Some(item) = moved else { return }
+    assert item.id == 4
+    assert test_same_ids(test_queue_ids(moved_q), test_ids_list([1, 4, 2, 3]))
+
+    let (same_q, moved) = move_queue_item(q, 2, 2)
+    assert moved.is_some()
+    let .Some(item) = moved else { return }
+    assert item.id == 2
+    assert test_same_ids(test_queue_ids(same_q), test_ids_list([1, 2, 3, 4]))
+
+    let (bad_q, moved) = move_queue_item(q, 0, 2)
+    assert moved.is_none()
+    assert bad_q.len() == 4
+
+    let (bad_q, moved) = move_queue_item(q, 1, 0)
+    assert moved.is_none()
+    assert bad_q.len() == 4
+
+    let (bad_q, moved) = move_queue_item(q, 5, 2)
+    assert moved.is_none()
+    assert bad_q.len() == 4
+
+    let (bad_q, moved) = move_queue_item(q, 1, 5)
+    assert moved.is_none()
+    assert bad_q.len() == 4
+}
+
+test "queue clear" {
+    let q = test_queue(test_ids_list([1, 2, 3]))
+    let (cleared, old_len) = clear_queue(q)
+    assert old_len == 3
+    assert cleared.is_empty()
+
+    let empty: Vec<QueueItem> = Vec.new()
+    let (cleared, old_len) = clear_queue(empty)
+    assert old_len == 0
+    assert cleared.is_empty()
+}
+
+test "queue shuffle deterministic and preservation" {
+    let q = test_queue(test_ids_list([1, 2, 3, 4, 5, 6]))
+
+    let a = shuffle_queue(q, 12345)
+    let b = shuffle_queue(q, 12345)
+    assert test_same_ids(test_queue_ids(a), test_queue_ids(b))
+
+    let shuffled = shuffle_queue(q, 987654321)
+    let ids = test_queue_ids(shuffled)
+    assert ids.len() == 6
+    ids.sort()
+    let expected = test_ids_list([1, 2, 3, 4, 5, 6])
+    assert test_same_ids(ids, expected)
+
+    let one = test_queue(test_ids_list([7]))
+    let single = shuffle_queue(one, 42)
+    assert test_same_ids(test_queue_ids(single), test_ids_list([7]))
+
+    let empty: Vec<QueueItem> = Vec.new()
+    let none = shuffle_queue(empty, 42)
+    assert none.is_empty()
+}
+
+
+
