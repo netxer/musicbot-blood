@@ -1,0 +1,101 @@
+namespace musicbot
+
+// Pure /join and /rejoin decision helpers from `internal/discordbot/bot.go`.
+// Discord cache, voice connect, and session start stay out of scope.
+
+pub struct JoinModeDecision {
+    pub audio_only: bool
+    pub not_linked: bool
+}
+
+pub enum JoinConflict {
+    None
+    AlreadyConnected
+    AlreadySoundCloud
+    BusySpotify
+    BusySoundCloudUpgrade
+    BusySoundCloudTakeover
+    SpotifyElsewhere
+    MoveChannel
+}
+
+pub fn resolve_join_mode(linked: bool, audio_only_manager: bool) -> JoinModeDecision {
+    if linked {
+        return JoinModeDecision { audio_only: false, not_linked: false }
+    }
+    if audio_only_manager {
+        return JoinModeDecision { audio_only: true, not_linked: false }
+    }
+    JoinModeDecision { audio_only: false, not_linked: true }
+}
+
+pub fn join_upgrading_audio_only(has_guild: bool, sess_audio_only: bool, want_audio_only: bool, force: bool) -> bool {
+    has_guild && sess_audio_only && !want_audio_only && force
+}
+
+pub fn join_conflict(has_guild: bool, owner_is_self: bool, same_channel: bool, sess_audio_only: bool, want_audio_only: bool, force: bool, user_busy_elsewhere: bool) -> JoinConflict {
+    let upgrading = join_upgrading_audio_only(has_guild, sess_audio_only, want_audio_only, force)
+    if has_guild && owner_is_self && !upgrading {
+        if same_channel {
+            if sess_audio_only && !want_audio_only {
+                return .AlreadySoundCloud
+            }
+            return .AlreadyConnected
+        }
+        return .MoveChannel
+    }
+    if has_guild && !owner_is_self && !force {
+        if sess_audio_only {
+            if !want_audio_only {
+                return .BusySoundCloudUpgrade
+            }
+            return .BusySoundCloudTakeover
+        }
+        return .BusySpotify
+    }
+    if !want_audio_only && user_busy_elsewhere && !force {
+        return .SpotifyElsewhere
+    }
+    .None
+}
+
+pub fn join_needs_takeover_check(has_guild: bool, owner_is_self: bool, force: bool) -> bool {
+    has_guild && !owner_is_self && force
+}
+
+pub fn rejoin_spotify_requires_link(last_is_external: bool, linked: bool) -> bool {
+    !last_is_external && !linked
+}
+
+pub fn restore_should_delete_saved(not_linked: bool, auth_expired: bool, premium_required: bool) -> bool {
+    not_linked || auth_expired || premium_required
+}
+
+pub fn bitrate_sync_target(current_bitrate: i64, channel_bitrate: i64) -> Option<i64> {
+    if channel_bitrate <= 0 {
+        return .None
+    }
+    let cur = if current_bitrate <= 0 { DEFAULT_OPUS_BITRATE } else { current_bitrate }
+    let target = clamp_bitrate_to_channel(cur, channel_bitrate)
+    if target == cur { .None } else { .Some(target) }
+}
+
+test "join rejoin restore and bitrate decisions" {
+    let linked = resolve_join_mode(true, true)
+    assert !linked.audio_only && !linked.not_linked
+    let sc = resolve_join_mode(false, true)
+    assert sc.audio_only && !sc.not_linked
+    assert resolve_join_mode(false, false).not_linked
+    assert join_conflict(true, true, true, false, false, false, false) is .AlreadyConnected
+    assert join_conflict(true, true, true, true, false, false, false) is .AlreadySoundCloud
+    assert join_conflict(true, true, false, false, false, false, false) is .MoveChannel
+    assert join_conflict(true, false, true, false, false, false, false) is .BusySpotify
+    assert join_conflict(true, false, true, true, false, false, false) is .BusySoundCloudUpgrade
+    assert join_conflict(false, false, false, false, false, false, true) is .SpotifyElsewhere
+    assert join_conflict(true, true, true, true, false, true, false) is .None
+    assert join_needs_takeover_check(true, false, true)
+    assert rejoin_spotify_requires_link(false, false)
+    assert restore_should_delete_saved(true, false, false)
+    assert bitrate_sync_target(510000, 96000) == .Some(96000)
+    assert bitrate_sync_target(96000, 96000) is .None
+}

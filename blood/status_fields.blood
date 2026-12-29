@@ -1,0 +1,99 @@
+namespace musicbot
+
+// Pure /status embed field text from `internal/discordbot/controls.go`.
+// Discord embed send and live Status polling stay out of scope.
+
+pub struct StatusField {
+    pub name: str
+    pub value: str
+}
+
+pub fn status_idle_session_field() -> StatusField {
+    StatusField { name: "Server Session", value: "Idle — run `/join` or `/rejoin` in a voice channel" }
+}
+
+pub fn status_last_played_field(last: LastPlayback) -> StatusField {
+    StatusField { name: "Last Played (24h)", value: "${format_last_playback_display(.Some(last.clone()))} · Run `/rejoin` to resume" }
+}
+
+pub fn status_device_field_name(audio_only: bool) -> str {
+    if audio_only { "Playback Mode" } else { "Spotify Device" }
+}
+
+pub fn status_volume_field(ext: Option<ExternalNowPlaying>, status: Option<Status>, audio_only: bool) -> Option<StatusField> {
+    if ext is .Some(e) {
+        return .Some(StatusField { name: "Volume", value: "${e.volume}%" })
+    }
+    let .Some(st) = status else { return .None }
+    if !(st.connected || audio_only) {
+        return .None
+    }
+    let steps = if st.volume_steps == 0 { 100 } else { st.volume_steps }
+    .Some(StatusField { name: "Volume", value: "${(st.volume * 100) / steps}%" })
+}
+
+pub fn status_queue_field(upcoming_count: i64) -> Option<StatusField> {
+    if upcoming_count <= 0 {
+        return .None
+    }
+    .Some(StatusField { name: "Queue", value: "${upcoming_count} song(s) (`/queue`)" })
+}
+
+pub fn status_quality_field(bitrate: i64, channel_bitrate: i64) -> StatusField {
+    let label = quality_label(bitrate)
+    if channel_bitrate > 0 {
+        return StatusField { name: "Quality", value: "${label} (channel cap ${channel_bitrate / 1000} kbps)" }
+    }
+    StatusField { name: "Quality", value: label }
+}
+
+pub fn moved_channel_message(channel_id: str) -> str {
+    "Moved to <#${channel_id}>."
+}
+
+pub fn rejoin_spotify_unlinked_message() -> str {
+    "The last song was on Spotify — run `/link` to connect your Spotify Premium account, or `/join` for SoundCloud mode."
+}
+
+pub fn join_need_voice_message() -> str {
+    "Join a voice channel first, then run `/join`."
+}
+
+pub fn join_not_linked_message() -> str {
+    "You haven't linked Spotify yet. Run `/link` first to connect your Spotify Premium account."
+}
+
+pub fn rejoin_not_linked_message() -> str {
+    "You haven't linked Spotify yet. Run `/link` first."
+}
+
+pub fn force_takeover_denied_message() -> str {
+    "You don't have permission to force-switch another user's session."
+}
+
+pub fn spotify_busy_elsewhere_join_message() -> str {
+    "Your Spotify account is already streaming in another server. Run `/leave` there first, or run `/join force:true` to move your stream here."
+}
+
+pub fn spotify_busy_elsewhere_rejoin_message() -> str {
+    "Your Spotify account is already streaming in another server. Run `/leave` there first."
+}
+
+test "status field and remaining join reply helpers" {
+    assert status_idle_session_field().value.contains("/join")
+    let last = LastPlayback { guild_id: "", owner_user_id: "", volume: 50, audio_only: false, context_uri: "", track_uri: "spotify:track:1", track_title: "Song", track_artist: "A", position_ms: 1500, ext_source: "", ext_url: "", ext_title: "", ext_artist: "", ext_duration_ms: 0, ext_thumbnail_url: "", ext_position_ms: 0, left_at_ns: 0, expires_at_ns: 0 }
+    assert status_last_played_field(last).value.contains("/rejoin")
+    assert status_device_field_name(true) == "Playback Mode"
+    let vol_opt = status_volume_field(.None, .Some(Status { connected: true, username: "", device_name: "", stopped: false, paused: false, buffering: false, volume: 40, volume_steps: 100, context_uri: "", last_error: "", track: .None }), false)
+    assert vol_opt.is_some()
+    let .Some(vol) = vol_opt else { return }
+    assert vol.value == "40%"
+    assert status_queue_field(0) is .None
+    let q_opt = status_queue_field(3)
+    assert q_opt.is_some()
+    let .Some(q) = q_opt else { return }
+    assert q.value.contains("3 song(s)")
+    assert status_quality_field(510000, 96000).value.contains("channel cap 96 kbps")
+    assert moved_channel_message("9") == "Moved to <#9>."
+    assert join_need_voice_message().contains("/join")
+}
