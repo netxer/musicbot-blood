@@ -533,6 +533,124 @@ pub fn build_last_playback(sess: SessionSnapshot, status: Option<Status>, defaul
     rec
 }
 
+pub struct StatusPlaybackView {
+    pub state: str
+    pub paused: bool
+}
+
+pub fn status_playback_view(ext: Option<ExternalNowPlaying>, audio_only: bool, status: Option<Status>) -> StatusPlaybackView {
+    if ext is .Some(e) {
+        let label = source_label_str(e.item.source)
+        if e.paused {
+            return StatusPlaybackView { state: "Paused (${label})", paused: true }
+        }
+        return StatusPlaybackView { state: "Playing (${label})", paused: false }
+    }
+    if audio_only {
+        return StatusPlaybackView { state: "Idle (SoundCloud Mode)", paused: false }
+    }
+    if status is .Some(st) && st.connected {
+        if st.stopped || st.track is .None {
+            return StatusPlaybackView { state: "Idle / Stopped", paused: false }
+        }
+        if st.paused {
+            return StatusPlaybackView { state: "Paused (Spotify)", paused: true }
+        }
+        if st.buffering {
+            return StatusPlaybackView { state: "Buffering", paused: false }
+        }
+        return StatusPlaybackView { state: "Playing (Spotify)", paused: false }
+    }
+    StatusPlaybackView { state: "Connecting", paused: false }
+}
+
+pub fn status_device_name(cfg_device: str, status: Option<Status>, audio_only: bool) -> str {
+    if status is .Some(st) && !st.device_name.is_empty() {
+        return st.device_name.clone()
+    }
+    if audio_only {
+        return "SoundCloud Mode"
+    }
+    cfg_device.clone()
+}
+
+pub fn status_volume_percent(status: Status) -> i64 {
+    let max_steps = if status.volume_steps == 0 { 100 } else { status.volume_steps }
+    ((status.volume * 100) / max_steps).to_i64()
+}
+
+pub fn status_now_playing_description(ext: Option<ExternalNowPlaying>, audio_only: bool, status: Option<Status>) -> str {
+    if ext is .Some(e) {
+        let artist = if e.item.artist.is_empty() { source_label_str(e.item.source) } else { e.item.artist.clone() }
+        let dur = format_duration_ms(e.position_ms)
+        if e.item.duration_ms > 0 {
+            dur.push(" / ${format_duration_ms(e.item.duration_ms)}")
+        }
+        let suffix = if e.paused { " · Paused" } else { "" }
+        return "**${e.item.title}** — ${artist}\n*Source:* ${source_label_str(e.item.source)}${suffix} (`${dur}`)"
+    }
+    if !audio_only && status is .Some(st) && st.track is .Some(t) {
+        let artists = std.text.join(t.artists, ", ")
+        let artist_text = if artists.is_empty() { "Unknown Artist" } else { artists }
+        return "**${t.name}** — ${artist_text}\n*Album:* ${t.album} (`${format_duration_ms(t.position_ms)} / ${format_duration_ms(t.duration_ms)}`)"
+    }
+    ""
+}
+
+pub fn format_queue_message_description(ext: Option<ExternalNowPlaying>, audio_only: bool, status: Option<Status>, upcoming: Vec<QueueItem>, will_resume_spot: bool) -> (str, bool) {
+    let desc = ""
+    let paused = false
+    if ext is .Some(e) {
+        let src_label = source_label_str(e.item.source)
+        if e.paused {
+            src_label.push(" · Paused")
+            paused = true
+        }
+        let dur = format_duration_ms(e.position_ms)
+        if e.item.duration_ms > 0 {
+            dur.push(" / ${format_duration_ms(e.item.duration_ms)}")
+        }
+        desc.push("**Now Playing [${src_label}]:** ${format_item_title(.Some(e.item.clone()))} (`${dur}`)\n\n")
+    } else if !audio_only && status is .Some(st) && !st.stopped && st.track is .Some(t) {
+        let artists = std.text.join(t.artists, ", ")
+        let title_line = if artists.is_empty() { "**${t.name}**" } else { "**${t.name}** — ${artists}" }
+        let state_tag = if st.paused {
+            paused = true
+            "Spotify · Paused"
+        } else {
+            "Spotify"
+        }
+        desc.push("**Now Playing [${state_tag}]:** ${title_line} (`${format_duration_ms(t.position_ms)} / ${format_duration_ms(t.duration_ms)}`)\n\n")
+    } else if audio_only {
+        desc.push("**Now Playing:** Idle (SoundCloud Mode)\n\n")
+    } else {
+        desc.push("**Now Playing:** Idle\n\n")
+    }
+    if upcoming.is_empty() {
+        if audio_only {
+            desc.push("*The queue is currently empty.* Use `/que` to add SoundCloud songs, YouTube links (auto-matched), or search queries.")
+        } else {
+            desc.push("*The queue is currently empty.* Use `/que` to add Spotify or SoundCloud songs, YouTube links, or search queries.")
+        }
+    } else {
+        desc.push("**Up Next (${upcoming.len()}):**\n")
+        for i in 0..upcoming.len() {
+            let item = upcoming[i]
+            let req = if item.requested_by.is_empty() { "" } else { " · <@${item.requested_by}>" }
+            let line = "${i + 1}. `[${source_label_str(item.source)}]` ${format_queue_item_display(item)}${req}\n"
+            if desc.len() + line.len() > 3800 {
+                desc.push("*…and ${upcoming.len() - i} more*\n")
+                break
+            }
+            desc.push(line)
+        }
+    }
+    if will_resume_spot && !audio_only {
+        desc.push("\n*Spotify playback will resume automatically after the queue finishes.*")
+    }
+    (trim_unicode(desc), paused)
+}
+
 test "idle timeout volume and invite helpers" {
     assert effective_idle_leave_timeout_ns(true, 0, 999) == 0
     assert effective_idle_leave_timeout_ns(true, 500, 999) == 500
@@ -562,4 +680,15 @@ test "saved session and last playback snapshots" {
     assert saved_paused.volume == 40 && saved_paused.position_ms == 22222 && !saved_paused.was_playing
     assert is_duplicate_column_err("duplicate column name: foo")
     assert format_spotify_link_text(.Some(LinkStatus { linked: true, username: "dj", pending: false }), false) == "Linked (`dj`)"
+}
+
+test "status and queue descriptions" {
+    let playing = Status { connected: true, username: "", device_name: "Kitchen", stopped: false, paused: false, buffering: false, volume: 50, volume_steps: 100, context_uri: "", last_error: "", track: .Some(TrackInfo { uri: "spotify:track:1", name: "Song", artists: ["A"], album: "LP", album_cover_url: "", position_ms: 1500, duration_ms: 90000 }) }
+    let view = status_playback_view(.None, false, .Some(playing.clone()))
+    assert view.state == "Playing (Spotify)" && !view.paused
+    assert status_device_name("Default", .Some(playing.clone()), false) == "Kitchen"
+    assert status_volume_percent(playing.clone()) == 50
+    assert status_now_playing_description(.None, false, .Some(playing.clone())).contains("**Song** — A")
+    let empty_q = format_queue_message_description(.None, false, .Some(playing), [], false)
+    assert empty_q.0.contains("Now Playing [Spotify]") && empty_q.0.contains("queue is currently empty")
 }
