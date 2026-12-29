@@ -74,6 +74,7 @@ yet — they are listed last as blocked decisions, not silently dropped.
 - [x] Song benchmark anomaly and seek helpers — `blood/benchmark_pure.blood`
 - [x] Session snapshot builders and cgroup CPU helpers — `blood/bot_pure.blood`,
       `blood/metrics_pure.blood`
+- [x] Status and queue description helpers — `blood/bot_pure.blood`
 
 ## Remaining
 
