@@ -1,0 +1,105 @@
+namespace musicbot
+
+// Remaining pure Discord/OAuth reply strings and skip-snapshot helpers.
+// Live I/O stays out of scope.
+
+pub const LINK_ALREADY_LINKED_MSG: str = "Your Spotify account is already linked. Run `/join` in a voice channel to listen, or `/unlink` to switch accounts."
+pub const LINK_COMPLETING_MSG: str = "Completing Spotify login..."
+pub const LEAVE_NOT_CONNECTED_MSG: str = "I'm not connected to a voice channel in this server."
+pub const LEAVE_ALREADY_GONE_MSG: str = "No longer connected to a voice channel in this server."
+pub const HISTORY_UNAVAILABLE_MSG: str = "Play history storage is unavailable."
+pub const BENCHMARKS_UNAVAILABLE_MSG: str = "Song benchmark storage is unavailable."
+pub const QUALITY_UNAVAILABLE_MSG: str = "Live audio quality switching is unavailable on this session."
+pub const QUEUE_LOAD_FAILED_PREFIX: str = "Could not load queue: "
+pub const INVALID_CALLBACK_URL_MSG: str = "invalid callback URL; paste the full redirected URL including ?code=...&state=..."
+pub const OAUTH_STATE_MISSING_MSG: str = "missing OAuth state parameter"
+pub const OAUTH_NO_PENDING_MSG: str = "no matching pending /link session found; run /link to generate a new link"
+pub const OAUTH_EXPIRED_MSG: str = "Spotify authorization link expired; run /link again"
+
+pub struct SpotifyResumeSnapshot {
+    pub context_uri: str
+    pub track_uri: str
+    pub position_ms: i64
+    pub was_playing: bool
+    pub advance_next: bool
+}
+
+pub fn skip_resume_snapshot(status_ok: bool, stopped: bool, track_uri: str, context_uri: str, last_context: str, last_track: str) -> Option<SpotifyResumeSnapshot> {
+    if status_ok && !stopped && !track_uri.is_empty() {
+        if context_uri.is_empty() {
+            return .None
+        }
+        return .Some(SpotifyResumeSnapshot {
+            context_uri: context_uri.clone(),
+            track_uri: track_uri.clone(),
+            position_ms: 0,
+            was_playing: true,
+            advance_next: true,
+        })
+    }
+    if !last_context.is_empty() && !last_track.is_empty() {
+        return .Some(SpotifyResumeSnapshot {
+            context_uri: last_context.clone(),
+            track_uri: last_track.clone(),
+            position_ms: 0,
+            was_playing: true,
+            advance_next: true,
+        })
+    }
+    .None
+}
+
+pub fn should_resume_saved_spotify(audio_only: bool, snap: Option<SpotifyResumeSnapshot>) -> bool {
+    if audio_only {
+        return false
+    }
+    let .Some(s) = snap else { return false }
+    s.was_playing && (!s.context_uri.is_empty() || !s.track_uri.is_empty())
+}
+
+pub fn oauth_denied_message(oauth_err: str, oauth_desc: str) -> str {
+    let desc = trim_unicode(oauth_desc)
+    let detail = if desc.is_empty() { oauth_err.clone() } else { desc }
+    "spotify authorization denied: ${detail}"
+}
+
+pub fn callback_url_valid(raw_url: str) -> bool {
+    parse_callback_url(raw_url) is .Some(_)
+}
+
+pub fn queue_load_failed_message(err: str) -> str {
+    "${QUEUE_LOAD_FAILED_PREFIX}${err}"
+}
+
+pub fn unlink_failed_message(err: str) -> str {
+    "Failed to unlink Spotify account: ${err}"
+}
+
+pub fn link_start_failed_message(err: str) -> str {
+    "Could not start Spotify linking: ${err}"
+}
+
+pub fn link_complete_failed_message(err: str) -> str {
+    "Could not complete Spotify linking: ${err}"
+}
+
+test "remaining reply and skip snapshot helpers" {
+    assert LINK_ALREADY_LINKED_MSG.contains("already linked")
+    assert LEAVE_NOT_CONNECTED_MSG.contains("not connected")
+    assert HISTORY_UNAVAILABLE_MSG.contains("unavailable")
+    let live = skip_resume_snapshot(true, false, "spotify:track:1", "spotify:album:1", "", "")
+    assert live.is_some()
+    let .Some(snap) = live else { return }
+    assert snap.advance_next && snap.context_uri == "spotify:album:1"
+    assert skip_resume_snapshot(true, false, "spotify:track:1", "", "", "") is .None
+    let fallback = skip_resume_snapshot(false, true, "", "", "ctx", "trk")
+    assert fallback.is_some()
+    assert should_resume_saved_spotify(false, fallback)
+    assert !should_resume_saved_spotify(true, fallback)
+    assert oauth_denied_message("access_denied", "") == "spotify authorization denied: access_denied"
+    assert oauth_denied_message("access_denied", " user ") == "spotify authorization denied: user"
+    assert callback_url_valid("http://127.0.0.1/callback?code=abc&state=xyz")
+    assert !callback_url_valid("http://127.0.0.1/callback")
+    assert queue_load_failed_message("db") == "Could not load queue: db"
+    assert unlink_failed_message("io") == "Failed to unlink Spotify account: io"
+}
