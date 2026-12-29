@@ -1,0 +1,160 @@
+namespace musicbot
+
+// Pure stream-URL cache helpers from `internal/discordbot/queue_controller.go`.
+// Live resolve/player I/O stays out of scope. Times are `i64` nanoseconds.
+
+pub const DEFAULT_STREAM_CACHE_TTL_NS: i64 = 3 * 3600 * 1000 * 1000 * 1000
+pub const STREAM_CACHE_MAX_ENTRIES: u64 = 128
+
+pub struct CachedStreamEntry {
+    pub stream_url: str
+    pub http_headers: Map<str, str>
+    pub resolved_at_ns: i64
+}
+
+pub struct StreamCache {
+    pub entries: Map<str, CachedStreamEntry>
+    pub ttl_ns: i64
+}
+
+pub struct CachedStreamHit {
+    pub stream_url: str
+    pub http_headers: Map<str, str>
+}
+
+pub fn stream_cache_new(ttl_ns: i64) -> StreamCache {
+    StreamCache { entries: Map.new(), ttl_ns }
+}
+
+pub fn stream_cache_ttl(ttl_ns: i64) -> i64 {
+    if ttl_ns <= 0 { DEFAULT_STREAM_CACHE_TTL_NS } else { ttl_ns }
+}
+
+priv fn clone_header_map(src: Map<str, str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for k in src.keys_view() {
+        let .Some(v) = src.get_view(k) else { continue }
+        out.insert("$k", "$v")
+    }
+    out
+}
+
+priv fn cache_keys(cache: StreamCache) -> Vec<str> {
+    let keys: Vec<str> = Vec.new()
+    for k in cache.entries.keys_view() {
+        keys.push("$k")
+    }
+    keys
+}
+
+priv fn evict_expired(mut cache: StreamCache, now_ns: i64) {
+    let ttl = stream_cache_ttl(cache.ttl_ns)
+    let keys = cache_keys(cache)
+    for key in keys {
+        let .Some(entry) = cache.entries.get_cloned(key) else { continue }
+        if now_ns - entry.resolved_at_ns >= ttl {
+            let _ = cache.entries.remove(key)
+        }
+    }
+}
+
+priv fn evict_oldest(mut cache: StreamCache) {
+    if cache.entries.len() < STREAM_CACHE_MAX_ENTRIES {
+        return
+    }
+    let keys = cache_keys(cache)
+    let oldest_key = ""
+    let oldest_at: i64 = 0
+    let have = false
+    for key in keys {
+        let .Some(entry) = cache.entries.get_cloned(key) else { continue }
+        if !have || entry.resolved_at_ns < oldest_at {
+            have = true
+            oldest_key = key.clone()
+            oldest_at = entry.resolved_at_ns
+        }
+    }
+    if have {
+        let _ = cache.entries.remove(oldest_key)
+    }
+}
+
+pub fn cache_stream(mut cache: StreamCache, track_url: str, stream_url: str, headers: Map<str, str>, resolved_at_ns: i64, now_ns: i64) {
+    let track = trim_unicode(track_url)
+    let stream = trim_unicode(stream_url)
+    if track.is_empty() || stream.is_empty() {
+        return
+    }
+    let resolved = if resolved_at_ns == 0 { now_ns } else { resolved_at_ns }
+    evict_expired(mut cache, now_ns)
+    evict_oldest(mut cache)
+    cache.entries.insert(track, CachedStreamEntry {
+        stream_url: stream,
+        http_headers: clone_header_map(headers),
+        resolved_at_ns: resolved,
+    })
+}
+
+pub fn lookup_cached_stream(mut cache: StreamCache, track_url: str, now_ns: i64) -> Option<CachedStreamHit> {
+    let track = trim_unicode(track_url)
+    if track.is_empty() {
+        return .None
+    }
+    let .Some(entry) = cache.entries.get_cloned(track) else { return .None }
+    let ttl = stream_cache_ttl(cache.ttl_ns)
+    if now_ns - entry.resolved_at_ns >= ttl {
+        let _ = cache.entries.remove(track)
+        return .None
+    }
+    .Some(CachedStreamHit { stream_url: entry.stream_url, http_headers: clone_header_map(entry.http_headers) })
+}
+
+pub fn invalidate_cached_stream(mut cache: StreamCache, track_url: str) {
+    let track = trim_unicode(track_url)
+    if track.is_empty() {
+        return
+    }
+    let _ = cache.entries.remove(track)
+    return
+}
+
+pub fn previous_restarts_current(pos_ms: i64, has_prev: bool) -> bool {
+    !(pos_ms <= 3000 && has_prev)
+}
+
+test "stream cache insert lookup expire and evict" {
+    let cache = stream_cache_new(1000)
+    let headers = Map.new<str, str>()
+    headers.insert("User-Agent", "bot")
+    cache_stream(mut cache, "  https://t/1  ", "  https://cdn/1  ", headers, 10, 10)
+    let .Some(hit) = lookup_cached_stream(mut cache, "https://t/1", 20) else { return }
+    assert hit.stream_url == "https://cdn/1"
+    assert hit.http_headers.lookup("User-Agent") == .Some("bot")
+    assert lookup_cached_stream(mut cache, "https://t/1", 1010) is .None
+    cache_stream(mut cache, "", "https://cdn/x", Map.new(), 0, 50)
+    assert cache.entries.len() == 0
+    cache_stream(mut cache, "https://t/2", "https://cdn/2", Map.new(), 0, 50)
+    let .Some(fresh) = lookup_cached_stream(mut cache, "https://t/2", 50) else { return }
+    assert fresh.stream_url == "https://cdn/2"
+    invalidate_cached_stream(mut cache, "https://t/2")
+    assert lookup_cached_stream(mut cache, "https://t/2", 50) is .None
+    assert previous_restarts_current(3001, true)
+    assert !previous_restarts_current(3000, true)
+    assert previous_restarts_current(0, false)
+}
+
+test "stream cache max entries evicts oldest" {
+    let cache = stream_cache_new(DEFAULT_STREAM_CACHE_TTL_NS)
+    for i in 0..STREAM_CACHE_MAX_ENTRIES {
+        let n = i.to_i64()
+        cache_stream(mut cache, "t${n}", "s${n}", Map.new(), n + 1, 1000)
+    }
+    assert cache.entries.len() == STREAM_CACHE_MAX_ENTRIES
+    cache_stream(mut cache, "t-new", "s-new", Map.new(), 1000, 1000)
+    assert cache.entries.len() == STREAM_CACHE_MAX_ENTRIES
+    assert lookup_cached_stream(mut cache, "t0", 1000) is .None
+    let .Some(kept) = lookup_cached_stream(mut cache, "t1", 1000) else { return }
+    assert kept.stream_url == "s1"
+    let .Some(added) = lookup_cached_stream(mut cache, "t-new", 1000) else { return }
+    assert added.stream_url == "s-new"
+}
