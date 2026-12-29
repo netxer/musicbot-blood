@@ -199,6 +199,49 @@ pub fn canonical_youtube_url(video_id: str) -> str {
     out
 }
 
+/// Whether raw is a SoundCloud search target (`scsearch:` / `scsearch1:`).
+pub fn is_sc_search_target(raw: str) -> bool {
+    let lower = std.text.lower(trim_unicode(raw))
+    lower.starts_with("scsearch:") || lower.starts_with("scsearch1:")
+}
+
+/// Whether a resolve/play target should be treated as YouTube: a YouTube
+/// hint, a `ytsearch:` / `ytsearch1:` query, or a YouTube URL.
+pub fn is_youtube_target(hint: Option<Source>, raw: str) -> bool {
+    if hint is .Some(.YouTube) {
+        return true
+    }
+    let lower = std.text.lower(trim_unicode(raw))
+    if lower.starts_with("ytsearch:") || lower.starts_with("ytsearch1:") {
+        return true
+    }
+    is_youtube_url(raw)
+}
+
+/// Preserve order while dropping blanks and duplicates, like Go
+/// `DedupeNonEmptyStrings`. Empty input yields an empty list.
+pub fn dedupe_non_empty_strings(items: Vec<str>) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for item in items {
+        let trimmed = trim_unicode(item)
+        if trimmed.is_empty() || seen.contains(trimmed) {
+            continue
+        }
+        seen.insert(trimmed.clone())
+        out.push(trimmed)
+    }
+    out
+}
+
+/// First line of `s`, trimmed. Matches Go `firstLine`.
+pub fn first_line(s: str) -> str {
+    if find_substr(s, "\n") is .Some(idx) {
+        return trim_unicode(s[0..idx])
+    }
+    trim_unicode(s)
+}
+
 priv fn is_spotify_host(host: str) -> bool {
     host == "open.spotify.com" || host == "play.spotify.com" || host == "spotify.link" || host == "spoti.fi"
 }
@@ -703,4 +746,24 @@ test "canonical youtube url" {
     assert canonical_youtube_url("dQw4w9WgXcQ") == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
     assert canonical_youtube_url("  dQw4w9WgXcQ ") == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
     assert canonical_youtube_url("a b") == "https://www.youtube.com/watch?v=a+b"
+}
+
+test "dedupe non-empty strings" {
+    let got = dedupe_non_empty_strings([" ", "u1", " u2 ", "u1", "", "u3", "u2"])
+    assert got.len() == 3 && got[0] == "u1" && got[1] == "u2" && got[2] == "u3"
+    assert dedupe_non_empty_strings(["  ", ""]).is_empty()
+}
+
+test "search targets and first line" {
+    assert is_sc_search_target("  SCSEARCH:daft punk ")
+    assert is_sc_search_target("scsearch1:foo")
+    assert !is_sc_search_target("soundcloud.com/artist/track")
+    assert is_youtube_target(.Some(.YouTube), "anything")
+    assert is_youtube_target(.None, "  YTSEARCH:never gonna ")
+    assert is_youtube_target(.None, "ytsearch1:foo")
+    assert is_youtube_target(.None, "https://youtu.be/dQw4w9WgXcQ")
+    assert !is_youtube_target(.Some(.SoundCloud), "https://soundcloud.com/artist/track")
+    assert first_line("alpha\nbeta") == "alpha"
+    assert first_line("  only  ") == "only"
+    assert first_line("  padded \nrest") == "padded"
 }
