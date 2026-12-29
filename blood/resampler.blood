@@ -22,8 +22,8 @@ pub enum ResamplerError {
 }
 
 pub struct Resampler {
-    pub primed: bool
-    pub buf: [[f64; 2]; 885]
+    primed: bool
+    buf: [[f64; 2]; 885]
 }
 
 pub fn new_resampler() -> Resampler {

@@ -27,7 +27,9 @@ pub fn quality_presets() -> Vec<QualityPreset> {
 
 /// Resolve a preset key (case-insensitive, surrounding whitespace ignored).
 pub fn parse_quality_preset(raw: str) -> Option<QualityPreset> {
-    let key = std.text.ascii_lower_str(raw.trim())
+    // Go uses strings.TrimSpace / strings.ToLower (Unicode-aware);
+    // trim_unicode comes from config.blood (same namespace).
+    let key = std.text.lower(trim_unicode(raw))
     for p in move quality_presets() {
         if p.key == key {
             return .Some(p)
@@ -62,6 +64,10 @@ test "parse_quality_preset is case-insensitive and trims" {
     assert parse_quality_preset("  Very_High ") == .Some(QualityPreset { key: "very_high", label: "Very High (256 kbps)", bitrate: 256000 })
     assert parse_quality_preset("lossless_invalid") == .None
     assert parse_quality_preset("") == .None
+    // Audit regression: Unicode whitespace and Unicode case folding.
+    assert parse_quality_preset("${std.text.from_scalar(160)}max") == .Some(QualityPreset { key: "max", label: "Max (510 kbps)", bitrate: 510000 })
+    assert parse_quality_preset("${std.text.from_scalar(12288)}max ") == .Some(QualityPreset { key: "max", label: "Max (510 kbps)", bitrate: 510000 })
+    assert parse_quality_preset("h${std.text.from_scalar(304)}gh") == .Some(QualityPreset { key: "high", label: "High (128 kbps)", bitrate: 128000 })
 }
 
 test "quality label lookup" {
