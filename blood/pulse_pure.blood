@@ -44,6 +44,99 @@ priv fn pulse_underrun_accounting(stream_active: bool, prebuffering: bool, rebuf
     }
 }
 
+priv fn trim_ascii_quotes(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == 34 {
+        start += 1
+    }
+    let end = s.len()
+    while end > start && s.byte(end - 1) == 34 {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+priv fn flush_sink_input(move ids: Vec<str>, cur_id: str, cur_sink: str, cur_app: str, cur_role: str, cur_pid: i64, sink_idx: str, spotify_pid: i64, same_group: Set<i64>) -> Vec<str> {
+    if cur_id.is_empty() || cur_sink != sink_idx {
+        return ids
+    }
+    if cur_app == "musicbot-ext" {
+        return ids
+    }
+    if cur_role == "spotify" {
+        ids.push(cur_id.clone())
+        return ids
+    }
+    if cur_role.is_empty() {
+        if spotify_pid > 0 {
+            if same_group.contains(cur_pid) {
+                ids.push(cur_id.clone())
+            }
+            return ids
+        }
+        ids.push(cur_id.clone())
+    }
+    ids
+}
+
+/// Parse `pactl list sink-inputs` and return Spotify Chrome sink-input IDs
+/// on `sink_idx`. `same_group` holds process IDs in the Spotify process group.
+pub fn select_spotify_sink_inputs(inputs_out: str, sink_idx: str, spotify_pid: i64, same_group: Set<i64>) -> Vec<str> {
+    let ids: Vec<str> = []
+    let cur_id = ""
+    let cur_sink = ""
+    let cur_app = ""
+    let cur_role = ""
+    let cur_pid: i64 = 0
+    for raw_line in inputs_out.split("\n") {
+        let line = trim_unicode(raw_line)
+        if line.starts_with("Sink Input #") {
+            ids = flush_sink_input(move ids, cur_id, cur_sink, cur_app, cur_role, cur_pid, sink_idx, spotify_pid, same_group)
+            cur_id = line[12..line.len()].clone()
+            cur_sink = ""
+            cur_app = ""
+            cur_role = ""
+            cur_pid = 0
+            continue
+        }
+        if line.starts_with("Sink:") {
+            cur_sink = trim_unicode(line[5..line.len()])
+            continue
+        }
+        if line.starts_with("application.name =") {
+            cur_app = trim_ascii_quotes(trim_unicode(line[18..line.len()]))
+            continue
+        }
+        if line.starts_with("musicbot.role =") {
+            cur_role = std.text.lower(trim_ascii_quotes(trim_unicode(line[15..line.len()])))
+            continue
+        }
+        if line.starts_with("application.process.id =") {
+            let val = trim_ascii_quotes(trim_unicode(line[24..line.len()]))
+            let parsed: Option<i64> = try { .Some(std.num.parse_i64(val)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(pid) {
+                cur_pid = pid
+            }
+        }
+    }
+    flush_sink_input(move ids, cur_id, cur_sink, cur_app, cur_role, cur_pid, sink_idx, spotify_pid, same_group)
+}
+
+/// Keep ASCII letters and digits from a session key, defaulting to `guild`.
+pub fn sanitize_key(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) {
+            out.push(s[i..i + 1])
+        }
+    }
+    if out.is_empty() { "guild" } else { out }
+}
+
 test "pulse prebuffer depth and timeout decisions" {
     assert pulse_prebuffer_ready(50, 50, 0, 1200)
     assert !pulse_prebuffer_ready(49, 50, 1199, 1200)
@@ -70,4 +163,53 @@ test "pulse underrun and rebuffer accounting" {
     assert buffering.underruns == 0 && buffering.rebuffers == 0
     let idle = pulse_underrun_accounting(false, false, 25)
     assert idle.underruns == 0 && idle.rebuffers == 0
+}
+
+test "select spotify sink inputs" {
+    let sample = """
+Sink Input #10
+	Sink: 3
+	Properties:
+		application.name = "Google Chrome"
+		application.process.id = "1001"
+		musicbot.role = "spotify"
+
+Sink Input #11
+	Sink: 3
+	Properties:
+		application.name = "Google Chrome"
+		application.process.id = "2002"
+		musicbot.role = "external"
+
+Sink Input #12
+	Sink: 3
+	Properties:
+		application.name = "musicbot-ext"
+		application.process.id = "3003"
+
+Sink Input #13
+	Sink: 4
+	Properties:
+		application.name = "Google Chrome"
+		application.process.id = "4004"
+		musicbot.role = "spotify"
+
+Sink Input #14
+	Sink: 3
+	Properties:
+		application.name = "Google Chrome"
+		application.process.id = "1002"
+"""
+    let same = Set.new<i64>()
+    same.insert(1002)
+    let got = select_spotify_sink_inputs(sample, "3", 1000, same)
+    assert got.len() == 2 && got[0] == "10" && got[1] == "14"
+    let none = Set.new<i64>()
+    let got2 = select_spotify_sink_inputs(sample, "3", 1000, none)
+    assert got2.len() == 1 && got2[0] == "10"
+}
+
+test "sanitize key keeps alphanumerics" {
+    assert sanitize_key("guild-123!") == "guild123"
+    assert sanitize_key("@@@") == "guild"
 }

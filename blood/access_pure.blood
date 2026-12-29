@@ -1,0 +1,80 @@
+namespace musicbot
+
+// Pure access-control decisions from `internal/discordbot/access.go`.
+// Discord permission bits match disgo: Administrator = 1<<3, Manage Guild = 1<<5.
+
+pub const PERMISSION_ADMINISTRATOR: i64 = 8
+pub const PERMISSION_MANAGE_GUILD: i64 = 32
+
+pub struct AccessControl {
+    pub allowed_guilds: Set<u64>
+    pub allowed_users: Set<u64>
+    pub allowed_roles: Set<u64>
+}
+
+pub fn access_control(guild_ids: Vec<u64>, move allowed_users: Set<u64>, move allowed_roles: Set<u64>) -> AccessControl {
+    let guilds = Set.new<u64>()
+    for id in guild_ids {
+        guilds.insert(id)
+    }
+    AccessControl { allowed_guilds: guilds, allowed_users, allowed_roles }
+}
+
+pub fn is_guild_allowed(access: AccessControl, guild_id: u64) -> bool {
+    if access.allowed_guilds.len() == 0 {
+        return true
+    }
+    access.allowed_guilds.contains(guild_id)
+}
+
+pub fn is_member_authorized(access: AccessControl, user_id: u64, role_ids: Vec<u64>) -> bool {
+    if access.allowed_users.len() == 0 && access.allowed_roles.len() == 0 {
+        return true
+    }
+    if access.allowed_users.contains(user_id) {
+        return true
+    }
+    for rid in role_ids {
+        if access.allowed_roles.contains(rid) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn can_force_takeover(access: AccessControl, user_id: u64, role_ids: Vec<u64>, perms: i64) -> bool {
+    if !is_member_authorized(access, user_id, role_ids) {
+        return false
+    }
+    if access.allowed_users.len() > 0 || access.allowed_roles.len() > 0 {
+        return true
+    }
+    (perms & PERMISSION_ADMINISTRATOR) != 0 || (perms & PERMISSION_MANAGE_GUILD) != 0
+}
+
+test "guild allowlist open and restricted" {
+    let open = access_control([], Set.new(), Set.new())
+    assert is_guild_allowed(open, 1) && is_guild_allowed(open, 2)
+    let restricted = access_control([100, 200], Set.new(), Set.new())
+    assert is_guild_allowed(restricted, 100) && is_guild_allowed(restricted, 200)
+    assert !is_guild_allowed(restricted, 300)
+}
+
+test "member authorization and force takeover" {
+    let open = access_control([], Set.new(), Set.new())
+    assert is_member_authorized(open, 10, [])
+    assert !can_force_takeover(open, 10, [], 2048)
+    assert can_force_takeover(open, 10, [], PERMISSION_MANAGE_GUILD)
+    assert can_force_takeover(open, 10, [], PERMISSION_ADMINISTRATOR)
+
+    let users = Set.new<u64>()
+    users.insert(42)
+    let roles = Set.new<u64>()
+    roles.insert(99)
+    let acl = access_control([1], users, roles)
+    assert !is_member_authorized(acl, 7, [8, 9])
+    assert is_member_authorized(acl, 42, [])
+    assert is_member_authorized(acl, 7, [8, 99])
+    assert !can_force_takeover(acl, 7, [8], PERMISSION_ADMINISTRATOR)
+    assert can_force_takeover(acl, 42, [], 0)
+}

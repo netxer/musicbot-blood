@@ -1,0 +1,25 @@
+namespace musicbot
+
+// Pure numeric helpers from Spotify session/manager code.
+
+pub fn abs_diff_i64(a: i64, b: i64) -> i64 {
+    if a >= b { a - b } else { b - a }
+}
+
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    v
+}
+
+test "abs diff and clamp i64" {
+    assert abs_diff_i64(5, 9) == 4
+    assert abs_diff_i64(9, 5) == 4
+    assert clamp_i64(-1, 0, 100) == 0
+    assert clamp_i64(150, 0, 100) == 100
+    assert clamp_i64(40, 0, 100) == 40
+}
