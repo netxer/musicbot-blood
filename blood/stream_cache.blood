@@ -127,14 +127,18 @@ test "stream cache insert lookup expire and evict" {
     let headers = Map.new<str, str>()
     headers.insert("User-Agent", "bot")
     cache_stream(mut cache, "  https://t/1  ", "  https://cdn/1  ", headers, 10, 10)
-    let .Some(hit) = lookup_cached_stream(mut cache, "https://t/1", 20) else { return }
+    let hit_opt = lookup_cached_stream(mut cache, "https://t/1", 20)
+    assert hit_opt.is_some()
+    let .Some(hit) = hit_opt else { return }
     assert hit.stream_url == "https://cdn/1"
     assert hit.http_headers.lookup("User-Agent") == .Some("bot")
     assert lookup_cached_stream(mut cache, "https://t/1", 1010) is .None
     cache_stream(mut cache, "", "https://cdn/x", Map.new(), 0, 50)
     assert cache.entries.len() == 0
     cache_stream(mut cache, "https://t/2", "https://cdn/2", Map.new(), 0, 50)
-    let .Some(fresh) = lookup_cached_stream(mut cache, "https://t/2", 50) else { return }
+    let fresh_opt = lookup_cached_stream(mut cache, "https://t/2", 50)
+    assert fresh_opt.is_some()
+    let .Some(fresh) = fresh_opt else { return }
     assert fresh.stream_url == "https://cdn/2"
     invalidate_cached_stream(mut cache, "https://t/2")
     assert lookup_cached_stream(mut cache, "https://t/2", 50) is .None
@@ -153,8 +157,12 @@ test "stream cache max entries evicts oldest" {
     cache_stream(mut cache, "t-new", "s-new", Map.new(), 1000, 1000)
     assert cache.entries.len() == STREAM_CACHE_MAX_ENTRIES
     assert lookup_cached_stream(mut cache, "t0", 1000) is .None
-    let .Some(kept) = lookup_cached_stream(mut cache, "t1", 1000) else { return }
+    let kept_opt = lookup_cached_stream(mut cache, "t1", 1000)
+    assert kept_opt.is_some()
+    let .Some(kept) = kept_opt else { return }
     assert kept.stream_url == "s1"
-    let .Some(added) = lookup_cached_stream(mut cache, "t-new", 1000) else { return }
+    let added_opt = lookup_cached_stream(mut cache, "t-new", 1000)
+    assert added_opt.is_some()
+    let .Some(added) = added_opt else { return }
     assert added.stream_url == "s-new"
 }

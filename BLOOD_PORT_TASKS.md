@@ -83,6 +83,7 @@ yet — they are listed last as blocked decisions, not silently dropped.
 - [x] /benchmarks description formatting — `blood/bot_pure.blood`
 - [x] Slash-command reply helpers — `blood/bot_pure.blood`
 - [x] Queue coordinator playback reply helpers — `blood/bot_pure.blood`
+- [x] Stream cache TTL and previous-restart helpers — `blood/stream_cache.blood`
 
 ## Remaining
 
