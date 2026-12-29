@@ -1,0 +1,173 @@
+namespace musicbot
+
+// Data-only port of `internal/discordbot/sessions.go`: the
+// `guildSession` data and the `sessionRegistry` by-guild / by-user
+// maps. The Go `voice.Conn`, `voice.OpusFrameProvider`,
+// `spotify.Session`, `songBenchmarkTracker`, `queueCoordinator`, and
+// `idleMonitor` fields are platform-bound and not ported; the Go
+// `sync.Mutex` is dropped (Blood code is single-threaded here —
+// callers serialize access). Go `snowflake.ID` is `u64`. Go's
+// `(guildSession, bool)` returns map to `Option<GuildSession>`.
+
+pub struct GuildSession {
+    pub guild_id: u64
+    pub channel_id: u64
+    pub owner_user_id: u64
+    pub audio_only: bool
+}
+
+pub struct SessionRegistry {
+    pub by_guild: Map<u64, GuildSession>
+    pub by_user: Map<u64, u64>
+}
+
+pub fn registry_new() -> SessionRegistry {
+    SessionRegistry { by_guild: Map.new(), by_user: Map.new() }
+}
+
+pub fn registry_get_by_guild(reg: SessionRegistry, guild_id: u64) -> Option<GuildSession> {
+    reg.by_guild.get_cloned(guild_id)
+}
+
+pub fn registry_get_by_user(reg: SessionRegistry, user_id: u64) -> Option<GuildSession> {
+    let .Some(guild_id) = reg.by_user.lookup(user_id) else { return .None }
+    reg.by_guild.get_cloned(guild_id)
+}
+
+/// Insert or replace a session, mirroring Go's `Set`: when replacing
+/// an existing guild session whose owner changed (or the new session
+/// is audio-only), the old owner's by-user mapping is dropped if it
+/// points at this guild. A non-audio-only session evicts any other
+/// guild mapped to the same owner and claims the owner mapping.
+/// Audio-only sessions never claim a by-user mapping.
+pub fn registry_set(mut reg: SessionRegistry, move s: GuildSession) {
+    if reg.by_guild.get_cloned(s.guild_id) is .Some(old) {
+        if old.owner_user_id != s.owner_user_id || s.audio_only {
+            if reg.by_user.lookup(old.owner_user_id) == .Some(s.guild_id) {
+                reg.by_user.remove(old.owner_user_id)
+            }
+        }
+    }
+    if !s.audio_only {
+        if reg.by_user.lookup(s.owner_user_id) is .Some(old_guild) {
+            if old_guild != s.guild_id {
+                reg.by_guild.remove(old_guild)
+            }
+        }
+        reg.by_user.insert(s.owner_user_id, s.guild_id)
+    }
+    reg.by_guild.insert(s.guild_id, s)
+}
+
+pub fn registry_update_channel(mut reg: SessionRegistry, guild_id: u64, channel_id: u64) -> bool {
+    let .Some(s0) = reg.by_guild.get_cloned(guild_id) else { return false }
+    let s = s0
+    s.channel_id = channel_id
+    reg.by_guild.insert(guild_id, s)
+    true
+}
+
+pub fn registry_pop_by_guild(mut reg: SessionRegistry, guild_id: u64) -> Option<GuildSession> {
+    let .Some(s) = reg.by_guild.remove(guild_id) else { return .None }
+    if reg.by_user.lookup(s.owner_user_id) == .Some(guild_id) {
+        reg.by_user.remove(s.owner_user_id)
+    }
+    .Some(s)
+}
+
+pub fn registry_pop_by_user(mut reg: SessionRegistry, user_id: u64) -> Option<GuildSession> {
+    let .Some(guild_id) = reg.by_user.remove(user_id) else { return .None }
+    reg.by_guild.remove(guild_id)
+}
+
+pub fn registry_pop_all(mut reg: SessionRegistry) -> Vec<GuildSession> {
+    let keys: Vec<u64> = Vec.new()
+    for k in reg.by_guild.keys_view() {
+        keys.push(k)
+    }
+    let out: Vec<GuildSession> = Vec.new()
+    for k in keys {
+        if reg.by_guild.remove(k) is .Some(s) {
+            out.push(s)
+        }
+    }
+    reg.by_user.clear()
+    out
+}
+
+pub fn registry_count(reg: SessionRegistry) -> u64 {
+    reg.by_guild.len()
+}
+
+test "registry independent guilds and lifecycle" {
+    let reg = registry_new()
+    registry_set(mut reg, GuildSession { guild_id: 100, channel_id: 101, owner_user_id: 1, audio_only: false })
+    registry_set(mut reg, GuildSession { guild_id: 200, channel_id: 201, owner_user_id: 2, audio_only: false })
+
+    assert registry_get_by_guild(reg, 100).is_some()
+    let .Some(got) = registry_get_by_guild(reg, 100) else { return }
+    assert got.owner_user_id == 1 && got.channel_id == 101
+    assert registry_get_by_user(reg, 2).is_some()
+    let .Some(got) = registry_get_by_user(reg, 2) else { return }
+    assert got.guild_id == 200 && got.channel_id == 201
+
+    assert registry_update_channel(mut reg, 100, 102)
+    assert !registry_update_channel(mut reg, 999, 102)
+    assert registry_get_by_guild(reg, 100).is_some()
+    let .Some(got) = registry_get_by_guild(reg, 100) else { return }
+    assert got.channel_id == 102
+
+    let popped = registry_pop_by_guild(mut reg, 100)
+    assert popped.is_some()
+    let .Some(popped) = popped else { return }
+    assert popped.guild_id == 100
+    assert registry_get_by_user(reg, 1).is_none()
+    assert registry_get_by_guild(reg, 200).is_some()
+
+    let popped = registry_pop_by_user(mut reg, 2)
+    assert popped.is_some()
+    let .Some(popped) = popped else { return }
+    assert popped.guild_id == 200
+    assert registry_get_by_guild(reg, 200).is_none()
+
+    registry_set(mut reg, GuildSession { guild_id: 300, channel_id: 301, owner_user_id: 3, audio_only: false })
+    registry_set(mut reg, GuildSession { guild_id: 400, channel_id: 401, owner_user_id: 4, audio_only: false })
+    assert registry_pop_all(mut reg).len() == 2
+    assert registry_count(reg) == 0
+    assert registry_pop_all(mut reg).len() == 0
+}
+
+test "registry count" {
+    let reg = registry_new()
+    assert registry_count(reg) == 0
+    registry_set(mut reg, GuildSession { guild_id: 1, channel_id: 10, owner_user_id: 100, audio_only: false })
+    registry_set(mut reg, GuildSession { guild_id: 2, channel_id: 20, owner_user_id: 200, audio_only: false })
+    assert registry_count(reg) == 2
+    registry_pop_by_guild(mut reg, 1)
+    assert registry_count(reg) == 1
+}
+
+test "registry set evicts old owner guild and audio-only" {
+    let reg = registry_new()
+    // Same owner moves to a new guild: the old guild is evicted.
+    registry_set(mut reg, GuildSession { guild_id: 1, channel_id: 10, owner_user_id: 100, audio_only: false })
+    registry_set(mut reg, GuildSession { guild_id: 2, channel_id: 20, owner_user_id: 100, audio_only: false })
+    assert registry_get_by_guild(reg, 1).is_none()
+    assert registry_get_by_user(reg, 100).is_some()
+    let .Some(got) = registry_get_by_user(reg, 100) else { return }
+    assert got.guild_id == 2
+
+    // Replacing a guild's owner drops the old owner's mapping.
+    registry_set(mut reg, GuildSession { guild_id: 2, channel_id: 20, owner_user_id: 101, audio_only: false })
+    assert registry_get_by_user(reg, 100).is_none()
+    assert registry_get_by_user(reg, 101).is_some()
+
+    // An audio-only session claims no by-user mapping and drops the
+    // previous owner's mapping for that guild.
+    registry_set(mut reg, GuildSession { guild_id: 2, channel_id: 21, owner_user_id: 102, audio_only: true })
+    assert registry_get_by_user(reg, 101).is_none()
+    assert registry_get_by_user(reg, 102).is_none()
+    assert registry_get_by_guild(reg, 2).is_some()
+    let .Some(got) = registry_get_by_guild(reg, 2) else { return }
+    assert got.channel_id == 21 && got.audio_only
+}

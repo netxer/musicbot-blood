@@ -1,0 +1,202 @@
+namespace musicbot
+
+// Data-only port of the state types and pure helpers from
+// `internal/state/store.go`: QueueItem, SongBenchmark, SavedSession,
+// LastPlayback, PlayHistoryItem, and their constants. The SQLite
+// `Store` itself is not ported (storage decision pending: Blood `sql`
+// package vs. a Go shim). Go `time.Time` values are represented as
+// `i64` nanoseconds since the epoch (0 = zero time); Go `time.Duration`
+// likewise as `i64` nanoseconds. Go `int` fields are `i64`.
+
+pub const LAST_PLAYBACK_TTL_NS: i64 = 24 * 3600 * 1000 * 1000 * 1000
+pub const MAX_PLAY_HISTORY_PER_GUILD: u64 = 200
+
+pub struct QueueItem {
+    pub id: i64
+    pub guild_id: str
+    pub source: str
+    pub url: str
+    pub title: str
+    pub artist: str
+    pub duration_ms: i64
+    pub thumbnail_url: str
+    pub requested_by: str
+    pub created_at_ns: i64
+}
+
+pub struct SongBenchmark {
+    pub id: i64
+    pub guild_id: str
+    pub track_uri: str
+    pub track_name: str
+    pub artists: str
+    pub expected_duration_ms: i64
+    pub played_spotify_ms: i64
+    pub actual_wall_ms: i64
+    pub drift_ms: i64
+    pub speed_ratio: f64
+    pub frames_encoded: i64
+    pub frames_sent: i64
+    pub frames_dropped: i64
+    pub underruns: i64
+    pub underrun_skips: i64
+    pub max_read_gap_ms: i64
+    pub min_send_gap_ms: i64
+    pub max_send_gap_ms: i64
+    pub min_queue_depth: i64
+    pub max_queue_depth: i64
+    pub avg_cpu_pct: f64
+    pub peak_cpu_pct: f64
+    pub cpu_throttled_ms: i64
+    pub pause_count: i64
+    pub seek_count: i64
+    pub end_reason: str
+    pub anomaly: str
+    pub started_at_ns: i64
+    pub ended_at_ns: i64
+}
+
+pub struct SavedSession {
+    pub guild_id: str
+    pub channel_id: str
+    pub owner_user_id: str
+    pub volume: i64
+    pub context_uri: str
+    pub track_uri: str
+    pub position_ms: i64
+    pub was_playing: bool
+    pub audio_only: bool
+    pub ext_source: str
+    pub ext_url: str
+    pub ext_title: str
+    pub ext_artist: str
+    pub ext_duration_ms: i64
+    pub ext_thumbnail_url: str
+    pub ext_position_ms: i64
+    pub ext_was_playing: bool
+    pub ext_paused: bool
+    pub updated_at_ns: i64
+}
+
+pub struct LastPlayback {
+    pub guild_id: str
+    pub owner_user_id: str
+    pub volume: i64
+    pub audio_only: bool
+    pub context_uri: str
+    pub track_uri: str
+    pub track_title: str
+    pub track_artist: str
+    pub position_ms: i64
+    pub ext_source: str
+    pub ext_url: str
+    pub ext_title: str
+    pub ext_artist: str
+    pub ext_duration_ms: i64
+    pub ext_thumbnail_url: str
+    pub ext_position_ms: i64
+    pub left_at_ns: i64
+    pub expires_at_ns: i64
+}
+
+pub struct PlayHistoryItem {
+    pub id: i64
+    pub guild_id: str
+    pub source: str
+    pub url: str
+    pub title: str
+    pub artist: str
+    pub duration_ms: i64
+    pub requested_by: str
+    pub played_at_ns: i64
+}
+
+/// Whether this snapshot contains a resumable Spotify or SoundCloud
+/// track (Go's `LastPlayback.HasTrack`).
+pub fn last_playback_has_track(l: LastPlayback) -> bool {
+    !l.ext_url.is_empty() || !l.track_uri.is_empty() || !l.context_uri.is_empty()
+}
+
+/// `left_at` to store, mirroring Go's `SaveLastPlayback`: a zero
+/// `left_at_ns` defaults to `now_ns`.
+pub fn last_playback_left_at(now_ns: i64, left_at_ns: i64) -> i64 {
+    if left_at_ns == 0 { now_ns } else { left_at_ns }
+}
+
+/// `expires_at` to store, mirroring Go's `SaveLastPlayback`: a zero
+/// `expires_at_ns` defaults to `left_at_ns + LAST_PLAYBACK_TTL_NS`.
+/// Pass the already-resolved `left_at` from `last_playback_left_at`.
+pub fn last_playback_expires_at(left_at_ns: i64, expires_at_ns: i64) -> i64 {
+    if expires_at_ns == 0 { left_at_ns + LAST_PLAYBACK_TTL_NS } else { expires_at_ns }
+}
+
+/// Whether a stored record is expired at `now_ns`, mirroring Go's
+/// `GetLastPlayback` (`!now.Before(expires_at)`) and
+/// `PruneExpiredLastPlayback` (`expires_at <= now`): expired when
+/// `now_ns >= expires_at_ns`.
+pub fn last_playback_expired(now_ns: i64, expires_at_ns: i64) -> bool {
+    now_ns >= expires_at_ns
+}
+
+/// Clamp a position to be non-negative, mirroring the negative-position
+/// clamping in Go's `SaveLastPlayback`.
+pub fn non_negative_ms(ms: i64) -> i64 {
+    if ms < 0 { 0 } else { ms }
+}
+
+/// Go's `boolToInt` for SQLite boolean columns.
+pub fn bool_to_int(b: bool) -> i64 {
+    if b { 1 } else { 0 }
+}
+
+/// Escape `\`, `%`, and `_` for a SQL `LIKE ... ESCAPE '\'` pattern
+/// (Go's `escapeSQLLike`). Backslashes are escaped first so the
+/// backslashes introduced for `%` and `_` are not doubled.
+pub fn escape_sql_like(s: str) -> str {
+    s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+}
+
+fn blank_last_playback() -> LastPlayback {
+    LastPlayback {
+        guild_id: "g", owner_user_id: "u", volume: 50, audio_only: false,
+        context_uri: "", track_uri: "", track_title: "", track_artist: "",
+        position_ms: 0, ext_source: "", ext_url: "", ext_title: "",
+        ext_artist: "", ext_duration_ms: 0, ext_thumbnail_url: "",
+        ext_position_ms: 0, left_at_ns: 0, expires_at_ns: 0,
+    }
+}
+
+test "last playback has track" {
+    assert !last_playback_has_track(blank_last_playback())
+    assert last_playback_has_track(LastPlayback { ext_url: "https://x", ..blank_last_playback() })
+    assert last_playback_has_track(LastPlayback { track_uri: "spotify:track:1", ..blank_last_playback() })
+    assert last_playback_has_track(LastPlayback { context_uri: "spotify:album:1", ..blank_last_playback() })
+}
+
+test "last playback times and expiry" {
+    assert last_playback_left_at(1000, 0) == 1000
+    assert last_playback_left_at(1000, 500) == 500
+    assert last_playback_expires_at(1000, 0) == 1000 + LAST_PLAYBACK_TTL_NS
+    assert last_playback_expires_at(1000, 9000) == 9000
+    assert !last_playback_expired(8999, 9000)
+    assert last_playback_expired(9000, 9000)
+    assert last_playback_expired(9001, 9000)
+    assert LAST_PLAYBACK_TTL_NS == 86400000000000
+}
+
+test "small pure helpers" {
+    assert non_negative_ms(-1) == 0
+    assert non_negative_ms(0) == 0
+    assert non_negative_ms(42) == 42
+    assert bool_to_int(true) == 1
+    assert bool_to_int(false) == 0
+    assert MAX_PLAY_HISTORY_PER_GUILD == 200
+}
+
+test "escape sql like" {
+    assert escape_sql_like("plain") == "plain"
+    assert escape_sql_like("100%") == "100\\%"
+    assert escape_sql_like("a_b") == "a\\_b"
+    assert escape_sql_like("a\\b") == "a\\\\b"
+    assert escape_sql_like("\\%_") == "\\\\\\%\\_"
+}
