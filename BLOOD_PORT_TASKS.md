@@ -76,6 +76,7 @@ yet — they are listed last as blocked decisions, not silently dropped.
       `blood/metrics_pure.blood`
 - [x] Status and queue description helpers — `blood/bot_pure.blood`
 - [x] Slash command catalog — `blood/commands_pure.blood`
+- [x] OAuth landing page data and stats helpers — `blood/oauth_web_pure.blood`
 
 ## Remaining
 
