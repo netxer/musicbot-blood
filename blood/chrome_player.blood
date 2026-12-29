@@ -165,6 +165,59 @@ pub fn encode_player_page_config(cfg: PlayerPageConfig) -> str {
         .replace(std.text.from_scalar(8233), "\\u2029")
 }
 
+@derive(std.Json)
+pub struct WsTokenResponse {
+    pub type: str = "token_response"
+    pub id: i64
+    @std.Json(omit_empty)
+    pub token: str = ""
+    @std.Json(omit_empty)
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct WsPlayerCmd {
+    pub type: str = "cmd"
+    pub id: i64
+    pub action: str
+}
+
+@derive(std.Json)
+pub struct WsPlayerSeekCmd {
+    pub type: str = "cmd"
+    pub id: i64
+    pub action: str = "seek"
+    pub position_ms: i64
+}
+
+@derive(std.Json)
+pub struct WsPlayerVolumeCmd {
+    pub type: str = "cmd"
+    pub id: i64
+    pub action: str = "set_volume"
+    pub volume: f64
+}
+
+/// Outbound `token_response` for the embedded player. Success sets `token`;
+/// failure sets `error`. Matches `respondTokenRequest`.
+pub fn encode_ws_token_response(id: i64, token: Option<str>, error: Option<str>) -> str {
+    let tok = (token ?? "").clone()
+    let err = (error ?? "").clone()
+    std.json.encode(WsTokenResponse { id, token: tok, error: err })
+}
+
+pub fn encode_ws_player_cmd(id: i64, action: str) -> str {
+    std.json.encode(WsPlayerCmd { id, action: action.clone() })
+}
+
+pub fn encode_ws_player_seek(id: i64, position_ms: i64) -> str {
+    std.json.encode(WsPlayerSeekCmd { id, position_ms })
+}
+
+pub fn encode_ws_player_volume(id: i64, volume: f64) -> str {
+    std.json.encode(WsPlayerVolumeCmd { id, volume })
+}
+
 /// Fatal SDK error kinds from `handleWSMessage`. Other kinds stay non-fatal.
 pub fn ws_player_fatal(kind: str) -> Option<WsPlayerFatal> {
     if kind == "authentication_error" {
@@ -254,6 +307,21 @@ test "player page config escapes script-closing text" {
     })
     assert line_sep.contains("\\u2028")
     assert line_sep.contains("\\u2029")
+}
+
+test "outbound token_response and cmd payloads" {
+    let ok = encode_ws_token_response(7, .Some("abc"), .None)
+    assert ok.contains("token_response") && ok.contains("\"id\":7") && ok.contains("abc")
+    assert !ok.contains("error")
+    let bad = encode_ws_token_response(8, .None, .Some("expired"))
+    assert bad.contains("expired") && !bad.contains("\"token\"")
+    let pause = encode_ws_player_cmd(3, "pause")
+    assert pause.contains("\"action\":\"pause\"") && pause.contains("\"id\":3")
+    assert !pause.contains("position_ms") && !pause.contains("volume")
+    let seek = encode_ws_player_seek(4, 1500)
+    assert seek.contains("\"position_ms\":1500")
+    let vol = encode_ws_player_volume(5, 0.8)
+    assert vol.contains("\"volume\":0.8")
 }
 
 test "fatal sdk error kinds" {
