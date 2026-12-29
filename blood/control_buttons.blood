@@ -1,0 +1,69 @@
+namespace musicbot
+
+// Pure Discord control-button specs from `internal/discordbot/controls.go`.
+// Live component send stays out of scope.
+
+pub struct ControlButtonSpec {
+    pub label: str
+    pub custom_id: str
+    pub style: str
+    pub url: str
+}
+
+pub fn pause_resume_button(view: str, paused: bool) -> ControlButtonSpec {
+    let id = make_control_button_id(view, CTRL_ACTION_TOGGLE)
+    if paused {
+        return ControlButtonSpec { label: "Resume", custom_id: id, style: "success", url: "" }
+    }
+    ControlButtonSpec { label: "Pause", custom_id: id, style: "primary", url: "" }
+}
+
+priv fn secondary_button(label: str, view: str, action: str) -> ControlButtonSpec {
+    ControlButtonSpec { label: label.clone(), custom_id: make_control_button_id(view, action), style: "secondary", url: "" }
+}
+
+pub fn status_control_row(paused: bool) -> Vec<ControlButtonSpec> {
+    [
+        secondary_button("Previous", CTRL_VIEW_STATUS, CTRL_ACTION_PREV),
+        pause_resume_button(CTRL_VIEW_STATUS, paused),
+        secondary_button("Next", CTRL_VIEW_STATUS, CTRL_ACTION_NEXT),
+        secondary_button("Refresh", CTRL_VIEW_STATUS, CTRL_ACTION_REFRESH),
+    ]
+}
+
+pub fn status_menu_action_row(invite_url: str) -> Vec<ControlButtonSpec> {
+    let buttons: Vec<ControlButtonSpec> = [
+        secondary_button("Vol -", CTRL_VIEW_STATUS, CTRL_ACTION_VOL_DOWN),
+        secondary_button("Vol +", CTRL_VIEW_STATUS, CTRL_ACTION_VOL_UP),
+        secondary_button("Shuffle", CTRL_VIEW_STATUS, CTRL_ACTION_SHUFFLE),
+        ControlButtonSpec { label: "Leave", custom_id: make_control_button_id(CTRL_VIEW_STATUS, CTRL_ACTION_LEAVE), style: "danger", url: "" },
+    ]
+    if !invite_url.is_empty() {
+        buttons.push(ControlButtonSpec { label: "Invite Bot", custom_id: "", style: "link", url: invite_url.clone() })
+    }
+    buttons
+}
+
+pub fn queue_control_row(paused: bool) -> Vec<ControlButtonSpec> {
+    [
+        secondary_button("Previous", CTRL_VIEW_QUEUE, CTRL_ACTION_PREV),
+        pause_resume_button(CTRL_VIEW_QUEUE, paused),
+        secondary_button("Next", CTRL_VIEW_QUEUE, CTRL_ACTION_NEXT),
+        secondary_button("Shuffle", CTRL_VIEW_QUEUE, CTRL_ACTION_SHUFFLE),
+        secondary_button("Refresh", CTRL_VIEW_QUEUE, CTRL_ACTION_REFRESH),
+    ]
+}
+
+test "control button rows" {
+    let pause = pause_resume_button(CTRL_VIEW_STATUS, false)
+    assert pause.label == "Pause" && pause.style == "primary" && pause.custom_id == "mb:ctrl:status:toggle"
+    let resume = pause_resume_button(CTRL_VIEW_QUEUE, true)
+    assert resume.label == "Resume" && resume.style == "success"
+    let status = status_control_row(false)
+    assert status.len() == 4 && status[1].label == "Pause"
+    let menu = status_menu_action_row("https://discord.com/invite")
+    assert menu.len() == 5 && menu[3].style == "danger" && menu[4].style == "link"
+    assert status_menu_action_row("").len() == 4
+    let queue = queue_control_row(true)
+    assert queue.len() == 5 && queue[1].label == "Resume" && queue[3].label == "Shuffle"
+}

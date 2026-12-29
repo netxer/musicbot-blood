@@ -1,0 +1,50 @@
+namespace musicbot
+
+// Pure active-track benchmark progress from `internal/discordbot/benchmark.go`.
+// Live CPU sampling and persistence stay out of scope.
+
+pub struct ActiveTrackBench {
+    pub playing: bool
+    pub was_paused: bool
+    pub last_wall_at_ns: i64
+    pub last_spotify_pos_ms: i64
+    pub accum_wall_ms: i64
+    pub accum_spotify_ms: i64
+    pub pause_count: i64
+    pub seek_count: i64
+}
+
+pub fn advance_progress(cur: ActiveTrackBench, now_ns: i64, spotify_pos_ms: i64, is_playing: bool, is_paused: bool) -> ActiveTrackBench {
+    let next = cur.clone()
+    if is_paused && !next.was_paused {
+        next.pause_count += 1
+    }
+    next.was_paused = is_paused
+    if next.playing && next.last_wall_at_ns != 0 {
+        let wall_delta_ms = (now_ns - next.last_wall_at_ns) / 1000000
+        let wall = if wall_delta_ms < 0 { 0 } else { wall_delta_ms }
+        let spotify_delta_ms = spotify_pos_ms - next.last_spotify_pos_ms
+        if is_seek_transition(wall, spotify_delta_ms) {
+            next.seek_count += 1
+        } else {
+            next.accum_wall_ms += wall
+            if spotify_delta_ms > 0 {
+                next.accum_spotify_ms += spotify_delta_ms
+            }
+        }
+    }
+    next.last_spotify_pos_ms = spotify_pos_ms
+    next.playing = is_playing
+    next.last_wall_at_ns = if is_playing { now_ns } else { 0 }
+    next
+}
+
+test "benchmark advance progress" {
+    let start = ActiveTrackBench { playing: true, was_paused: false, last_wall_at_ns: 1000000000, last_spotify_pos_ms: 1000, accum_wall_ms: 0, accum_spotify_ms: 0, pause_count: 0, seek_count: 0 }
+    let played = advance_progress(start, 2000000000, 2000, true, false)
+    assert played.accum_wall_ms == 1000 && played.accum_spotify_ms == 1000 && played.seek_count == 0
+    let paused = advance_progress(played, 2500000000, 2000, false, true)
+    assert paused.pause_count == 1 && paused.last_wall_at_ns == 0
+    let seeked = advance_progress(ActiveTrackBench { playing: true, was_paused: false, last_wall_at_ns: 1000000000, last_spotify_pos_ms: 1000, accum_wall_ms: 0, accum_spotify_ms: 0, pause_count: 0, seek_count: 0 }, 1100000000, 8000, true, false)
+    assert seeked.seek_count == 1 && seeked.accum_wall_ms == 0
+}

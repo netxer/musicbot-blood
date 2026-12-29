@@ -1,0 +1,72 @@
+namespace musicbot
+
+// Pure restore/persist helpers from `internal/discordbot/queue_controller.go`.
+// SQLite writes and live stream start stay out of scope.
+
+pub const LEGACY_YOUTUBE_RESTORE_ERR: str = "cannot resume legacy YouTube playback; queue the link again with `/que` to match on Spotify or SoundCloud"
+
+pub fn restore_external_needed(saved: SavedSession) -> bool {
+    !saved.ext_url.is_empty() && (saved.ext_was_playing || saved.ext_paused)
+}
+
+pub fn restore_external_source(saved: SavedSession) -> str {
+    if !saved.ext_source.is_empty() {
+        return saved.ext_source.clone()
+    }
+    try { source_key(classify_input(saved.ext_url)?.source) } catch {
+        ClassifyError.Empty => "",
+        ClassifyError.UnsupportedScheme { .. } => "",
+        ClassifyError.UnsupportedHost { .. } => "",
+    }
+}
+
+pub fn restore_external_item(guild_id: str, saved: SavedSession, source: str) -> QueueItem {
+    let title = if saved.ext_title.is_empty() { saved.ext_url.clone() } else { saved.ext_title.clone() }
+    QueueItem {
+        id: 0,
+        guild_id: guild_id.clone(),
+        source: source.clone(),
+        url: saved.ext_url.clone(),
+        title,
+        artist: saved.ext_artist.clone(),
+        duration_ms: saved.ext_duration_ms,
+        thumbnail_url: saved.ext_thumbnail_url.clone(),
+        requested_by: "",
+        created_at_ns: 0,
+    }
+}
+
+pub fn last_history_item(history: Vec<QueueItem>) -> Option<QueueItem> {
+    if history.is_empty() {
+        return .None
+    }
+    history.get_cloned(history.len() - 1)
+}
+
+pub fn spotify_ended_at_tail(stopped: bool, paused: bool, prev_paused: bool, cur_uri: str, prev_uri: str, prev_dur_ms: i64, prev_pos_ms: i64, cur_pos_ms: i64) -> bool {
+    stopped || (paused && !prev_paused && cur_uri == prev_uri && prev_dur_ms > 0 && prev_pos_ms >= prev_dur_ms - 6000 && cur_pos_ms <= 2000)
+}
+
+pub fn queue_spotify_tick_update(observed_playing: bool, max_pos_ms: i64, dur_ms: i64, tick: PositionTick) -> (bool, i64, i64) {
+    let playing = observed_playing || (!tick.paused && !tick.loading)
+    let max_pos = if tick.position_ms > max_pos_ms { tick.position_ms } else { max_pos_ms }
+    let dur = if tick.duration_ms > 0 { tick.duration_ms } else { dur_ms }
+    (playing, max_pos, dur)
+}
+
+test "restore external and queue spotify tick helpers" {
+    let saved = SavedSession { guild_id: "g", channel_id: "1", owner_user_id: "2", volume: 40, context_uri: "", track_uri: "", position_ms: 0, was_playing: false, audio_only: true, ext_source: "", ext_url: "https://soundcloud.com/a/b", ext_title: "", ext_artist: "A", ext_duration_ms: 90000, ext_thumbnail_url: "", ext_position_ms: 1500, ext_was_playing: true, ext_paused: false, updated_at_ns: 0 }
+    assert restore_external_needed(saved.clone())
+    let src = restore_external_source(saved.clone())
+    assert src == "soundcloud"
+    let item = restore_external_item("g", saved, src)
+    assert item.title == "https://soundcloud.com/a/b" && item.source == "soundcloud"
+    assert last_history_item([]) is .None
+    assert last_history_item([item.clone()]).is_some()
+    assert spotify_ended_at_tail(true, false, false, "", "x", 0, 0, 0)
+    assert spotify_ended_at_tail(false, true, false, "x", "x", 10000, 5000, 100)
+    assert !spotify_ended_at_tail(false, true, true, "x", "x", 10000, 5000, 100)
+    let tick = PositionTick { track_uri: "spotify:track:1", position_ms: 4000, duration_ms: 90000, paused: false, loading: false }
+    let upd = queue_spotify_tick_update(false, 1000, 0, tick)
+    assert upd.0 && upd.1 == 4000 && upd.2 == 90000
+}

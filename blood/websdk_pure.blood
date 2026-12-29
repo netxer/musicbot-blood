@@ -1,0 +1,149 @@
+namespace musicbot
+
+// Pure Web Playback SDK session snapshot helpers from `internal/spotify/manager.go`.
+// Chrome, WebSocket, and token HTTP stay out of scope.
+
+pub struct WebsdkPlaybackState {
+    pub connected: bool
+    pub username: str
+    pub device_name: str
+    pub stopped: bool
+    pub paused: bool
+    pub buffering: bool
+    pub volume: f64
+    pub context_uri: str
+    pub last_error: str
+    pub track: Option<TrackInfo>
+    pub base_pos_ms: i64
+    pub state_updated_at_ns: i64
+}
+
+pub struct ApplyPlayerStateResult {
+    pub state: WebsdkPlaybackState
+    pub reset_for_stop: bool
+    pub reset_for_track: bool
+}
+
+pub fn websdk_current_pos_ms(state: WebsdkPlaybackState, now_ns: i64) -> i64 {
+    let .Some(track) = state.track else { return 0 }
+    let pos = state.base_pos_ms
+    if !state.stopped && !state.paused && !state.buffering && state.state_updated_at_ns != 0 {
+        pos += (now_ns - state.state_updated_at_ns) / 1000000
+    }
+    if pos < 0 {
+        pos = 0
+    }
+    if track.duration_ms > 0 && pos > track.duration_ms {
+        pos = track.duration_ms
+    }
+    pos
+}
+
+pub fn websdk_snapshot_status(state: WebsdkPlaybackState, now_ns: i64) -> Status {
+    let track: Option<TrackInfo> = if state.track is .Some(t) {
+        .Some(TrackInfo {
+            uri: t.uri.clone(),
+            name: t.name.clone(),
+            artists: t.artists.clone(),
+            album: t.album.clone(),
+            album_cover_url: t.album_cover_url.clone(),
+            position_ms: websdk_current_pos_ms(state.clone(), now_ns),
+            duration_ms: t.duration_ms,
+        })
+    } else {
+        .None
+    }
+    Status {
+        connected: state.connected,
+        username: state.username.clone(),
+        device_name: state.device_name.clone(),
+        stopped: state.stopped,
+        paused: state.paused,
+        buffering: state.buffering,
+        volume: std.f64.round(state.volume * 100.0).to_u64(),
+        volume_steps: 100,
+        context_uri: state.context_uri.clone(),
+        last_error: state.last_error.clone(),
+        track,
+    }
+}
+
+pub fn apply_player_state(state: WebsdkPlaybackState, msg: WsInboundMsg, now_ns: i64) -> ApplyPlayerStateResult {
+    let prev_uri = if state.track is .Some(t) { t.uri.clone() } else { "" }
+    let next = state.clone()
+    let reset_for_stop = false
+    let reset_for_track = false
+    if msg.stopped {
+        if !next.stopped {
+            reset_for_stop = true
+        }
+        next.stopped = true
+        next.paused = false
+        next.buffering = false
+        next.context_uri = ""
+        next.track = .None
+        next.base_pos_ms = 0
+        next.state_updated_at_ns = now_ns
+    } else {
+        let new_uri = if msg.track is .Some(t) { t.uri.clone() } else { "" }
+        if !new_uri.is_empty() && new_uri != prev_uri {
+            reset_for_track = true
+        }
+        next.stopped = false
+        next.paused = msg.paused
+        next.buffering = msg.loading
+        next.context_uri = msg.context_uri.clone()
+        next.base_pos_ms = msg.position_ms
+        next.state_updated_at_ns = now_ns
+        if !msg.paused && !msg.loading {
+            next.last_error = ""
+        }
+        if chrome_player_volume(msg.volume) is .Some(v) {
+            next.volume = v
+        }
+        if msg.track is .Some(t) {
+            next.track = .Some(TrackInfo {
+                uri: t.uri.clone(),
+                name: t.name.clone(),
+                artists: t.artists.clone(),
+                album: t.album.clone(),
+                album_cover_url: t.cover_url.clone(),
+                position_ms: msg.position_ms,
+                duration_ms: msg.duration_ms,
+            })
+        } else {
+            next.track = .None
+        }
+    }
+    ApplyPlayerStateResult { state: next, reset_for_stop, reset_for_track }
+}
+
+pub fn apply_position_tick(state: WebsdkPlaybackState, msg: WsInboundMsg, now_ns: i64) -> WebsdkPlaybackState {
+    let next = state.clone()
+    if msg.uri.is_empty() {
+        return next
+    }
+    let .Some(track) = next.track else { return next }
+    if next.stopped || track.uri != msg.uri {
+        return next
+    }
+    if !msg.paused && !msg.loading {
+        next.base_pos_ms = msg.position_ms
+        next.state_updated_at_ns = now_ns
+    }
+    next
+}
+
+test "websdk position snapshot and player state" {
+    let track = TrackInfo { uri: "spotify:track:1", name: "S", artists: ["A"], album: "LP", album_cover_url: "", position_ms: 1000, duration_ms: 5000 }
+    let state = WebsdkPlaybackState { connected: true, username: "u", device_name: "d", stopped: false, paused: false, buffering: false, volume: 0.5, context_uri: "ctx", last_error: "", track: .Some(track), base_pos_ms: 1000, state_updated_at_ns: 1000000000 }
+    assert websdk_current_pos_ms(state.clone(), 1500000000) == 1500
+    let snap = websdk_snapshot_status(state.clone(), 1500000000)
+    assert snap.volume == 50 && snap.track is .Some(_)
+    let stopped = apply_player_state(state.clone(), WsInboundMsg { type: "state", id: 0, device_id: "", kind: "", message: "", level: "", text: "", ok: false, error: "", stopped: true, paused: false, loading: false, uri: "", position_ms: 0, duration_ms: 0, context_uri: "", volume: .None, track: .None }, 2000000000)
+    assert stopped.reset_for_stop && stopped.state.stopped && stopped.state.track is .None
+    let next_track = apply_player_state(state.clone(), WsInboundMsg { type: "state", id: 0, device_id: "", kind: "", message: "", level: "", text: "", ok: false, error: "", stopped: false, paused: false, loading: false, uri: "", position_ms: 0, duration_ms: 8000, context_uri: "ctx2", volume: .Some(1.5), track: .Some(WsTrack { name: "N", artists: ["B"], album: "", cover_url: "", uri: "spotify:track:2" }) }, 2000000000)
+    assert next_track.reset_for_track && next_track.state.volume == 1.0
+    let ticked = apply_position_tick(state, WsInboundMsg { type: "tick", id: 0, device_id: "", kind: "", message: "", level: "", text: "", ok: false, error: "", stopped: false, paused: false, loading: false, uri: "spotify:track:1", position_ms: 2200, duration_ms: 5000, context_uri: "", volume: .None, track: .None }, 3000000000)
+    assert ticked.base_pos_ms == 2200
+}
