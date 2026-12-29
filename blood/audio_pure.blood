@@ -1,0 +1,87 @@
+namespace musicbot
+
+// Pure audio-sender, pipeline gap, and Spotify play-retry helpers.
+// Live UDP/Opus/HTTP stays out of scope.
+
+pub const MAX_ACTIVE_UNDERRUN_TICKS: i64 = 150
+pub const SILENCE_FRAMES_TO_SEND: i64 = 5
+pub const PLAY_RETRY_BACKOFFS_NS: [i64; 4] = [500000000, 1000000000, 1500000000, 2000000000]
+
+pub struct SendGapStats {
+    pub min_send_gap_ms: i64
+    pub max_send_gap_ms: i64
+    pub has_send_gap: bool
+    pub last_audio_write_ns: i64
+}
+
+pub fn record_send_gap(stats: SendGapStats, now_ns: i64) -> SendGapStats {
+    let next = stats.clone()
+    if next.last_audio_write_ns != 0 {
+        let gap_ms = (now_ns - next.last_audio_write_ns) / 1000000
+        if !next.has_send_gap || gap_ms < next.min_send_gap_ms {
+            next.min_send_gap_ms = gap_ms
+        }
+        if !next.has_send_gap || gap_ms > next.max_send_gap_ms {
+            next.max_send_gap_ms = gap_ms
+        }
+        next.has_send_gap = true
+    }
+    next.last_audio_write_ns = now_ns
+    next
+}
+
+pub fn next_max_gap_ms(cur: i64, gap_ms: i64) -> i64 {
+    if gap_ms > cur { gap_ms } else { cur }
+}
+
+pub fn should_log_throttled(prev_ns: i64, now_ns: i64, interval_ns: i64) -> bool {
+    !(prev_ns != 0 && now_ns - prev_ns < interval_ns)
+}
+
+pub fn underrun_should_send_silence(prebuffering: bool, active: bool, consecutive: i64) -> bool {
+    if prebuffering {
+        return true
+    }
+    active && consecutive < MAX_ACTIVE_UNDERRUN_TICKS
+}
+
+pub fn next_consecutive_underruns(prebuffering: bool, active: bool, consecutive: i64) -> i64 {
+    if prebuffering {
+        return 0
+    }
+    if active {
+        return consecutive + 1
+    }
+    0
+}
+
+pub fn play_retry_backoff_ns(attempt: i64) -> Option<i64> {
+    if attempt < 0 || attempt >= 4 {
+        return .None
+    }
+    .Some(PLAY_RETRY_BACKOFFS_NS[attempt.to_u64()])
+}
+
+pub fn websdk_track_ready(closed: bool, stopped: bool, buffering: bool, track_uri: str, expected_uri: str) -> bool {
+    !closed && !stopped && !buffering && !track_uri.is_empty() && (expected_uri.is_empty() || track_uri == expected_uri)
+}
+
+test "audio gap underrun and play retry helpers" {
+    let start = SendGapStats { min_send_gap_ms: 0, max_send_gap_ms: 0, has_send_gap: false, last_audio_write_ns: 0 }
+    let first = record_send_gap(start, 1000000000)
+    assert !first.has_send_gap && first.last_audio_write_ns == 1000000000
+    let second = record_send_gap(first, 1020000000)
+    assert second.has_send_gap && second.min_send_gap_ms == 20 && second.max_send_gap_ms == 20
+    assert next_max_gap_ms(10, 25) == 25
+    assert should_log_throttled(0, 10, 100)
+    assert !should_log_throttled(10, 50, 100)
+    assert underrun_should_send_silence(true, false, 0)
+    assert underrun_should_send_silence(false, true, 149)
+    assert !underrun_should_send_silence(false, true, 150)
+    assert next_consecutive_underruns(true, true, 4) == 0
+    assert next_consecutive_underruns(false, true, 4) == 5
+    assert play_retry_backoff_ns(0) == .Some(500000000)
+    assert play_retry_backoff_ns(4) is .None
+    assert websdk_track_ready(false, false, false, "spotify:track:1", "")
+    assert !websdk_track_ready(false, false, true, "spotify:track:1", "spotify:track:1")
+}

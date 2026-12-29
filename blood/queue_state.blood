@@ -1,0 +1,81 @@
+namespace musicbot
+
+// Pure Spotify/external queue-state decisions from `internal/discordbot/queue_controller.go`.
+// Live pause/advance I/O stays out of scope.
+
+pub const ENFORCE_PAUSE_INTERVAL_NS: i64 = 100 * 1000 * 1000
+pub const MAX_CONSEC_EXTERNAL_ERRORS: i64 = 3
+
+pub fn spotify_context_handoff(has_queued: bool, prev_uri: str, stopped: bool, cur_uri: str) -> bool {
+    has_queued && !prev_uri.is_empty() && !stopped && !cur_uri.is_empty() && cur_uri != prev_uri
+}
+
+pub fn spotify_context_should_start_queue(has_queued: bool, prev_uri: str, stopped: bool, paused: bool, prev_paused: bool, cur_uri: str, prev_dur_ms: i64, prev_pos_ms: i64, cur_pos_ms: i64) -> bool {
+    has_queued && !prev_uri.is_empty() && spotify_ended_at_tail(stopped, paused, prev_paused, cur_uri, prev_uri, prev_dur_ms, prev_pos_ms, cur_pos_ms)
+}
+
+pub fn queue_spotify_near_end(dur_ms: i64, max_pos_ms: i64, elapsed_ns: i64) -> bool {
+    if dur_ms <= 0 {
+        return false
+    }
+    let wall_need_ms = if dur_ms - 4000 > 1000 { dur_ms - 4000 } else { 1000 }
+    max_pos_ms >= dur_ms - 6000 || elapsed_ns >= wall_need_ms * 1000000
+}
+
+pub fn queue_spotify_finished_paused(observed_playing: bool, paused: bool, cur_pos_ms: i64, dur_ms: i64, max_pos_ms: i64, elapsed_ns: i64) -> bool {
+    observed_playing && paused && cur_pos_ms <= 2000 && queue_spotify_near_end(dur_ms, max_pos_ms, elapsed_ns)
+}
+
+pub fn queue_spotify_stopped_after_play(observed_playing: bool, stopped: bool, cur_uri: str) -> bool {
+    observed_playing && (stopped || cur_uri.is_empty())
+}
+
+pub fn queue_spotify_jumped_track(observed_playing: bool, cur_uri: str, item_url: str) -> bool {
+    observed_playing && !cur_uri.is_empty() && cur_uri != item_url
+}
+
+pub fn should_enforce_spotify_pause(last_enforced_ns: i64, now_ns: i64) -> bool {
+    last_enforced_ns == 0 || now_ns - last_enforced_ns >= ENFORCE_PAUSE_INTERVAL_NS
+}
+
+pub fn external_end_reason(natural_eof: bool, play_failed: bool) -> str {
+    if play_failed {
+        return "error"
+    }
+    if !natural_eof {
+        return "stopped"
+    }
+    "completed"
+}
+
+pub fn next_consec_external_errors(prev: i64, natural_eof: bool, play_failed: bool) -> i64 {
+    if !natural_eof && play_failed { prev + 1 } else { 0 }
+}
+
+pub fn too_many_external_errors(consec: i64) -> bool {
+    consec >= MAX_CONSEC_EXTERNAL_ERRORS
+}
+
+pub fn should_invalidate_stream_on_end(natural_eof: bool, play_failed: bool) -> bool {
+    play_failed && !natural_eof
+}
+
+test "queue state handoff finish and error helpers" {
+    assert spotify_context_handoff(true, "a", false, "b")
+    assert !spotify_context_handoff(true, "a", true, "b")
+    assert spotify_context_should_start_queue(true, "a", true, false, false, "", 0, 0, 0)
+    assert queue_spotify_near_end(10000, 5000, 0)
+    assert queue_spotify_finished_paused(true, true, 100, 10000, 5000, 0)
+    assert queue_spotify_stopped_after_play(true, true, "")
+    assert queue_spotify_jumped_track(true, "b", "a")
+    assert should_enforce_spotify_pause(0, 1)
+    assert !should_enforce_spotify_pause(100, 100 + ENFORCE_PAUSE_INTERVAL_NS - 1)
+    assert should_enforce_spotify_pause(100, 100 + ENFORCE_PAUSE_INTERVAL_NS)
+    assert external_end_reason(true, false) == "completed"
+    assert external_end_reason(false, false) == "stopped"
+    assert external_end_reason(true, true) == "error"
+    assert next_consec_external_errors(2, false, true) == 3
+    assert next_consec_external_errors(2, true, true) == 0
+    assert too_many_external_errors(3)
+    assert should_invalidate_stream_on_end(false, true)
+}

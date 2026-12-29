@@ -1,0 +1,78 @@
+namespace musicbot
+
+// Pure play-history record builders and status-menu change keys.
+// SQLite writes and Discord menu refresh stay out of scope.
+
+pub fn spotify_history_item(guild_id: str, status: Option<Status>, now_ns: i64) -> Option<PlayHistoryItem> {
+    let .Some(st) = status else { return .None }
+    if st.stopped || st.paused {
+        return .None
+    }
+    let .Some(track) = st.track else { return .None }
+    let title = trim_unicode(track.name)
+    if title.is_empty() {
+        return .None
+    }
+    .Some(PlayHistoryItem {
+        id: 0,
+        guild_id: guild_id.clone(),
+        source: "spotify",
+        url: trim_unicode(track.uri),
+        title,
+        artist: std.text.join(track.artists, ", "),
+        duration_ms: track.duration_ms,
+        requested_by: "",
+        played_at_ns: now_ns,
+    })
+}
+
+pub fn history_item_ready(item: PlayHistoryItem) -> bool {
+    !trim_unicode(item.url).is_empty() || !trim_unicode(item.title).is_empty()
+}
+
+pub fn normalize_history_record(guild_id: str, item: PlayHistoryItem, now_ns: i64) -> Option<PlayHistoryItem> {
+    let next = item.clone()
+    next.guild_id = guild_id.clone()
+    next.url = normalize_history_url(next.source, next.url)
+    if !history_item_ready(next.clone()) {
+        return .None
+    }
+    if next.played_at_ns == 0 {
+        next.played_at_ns = now_ns
+    }
+    .Some(next)
+}
+
+pub fn spotify_menu_state_key(status: Option<Status>) -> Option<str> {
+    let .Some(st) = status else { return .None }
+    let uri = if st.track is .Some(t) { t.uri.clone() } else { "" }
+    .Some("${st.stopped}|${st.paused}|${uri}")
+}
+
+pub fn menu_state_changed(prev: Option<str>, next: Option<str>) -> bool {
+    let .Some(key) = next else { return false }
+    match prev {
+        .Some(old) => old != key,
+        .None => true,
+    }
+}
+
+test "history record and menu state key helpers" {
+    let playing = Status { connected: true, username: "", device_name: "", stopped: false, paused: false, buffering: false, volume: 50, volume_steps: 100, context_uri: "", last_error: "", track: .Some(TrackInfo { uri: "spotify:track:1", name: " Song ", artists: ["A", "B"], album: "", album_cover_url: "", position_ms: 0, duration_ms: 90000 }) }
+    let hist_opt = spotify_history_item("g", .Some(playing.clone()), 10)
+    assert hist_opt.is_some()
+    let .Some(hist) = hist_opt else { return }
+    assert hist.title == "Song" && hist.artist == "A, B" && hist.source == "spotify"
+    assert spotify_history_item("g", .Some(Status { paused: true, ..playing.clone() }), 10) is .None
+    let raw = PlayHistoryItem { id: 0, guild_id: "", source: "youtube", url: " https://youtu.be/abc ", title: "", artist: "", duration_ms: 0, requested_by: "", played_at_ns: 0 }
+    let ready_opt = normalize_history_record("g", raw, 99)
+    assert ready_opt.is_some()
+    let .Some(ready) = ready_opt else { return }
+    assert ready.guild_id == "g" && ready.played_at_ns == 99
+    let key_opt = spotify_menu_state_key(.Some(playing))
+    assert key_opt.is_some()
+    let .Some(key) = key_opt else { return }
+    assert key == "false|false|spotify:track:1"
+    assert menu_state_changed(.None, .Some(key.clone()))
+    assert !menu_state_changed(.Some(key.clone()), .Some(key))
+}
