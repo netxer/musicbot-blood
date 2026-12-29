@@ -1,0 +1,288 @@
+namespace musicbot
+
+// Pure play-history helpers ported from `internal/state/store.go`:
+// RecordPlayHistory validation/dedup and ListPlayHistory filtering,
+// sorting, limit normalization, and pruning, without SQL.
+
+/// Normalize a history list limit like Go's `ListPlayHistory`:
+/// `<= 0` defaults to 10, `> 25` clamps to 25.
+pub fn normalize_history_limit(limit: i64) -> u64 {
+    if limit <= 0 {
+        10
+    } else if limit > 25 {
+        25
+    } else {
+        limit.to_u64()
+    }
+}
+
+/// Whether an item passes `RecordPlayHistory` validation: a non-empty
+/// trimmed guild id and either a non-empty trimmed url or title.
+pub fn history_is_recordable(item: PlayHistoryItem) -> bool {
+    !item.guild_id.trim().is_empty()
+        && (!item.url.trim().is_empty() || !item.title.trim().is_empty())
+}
+
+/// Whether an item should be recorded given the latest stored item for
+/// the guild, mirroring `RecordPlayHistory`'s consecutive-duplicate rule.
+pub fn should_record_history(latest: Option<PlayHistoryItem>, item: PlayHistoryItem) -> bool {
+    let .Some(last) = latest else { return true }
+    let url = item.url.trim()
+    if !url.is_empty() {
+        return !std.text.eq_fold(last.url.trim(), url)
+    }
+    if std.text.eq_fold(last.title.trim(), item.title.trim())
+        && std.text.eq_fold(last.artist.trim(), item.artist.trim())
+    {
+        return false
+    }
+    true
+}
+
+/// Order items newest-first: `played_at_ns` descending, ties by `id`
+/// descending (Go's `ORDER BY played_at DESC, id DESC`).
+pub fn sort_history_newest_first(items: Vec<PlayHistoryItem>) -> Vec<PlayHistoryItem> {
+    let n = items.len()
+    let out: Vec<PlayHistoryItem> = Vec.new()
+    let selected = Set.new<u64>()
+    for _ in 0..n {
+        let have = false
+        let best_idx: u64 = 0
+        let best_played: i64 = 0
+        let best_id: i64 = 0
+        for i in 0..n {
+            if selected.contains(i) {
+                continue
+            }
+            let .Some(cand) = items.get_view(i) else { continue }
+            if !have
+                || cand.played_at_ns > best_played
+                || (cand.played_at_ns == best_played && cand.id > best_id)
+            {
+                have = true
+                best_idx = i
+                best_played = cand.played_at_ns
+                best_id = cand.id
+            }
+        }
+        if have {
+            if items.get_cloned(best_idx) is .Some(chosen) {
+                out.push(chosen)
+            }
+            selected.insert(best_idx)
+        }
+    }
+    out
+}
+
+/// Sort newest-first and keep the first `cap` items, mirroring the
+/// `pruneQ` retention rule.
+pub fn prune_history(items: Vec<PlayHistoryItem>, cap: u64) -> Vec<PlayHistoryItem> {
+    let sorted = sort_history_newest_first(items)
+    let out: Vec<PlayHistoryItem> = Vec.new()
+    for i in 0..sorted.len() {
+        if i >= cap {
+            return out
+        }
+        if sorted.get_cloned(i) is .Some(item) {
+            out.push(item)
+        }
+    }
+    out
+}
+
+/// Prune to `MAX_PLAY_HISTORY_PER_GUILD`.
+pub fn prune_history_to_cap(items: Vec<PlayHistoryItem>) -> Vec<PlayHistoryItem> {
+    prune_history(items, MAX_PLAY_HISTORY_PER_GUILD)
+}
+
+/// Case-insensitive substring match of the trimmed query against title
+/// or artist; an empty trimmed query matches everything.
+pub fn history_matches_query(item: PlayHistoryItem, query: str) -> bool {
+    let q = query.trim()
+    if q.is_empty() {
+        return true
+    }
+    let needle = std.text.lower(q)
+    std.text.lower(item.title).contains(needle) || std.text.lower(item.artist).contains(needle)
+}
+
+/// Filter by query, sort newest-first, and truncate to the normalized
+/// limit, mirroring `ListPlayHistory`.
+pub fn filter_and_limit_history(
+    items: Vec<PlayHistoryItem>,
+    query: str,
+    limit: i64,
+) -> Vec<PlayHistoryItem> {
+    let matched: Vec<PlayHistoryItem> = Vec.new()
+    for i in 0..items.len() {
+        if items.get_cloned(i) is .Some(item) {
+            if history_matches_query(item, query) {
+                matched.push(item)
+            }
+        }
+    }
+    let sorted = sort_history_newest_first(matched)
+    let cap = normalize_history_limit(limit)
+    let out: Vec<PlayHistoryItem> = Vec.new()
+    for i in 0..sorted.len() {
+        if i >= cap {
+            return out
+        }
+        if sorted.get_cloned(i) is .Some(item) {
+            out.push(item)
+        }
+    }
+    out
+}
+
+priv fn history_item(id: i64, url: str, title: str, artist: str, played_at_ns: i64) -> PlayHistoryItem {
+    PlayHistoryItem {
+        id: id,
+        guild_id: "g1",
+        source: "youtube",
+        url: url.clone(),
+        title: title.clone(),
+        artist: artist.clone(),
+        duration_ms: 1000,
+        requested_by: "u1",
+        played_at_ns: played_at_ns,
+    }
+}
+
+test "history normalize limit" {
+    assert normalize_history_limit(0) == 10
+    assert normalize_history_limit(-1) == 10
+    assert normalize_history_limit(10) == 10
+    assert normalize_history_limit(25) == 25
+    assert normalize_history_limit(26) == 25
+    assert normalize_history_limit(100) == 25
+}
+
+test "history recordable validation" {
+    assert history_is_recordable(history_item(1, "https://x", "Song", "Artist", 100))
+    assert history_is_recordable(history_item(1, "", "Song", "Artist", 100))
+    assert history_is_recordable(history_item(1, "https://x", "", "", 100))
+    assert !history_is_recordable(history_item(1, "", "", "Artist", 100))
+    assert !history_is_recordable(history_item(1, "   ", "  ", "Artist", 100))
+    let no_guild = PlayHistoryItem {
+        guild_id: "   ",
+        ..history_item(1, "https://x", "Song", "Artist", 100)
+    }
+    assert !history_is_recordable(no_guild)
+}
+
+test "history dedup consecutive duplicates" {
+    let last = history_item(1, "https://x/Track", "Song", "Artist", 1000)
+    let same_url = history_item(2, "  https://x/track  ", "Other", "Other", 2000)
+    assert !should_record_history(.Some(last.clone()), same_url)
+
+    let other_url = history_item(3, "https://x/other", "Song", "Artist", 2000)
+    assert should_record_history(.Some(last.clone()), other_url)
+
+    let last_no_url = history_item(1, "", "Song", "Artist", 1000)
+    let same_title_artist = history_item(2, "", "  song  ", "ARTIST", 2000)
+    assert !should_record_history(.Some(last_no_url.clone()), same_title_artist)
+
+    let different_title = history_item(2, "", "Other", "Artist", 2000)
+    assert should_record_history(.Some(last_no_url.clone()), different_title)
+
+    let different_artist = history_item(2, "", "Song", "Other", 2000)
+    assert should_record_history(.Some(last_no_url.clone()), different_artist)
+
+    // No latest item: always record.
+    assert should_record_history(.None, last)
+
+    // Item url present, latest url empty: distinct.
+    let url_item = history_item(2, "https://x/track", "Song", "Artist", 2000)
+    assert should_record_history(.Some(last_no_url), url_item)
+
+    // Item url empty with matching title/artist against latest with url: duplicate.
+    let no_url_item = history_item(2, "", "Song", "Artist", 2000)
+    assert !should_record_history(.Some(last), no_url_item)
+}
+
+test "history sort newest first and tie break" {
+    let items: Vec<PlayHistoryItem> = Vec.new()
+    items.push(history_item(1, "", "a", "", 100))
+    items.push(history_item(2, "", "b", "", 300))
+    items.push(history_item(3, "", "c", "", 200))
+    items.push(history_item(4, "", "d", "", 200))
+    let sorted = sort_history_newest_first(items)
+    assert sorted.len() == 4
+    let .Some(s0) = sorted.get_cloned(0) else { return }
+    let .Some(s1) = sorted.get_cloned(1) else { return }
+    let .Some(s2) = sorted.get_cloned(2) else { return }
+    let .Some(s3) = sorted.get_cloned(3) else { return }
+    assert s0.id == 2
+    assert s1.id == 4
+    assert s2.id == 3
+    assert s3.id == 1
+}
+
+test "history prune cap boundary" {
+    let items: Vec<PlayHistoryItem> = Vec.new()
+    items.push(history_item(1, "", "a", "", 100))
+    items.push(history_item(2, "", "b", "", 500))
+    items.push(history_item(3, "", "c", "", 300))
+    items.push(history_item(4, "", "d", "", 400))
+    items.push(history_item(5, "", "e", "", 200))
+    let pruned = prune_history(items, 3)
+    assert pruned.len() == 3
+    let .Some(p0) = pruned.get_cloned(0) else { return }
+    let .Some(p1) = pruned.get_cloned(1) else { return }
+    let .Some(p2) = pruned.get_cloned(2) else { return }
+    assert p0.id == 2
+    assert p1.id == 4
+    assert p2.id == 3
+    assert prune_history(pruned, 10).len() == 3
+    assert prune_history(pruned, 0).len() == 0
+}
+
+test "history prune to max cap" {
+    let items: Vec<PlayHistoryItem> = Vec.new()
+    for i in 0..205 {
+        let id = i.to_i64()
+        items.push(history_item(id, "", "t", "a", id))
+    }
+    let pruned = prune_history_to_cap(items)
+    assert pruned.len() == MAX_PLAY_HISTORY_PER_GUILD
+    let .Some(first) = pruned.get_cloned(0) else { return }
+    assert first.id == 204
+}
+
+test "history query matching" {
+    let item = history_item(1, "https://x", "Never Gonna Give You Up", "Rick Astley", 100)
+    assert history_matches_query(item, "")
+    assert history_matches_query(item, "   ")
+    assert history_matches_query(item, "gonna")
+    assert history_matches_query(item, "  NEVER  ")
+    assert history_matches_query(item, "astley")
+    assert history_matches_query(item, "RICK")
+    assert !history_matches_query(item, "other")
+}
+
+test "history filter sort and limit combined" {
+    let items: Vec<PlayHistoryItem> = Vec.new()
+    items.push(history_item(1, "", "Alpha Song", "Artist One", 100))
+    items.push(history_item(2, "", "Beta Song", "Artist Two", 400))
+    items.push(history_item(3, "", "Gamma Alpha", "Artist Three", 300))
+    items.push(history_item(4, "", "alpha trio", "Artist Four", 200))
+
+    let filtered = filter_and_limit_history(items, "ALPHA", 2)
+    assert filtered.len() == 2
+    let .Some(f0) = filtered.get_cloned(0) else { return }
+    let .Some(f1) = filtered.get_cloned(1) else { return }
+    assert f0.id == 3
+    assert f1.id == 4
+
+    // limit <= 0 defaults to 10.
+    let all = filter_and_limit_history(items, "", 0)
+    assert all.len() == 4
+    let .Some(a0) = all.get_cloned(0) else { return }
+    assert a0.id == 2
+
+    // Empty filter with explicit limit.
+    let capped = filter_and_limit_history(items, "alpha", 3)
+    assert capped.len() == 3
+}
