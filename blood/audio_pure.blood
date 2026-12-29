@@ -38,21 +38,21 @@ pub fn should_log_throttled(prev_ns: i64, now_ns: i64, interval_ns: i64) -> bool
     !(prev_ns != 0 && now_ns - prev_ns < interval_ns)
 }
 
-pub fn underrun_should_send_silence(prebuffering: bool, active: bool, consecutive: i64) -> bool {
+pub fn underrun_should_send_silence(eof: bool, prebuffering: bool, active: bool, consecutive_after: i64) -> bool {
+    if eof {
+        return false
+    }
     if prebuffering {
         return true
     }
-    active && consecutive < MAX_ACTIVE_UNDERRUN_TICKS
+    active && consecutive_after < MAX_ACTIVE_UNDERRUN_TICKS
 }
 
-pub fn next_consecutive_underruns(prebuffering: bool, active: bool, consecutive: i64) -> i64 {
-    if prebuffering {
+pub fn next_consecutive_underruns(eof: bool, prebuffering: bool, active: bool, consecutive: i64) -> i64 {
+    if eof || prebuffering || !active {
         return 0
     }
-    if active {
-        return consecutive + 1
-    }
-    0
+    consecutive + 1
 }
 
 pub fn play_retry_backoff_ns(attempt: i64) -> Option<i64> {
@@ -75,11 +75,13 @@ test "audio gap underrun and play retry helpers" {
     assert next_max_gap_ms(10, 25) == 25
     assert should_log_throttled(0, 10, 100)
     assert !should_log_throttled(10, 50, 100)
-    assert underrun_should_send_silence(true, false, 0)
-    assert underrun_should_send_silence(false, true, 149)
-    assert !underrun_should_send_silence(false, true, 150)
-    assert next_consecutive_underruns(true, true, 4) == 0
-    assert next_consecutive_underruns(false, true, 4) == 5
+    assert underrun_should_send_silence(false, true, false, 0)
+    assert underrun_should_send_silence(false, false, true, 149)
+    assert !underrun_should_send_silence(false, false, true, 150)
+    assert !underrun_should_send_silence(true, true, true, 1)
+    assert next_consecutive_underruns(false, true, true, 4) == 0
+    assert next_consecutive_underruns(false, false, true, 4) == 5
+    assert next_consecutive_underruns(true, false, true, 4) == 0
     assert play_retry_backoff_ns(0) == .Some(500000000)
     assert play_retry_backoff_ns(4) is .None
     assert websdk_track_ready(false, false, false, "spotify:track:1", "")
