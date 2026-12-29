@@ -1,0 +1,1081 @@
+namespace musicbot
+
+// Pure YouTube HTML/JSON parsers from `internal/media/youtube_resolve.go`:
+// oEmbed, ytInitialPlayerResponse, playlist ytInitialData, chapters, and
+// description tracklists. HTTP fetching stays out of scope.
+// JSON `null` maps to Go zero values.
+
+@derive(Show)
+pub enum YoutubeHtmlError {
+    MissingPlayerResponse
+    ParsePlayerResponse
+    MissingTitle
+    ParseOEmbed
+    EmptyOEmbedTitle
+    ParsePlaylist
+    EmptyPlaylist
+}
+
+pub struct YoutubeWatchDetails {
+    pub track: ResolvedTrack
+    pub short_description: str
+}
+
+@derive(std.Json)
+priv struct YtThumbJson {
+    url: Option<str> = .None
+    width: Option<i64> = .None
+    height: Option<i64> = .None
+}
+
+@derive(std.Json)
+priv struct YtThumbListJson {
+    thumbnails: Option<Vec<YtThumbJson>> = .None
+}
+
+@derive(std.Json)
+priv struct YtVideoDetailsJson {
+    @std.Json(rename: "videoId")
+    video_id: Option<str> = .None
+    title: Option<str> = .None
+    author: Option<str> = .None
+    @std.Json(rename: "lengthSeconds")
+    length_seconds: Option<str> = .None
+    @std.Json(rename: "shortDescription")
+    short_description: Option<str> = .None
+    thumbnail: Option<YtThumbListJson> = .None
+}
+
+@derive(std.Json)
+priv struct YtPlayerResponseJson {
+    @std.Json(rename: "videoDetails")
+    video_details: Option<YtVideoDetailsJson> = .None
+}
+
+@derive(std.Json)
+priv struct YtOEmbedJson {
+    title: Option<str> = .None
+    @std.Json(rename: "author_name")
+    author_name: Option<str> = .None
+    @std.Json(rename: "thumbnail_url")
+    thumbnail_url: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct YtRunJson {
+    text: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct YtTextJson {
+    @std.Json(rename: "simpleText")
+    simple_text: Option<str> = .None
+    runs: Option<Vec<YtRunJson>> = .None
+}
+
+@derive(std.Json)
+priv struct YtVideoRendererJson {
+    @std.Json(rename: "videoId")
+    video_id: Option<str> = .None
+    title: Option<YtTextJson> = .None
+    @std.Json(rename: "ownerText")
+    owner_text: Option<YtTextJson> = .None
+    @std.Json(rename: "longBylineText")
+    long_byline: Option<YtTextJson> = .None
+    @std.Json(rename: "shortBylineText")
+    short_byline: Option<YtTextJson> = .None
+    @std.Json(rename: "lengthText")
+    length_text: Option<YtTextJson> = .None
+    @std.Json(rename: "lengthSeconds")
+    length_seconds: Option<str> = .None
+    @std.Json(rename: "isPlayable")
+    is_playable: Option<bool> = .None
+    thumbnail: Option<YtThumbListJson> = .None
+}
+
+@derive(std.Json)
+priv struct YtChapterRendererJson {
+    title: Option<YtTextJson> = .None
+}
+
+priv fn yt_str(value: Option<str>) -> str {
+    (value ?? "").clone()
+}
+
+priv fn thumbs_from(list: Option<YtThumbListJson>) -> Vec<(str, i64, i64)> {
+    let out: Vec<(str, i64, i64)> = []
+    let .Some(thumbs) = list else { return out }
+    let .Some(items) = thumbs.thumbnails else { return out }
+    for t in items {
+        out.push((yt_str(t.url), t.width ?? 0, t.height ?? 0))
+    }
+    out
+}
+
+priv fn yt_text(field: Option<YtTextJson>) -> str {
+    let .Some(f) = field else { return "" }
+    let simple = trim_unicode(yt_str(f.simple_text))
+    if !simple.is_empty() {
+        return simple
+    }
+    let .Some(runs) = f.runs else { return "" }
+    let out = ""
+    for r in runs {
+        out.push(yt_str(r.text))
+    }
+    trim_unicode(out)
+}
+
+priv fn skip_ascii_ws(s: str, start: u64) -> u64 {
+    let pos = start
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b != 32 && b != 9 && b != 13 && b != 10 {
+            break
+        }
+        pos += 1
+    }
+    pos
+}
+
+priv fn find_balanced_json_object_end(s: str, start: u64) -> Option<u64> {
+    let depth: i64 = 0
+    let in_string = false
+    let escaped = false
+    let i = start
+    while i < s.len() {
+        let c = s.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if c == 92 {
+                escaped = true
+            } else if c == 34 {
+                in_string = false
+            }
+        } else if c == 34 {
+            in_string = true
+        } else if c == 123 {
+            depth += 1
+        } else if c == 125 {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Locate a JS object assignment like `var ytInitialData = {...};` and
+/// return the balanced JSON object string.
+pub fn extract_assigned_json(html: str, var_name: str) -> Option<str> {
+    if var_name.is_empty() {
+        return .None
+    }
+    let search_from: u64 = 0
+    while search_from < html.len() {
+        let .Some(rel) = find_substr(html[search_from..html.len()], var_name) else { return .None }
+        let pos = search_from + rel + var_name.len()
+        search_from = pos
+        let eq = skip_ascii_ws(html, pos)
+        if eq >= html.len() || html.byte(eq) != 61 {
+            continue
+        }
+        let brace = skip_ascii_ws(html, eq + 1)
+        if brace >= html.len() || html.byte(brace) != 123 {
+            continue
+        }
+        if find_balanced_json_object_end(html, brace) is .Some(end) {
+            return .Some(html[brace..end + 1].clone())
+        }
+    }
+    .None
+}
+
+pub fn parse_youtube_oembed(body: str, canonical_url: str) -> ResolvedTrack fails { YoutubeHtmlError } {
+    let parsed = try { std.json.decode<YtOEmbedJson>(body)? } catch {
+        std.json.Bad { .. } => fail .ParseOEmbed,
+    }
+    let title = trim_unicode(yt_str(parsed.title))
+    if title.is_empty() {
+        fail .EmptyOEmbedTitle
+    }
+    ResolvedTrack {
+        source: .YouTube,
+        url: canonical_url.clone(),
+        title,
+        artist: trim_unicode(yt_str(parsed.author_name)),
+        duration_ms: 0,
+        thumbnail_url: trim_unicode(yt_str(parsed.thumbnail_url)),
+    }
+}
+
+pub fn parse_youtube_watch_html(html: str, video_id: str, canonical_url: str) -> ResolvedTrack fails { YoutubeHtmlError } {
+    parse_youtube_watch_details(html, video_id, canonical_url)?.track
+}
+
+pub fn parse_youtube_watch_details(html: str, video_id: str, canonical_url: str) -> YoutubeWatchDetails fails { YoutubeHtmlError } {
+    let .Some(raw) = extract_assigned_json(html, "ytInitialPlayerResponse") else { fail .MissingPlayerResponse }
+    let parsed = try { std.json.decode<YtPlayerResponseJson>(raw)? } catch {
+        std.json.Bad { .. } => fail .ParsePlayerResponse,
+    }
+    let details = parsed.video_details ?? YtVideoDetailsJson {}
+    let title = trim_unicode(yt_str(details.title))
+    if title.is_empty() {
+        fail .MissingTitle
+    }
+    let dur_ms: i64 = 0
+    let secs_raw = trim_unicode(yt_str(details.length_seconds))
+    if !secs_raw.is_empty() {
+        let parsed_secs: Option<i64> = try { .Some(std.num.parse_i64(secs_raw)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if parsed_secs is .Some(secs) && secs > 0 {
+            dur_ms = secs * 1000
+        }
+    }
+    let resp_id = yt_str(details.video_id)
+    let url = if !resp_id.is_empty() {
+        canonical_youtube_url(resp_id)
+    } else if !video_id.is_empty() {
+        canonical_youtube_url(video_id)
+    } else {
+        canonical_url.clone()
+    }
+    YoutubeWatchDetails {
+        track: ResolvedTrack {
+            source: .YouTube,
+            url,
+            title,
+            artist: trim_unicode(yt_str(details.author)),
+            duration_ms: dur_ms,
+            thumbnail_url: pick_thumbnail("", thumbs_from(details.thumbnail)),
+        },
+        short_description: yt_str(details.short_description),
+    }
+}
+
+pub fn parse_youtube_length_ms(length_seconds: str, length_text: str) -> i64 {
+    let secs_raw = trim_unicode(length_seconds)
+    if !secs_raw.is_empty() {
+        let parsed: Option<i64> = try { .Some(std.num.parse_i64(secs_raw)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if parsed is .Some(secs) && secs > 0 {
+            return secs * 1000
+        }
+    }
+    let txt = trim_unicode(length_text)
+    if txt.is_empty() {
+        return 0
+    }
+    let parts = txt.split(":")
+    if parts.len() < 2 || parts.len() > 3 {
+        return 0
+    }
+    let total: i64 = 0
+    for p in parts {
+        let parsed: Option<i64> = try { .Some(std.num.parse_i64(trim_unicode(p))?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let .Some(v) = parsed else { return 0 }
+        if v < 0 {
+            return 0
+        }
+        total = total * 60 + v
+    }
+    total * 1000
+}
+
+priv fn decode_renderer(node: std.json.DocNode) -> Option<YtVideoRendererJson> {
+    try { .Some(std.json.decode<YtVideoRendererJson>(node.encode())?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn walk_playlist(node: std.json.DocNode, max_playlist: i64, mut tracks: Vec<ResolvedTrack>, mut seen: Set<str>) -> bool {
+    if node.is_object() {
+        if node.get("playlistVideoRenderer") is .Some(val) {
+            if tracks.len().to_i64() >= max_playlist {
+                return true
+            }
+            if decode_renderer(val) is .Some(vr) {
+                let id = yt_str(vr.video_id)
+                let playable = vr.is_playable ?? true
+                let title = yt_text(vr.title)
+                let lower_title = std.text.lower(title)
+                if is_valid_youtube_id(id) && playable && !seen.contains(id) && !title.is_empty()
+                    && lower_title != "[deleted video]" && lower_title != "[private video]" && lower_title != "[unavailable video]"
+                {
+                    seen.insert(id.clone())
+                    tracks.push(ResolvedTrack {
+                        source: .YouTube,
+                        url: canonical_youtube_url(id),
+                        title,
+                        artist: first_non_empty([yt_text(vr.short_byline), yt_text(vr.owner_text), yt_text(vr.long_byline)]),
+                        duration_ms: parse_youtube_length_ms(yt_str(vr.length_seconds), yt_text(vr.length_text)),
+                        thumbnail_url: pick_thumbnail("", thumbs_from(vr.thumbnail)),
+                    })
+                    if tracks.len().to_i64() >= max_playlist {
+                        return true
+                    }
+                }
+            }
+        }
+        let fields = node.fields()
+        while fields.next(node) is .Some(f) {
+            if walk_playlist(f.value, max_playlist, mut tracks, mut seen) {
+                return true
+            }
+        }
+    } else if node.is_array() {
+        let elems = node.elems()
+        while elems.next(node) is .Some(e) {
+            if walk_playlist(e, max_playlist, mut tracks, mut seen) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn parse_youtube_playlist_html(html: str, max_playlist: i64) -> Vec<ResolvedTrack> fails { YoutubeHtmlError } {
+    let .Some(raw) = extract_assigned_json(html, "ytInitialData") else { fail .EmptyPlaylist }
+    let parsed: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(raw)?) } catch {
+        std.json.Bad { .. } => fail .ParsePlaylist,
+    }
+    let .Some(doc) = parsed else { fail .ParsePlaylist }
+    let tracks: Vec<ResolvedTrack> = []
+    let seen = Set.new<str>()
+    walk_playlist(doc.root(), max_playlist, mut tracks, mut seen)
+    if tracks.is_empty() {
+        fail .EmptyPlaylist
+    }
+    tracks
+}
+
+priv fn parse_json_millis(node: std.json.DocNode) -> Option<i64> {
+    if node.as_i64() is .Some(v) {
+        return .Some(v)
+    }
+    if node.as_f64() is .Some(f) {
+        return .Some(f.to_i64())
+    }
+    if node.as_str() is .Some(s) {
+        let parsed: Option<i64> = try { .Some(std.num.parse_i64(trim_unicode(s))?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        return parsed
+    }
+    .None
+}
+
+priv fn walk_chapters(node: std.json.DocNode, mut by_start: Map<i64, str>) {
+    if node.is_object() {
+        if node.get("chapterRenderer") is .Some(val) {
+            let decoded: Option<YtChapterRendererJson> = try { .Some(std.json.decode<YtChapterRendererJson>(val.encode())?) } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if decoded is .Some(cr) {
+                if val.get("timeRangeStartMillis") is .Some(ms_node) {
+                    if parse_json_millis(ms_node) is .Some(start_ms) && start_ms >= 0 {
+                        let title = collapse_whitespace(yt_text(cr.title))
+                        if !title.is_empty() && !by_start.contains(start_ms) {
+                            by_start.insert(start_ms, title)
+                        }
+                    }
+                }
+            }
+        }
+        let fields = node.fields()
+        while fields.next(node) is .Some(f) {
+            walk_chapters(f.value, mut by_start)
+        }
+    } else if node.is_array() {
+        let elems = node.elems()
+        while elems.next(node) is .Some(e) {
+            walk_chapters(e, mut by_start)
+        }
+    }
+}
+
+priv fn sort_chapters(entries: Vec<(i64, str)>) -> Vec<(i64, str)> {
+    let out: Vec<(i64, str)> = []
+    let used = Set.new<u64>()
+    while out.len() < entries.len() {
+        let best_i: u64 = 0
+        let best_ms: i64 = 0
+        let found = false
+        for i in 0..entries.len() {
+            if used.contains(i) {
+                continue
+            }
+            if !found || entries[i].0 < best_ms {
+                best_i = i
+                best_ms = entries[i].0
+                found = true
+            }
+        }
+        used.insert(best_i)
+        out.push((entries[best_i].0, entries[best_i].1.clone()))
+    }
+    out
+}
+
+pub fn parse_youtube_chapters_html(html: str) -> Vec<(i64, str)> {
+    let .Some(raw) = extract_assigned_json(html, "ytInitialData") else { return [] }
+    let parsed: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(raw)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(doc) = parsed else { return [] }
+    let by_start = Map.new<i64, str>()
+    walk_chapters(doc.root(), mut by_start)
+    if by_start.len() < 2 {
+        return []
+    }
+    let unsorted: Vec<(i64, str)> = []
+    for k in by_start.keys_view() {
+        let .Some(title) = by_start.get_view(k) else { continue }
+        unsorted.push((k, "$title"))
+    }
+    sort_chapters(unsorted)
+}
+
+priv fn is_ascii_digit_at(s: str, i: u64) -> bool {
+    i < s.len() && std.text.is_ascii_digit(s.byte(i))
+}
+
+priv fn skip_ascii_space_run(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && std.text.is_ascii_space(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn parse_timestamp_at(s: str, start: u64) -> Option<(u64, str)> {
+    let i = start
+    let digits1: u64 = 0
+    while is_ascii_digit_at(s, i) {
+        digits1 += 1
+        i += 1
+    }
+    if digits1 == 0 || i >= s.len() || s.byte(i) != 58 {
+        return .None
+    }
+    i += 1
+    let after_first = i
+    let digits2: u64 = 0
+    while is_ascii_digit_at(s, i) {
+        digits2 += 1
+        i += 1
+    }
+    if i < s.len() && s.byte(i) == 58 {
+        if digits2 < 1 || digits2 > 2 {
+            return .None
+        }
+        i += 1
+        let digits3: u64 = 0
+        while is_ascii_digit_at(s, i) {
+            digits3 += 1
+            i += 1
+        }
+        if digits3 != 2 {
+            return .None
+        }
+        return .Some((i, s[start..i].clone()))
+    }
+    if digits1 < 1 || digits1 > 2 || digits2 != 2 {
+        return .None
+    }
+    .Some((after_first + digits2, s[start..after_first + digits2].clone()))
+}
+
+pub fn parse_timestamp_to_ms(ts: str) -> Option<i64> {
+    let parts = trim_unicode(ts).split(":")
+    if parts.len() < 2 || parts.len() > 3 {
+        return .None
+    }
+    let vals: Vec<i64> = []
+    for p in parts {
+        let parsed: Option<i64> = try { .Some(std.num.parse_i64(trim_unicode(p))?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let .Some(v) = parsed else { return .None }
+        if v < 0 {
+            return .None
+        }
+        vals.push(v)
+    }
+    if vals.len() == 2 {
+        if vals[1] >= 60 {
+            return .None
+        }
+        return .Some((vals[0] * 60 + vals[1]) * 1000)
+    }
+    if vals[1] >= 60 || vals[2] >= 60 {
+        return .None
+    }
+    .Some((vals[0] * 3600 + vals[1] * 60 + vals[2]) * 1000)
+}
+
+priv fn match_track_prefix(s: str, start: u64) -> Option<u64> {
+    let i = start
+    let digits: u64 = 0
+    while is_ascii_digit_at(s, i) && digits < 3 {
+        digits += 1
+        i += 1
+    }
+    if digits == 0 {
+        return .None
+    }
+    i = skip_ascii_space_run(s, i)
+    if i >= s.len() {
+        return .None
+    }
+    let b = s.byte(i)
+    if b != 46 && b != 41 && b != 93 && b != 58 {
+        return .None
+    }
+    .Some(skip_ascii_space_run(s, i + 1))
+}
+
+priv fn match_desc_start(line: str) -> Option<(str, str)> {
+    let i = skip_ascii_space_run(line, 0)
+    let after_prefix = match_track_prefix(line, i)
+    let starts: Vec<u64> = [i]
+    if after_prefix is .Some(p) {
+        starts.push(p)
+    }
+    for st in starts {
+        let j = st
+        if j < line.len() && (line.byte(j) == 91 || line.byte(j) == 40) {
+            j += 1
+        }
+        let .Some(ts) = parse_timestamp_at(line, j) else { continue }
+        let k = ts.0
+        if k < line.len() && (line.byte(k) == 93 || line.byte(k) == 41) {
+            k += 1
+        }
+        let sep = k
+        let spaced = skip_ascii_space_run(line, sep)
+        if spaced < line.len() {
+            let b = line.byte(spaced)
+            if b == 45 || (spaced + 2 < line.len() && line[spaced..].starts_with("–")) || (spaced + 2 < line.len() && line[spaced..].starts_with("—")) || b == 58 || b == 124 {
+                let dash_len: u64 = if b == 45 || b == 58 || b == 124 { 1 } else { 3 }
+                let after = skip_ascii_space_run(line, spaced + dash_len)
+                if after > spaced + dash_len || dash_len > 0 {
+                    if after < line.len() || spaced > sep {
+                        let label = trim_unicode(line[after..line.len()])
+                        if !label.is_empty() {
+                            return .Some((ts.1, label))
+                        }
+                    }
+                }
+            }
+        }
+        if spaced > sep && spaced < line.len() {
+            let label = trim_unicode(line[spaced..line.len()])
+            if !label.is_empty() {
+                return .Some((ts.1, label))
+            }
+        }
+    }
+    .None
+}
+
+priv fn timestamp_ending_at(s: str, end: u64) -> Option<(u64, str)> {
+    if end < 4 {
+        return .None
+    }
+    let i = end
+    if i < 2 || !is_ascii_digit_at(s, i - 1) || !is_ascii_digit_at(s, i - 2) {
+        return .None
+    }
+    i -= 2
+    if i == 0 || s.byte(i - 1) != 58 {
+        return .None
+    }
+    i -= 1
+    let mins: u64 = 0
+    while i > 0 && is_ascii_digit_at(s, i - 1) && mins < 2 {
+        i -= 1
+        mins += 1
+    }
+    if mins == 0 {
+        return .None
+    }
+    if i > 0 && s.byte(i - 1) == 58 {
+        i -= 1
+        let hours: u64 = 0
+        while i > 0 && is_ascii_digit_at(s, i - 1) {
+            i -= 1
+            hours += 1
+        }
+        if hours == 0 {
+            return .None
+        }
+        return .Some((i, s[i..end].clone()))
+    }
+    .Some((i, s[i..end].clone()))
+}
+
+priv fn match_desc_end(line: str) -> Option<(str, str)> {
+    let end = line.len()
+    while end > 0 && std.text.is_ascii_space(line.byte(end - 1)) {
+        end -= 1
+    }
+    if end > 0 && (line.byte(end - 1) == 93 || line.byte(end - 1) == 41) {
+        end -= 1
+    }
+    let .Some(ts) = timestamp_ending_at(line, end) else { return .None }
+    let start = ts.0
+    if start > 0 && (line.byte(start - 1) == 91 || line.byte(start - 1) == 40) {
+        start -= 1
+    }
+    let before = start
+    while before > 0 && std.text.is_ascii_space(line.byte(before - 1)) {
+        before -= 1
+    }
+    if before == start {
+        return .None
+    }
+    let label = trim_unicode(line[0..before])
+    if label.is_empty() {
+        return .None
+    }
+    .Some((label, ts.1))
+}
+
+pub fn parse_description_tracklist(desc: str) -> Vec<(i64, str)> {
+    if trim_unicode(desc).is_empty() {
+        return []
+    }
+    let entries: Vec<(i64, str)> = []
+    let prev: i64 = -1
+    for raw_line in desc.split("\n") {
+        let line = trim_unicode(raw_line)
+        if line.is_empty() {
+            continue
+        }
+        let matched = match_desc_start(line)
+        let pair = if matched is .Some(m) {
+            m
+        } else if match_desc_end(line) is .Some(e) {
+            (e.1, e.0)
+        } else {
+            continue
+        }
+        let label_lower = std.text.lower(pair.1)
+        if label_lower.contains("http://") || label_lower.contains("https://") {
+            continue
+        }
+        let .Some(start_ms) = parse_timestamp_to_ms(pair.0) else { continue }
+        if start_ms < prev {
+            continue
+        }
+        if start_ms == prev && prev >= 0 {
+            continue
+        }
+        let label = collapse_whitespace(pair.1)
+        if label.is_empty() {
+            continue
+        }
+        prev = start_ms
+        entries.push((start_ms, label))
+    }
+    if entries.len() < 2 {
+        return []
+    }
+    entries
+}
+
+priv fn match_strong_track_prefix(s: str) -> Option<u64> {
+    let i = skip_ascii_space_run(s, 0)
+    if i < s.len() && s.byte(i) == 91 {
+        let j = i + 1
+        let digits: u64 = 0
+        while is_ascii_digit_at(s, j) && digits < 3 {
+            digits += 1
+            j += 1
+        }
+        if digits > 0 && j < s.len() && s.byte(j) == 93 {
+            let after = skip_ascii_space_run(s, j + 1)
+            if after > j + 1 {
+                return .Some(after)
+            }
+        }
+    }
+    let j = i
+    let lower_rest = std.text.lower(s[j..s.len()])
+    if lower_rest.starts_with("track") {
+        j += 5
+        j = skip_ascii_space_run(s, j)
+    }
+    if j < s.len() && s.byte(j) == 35 {
+        j += 1
+    }
+    let digits: u64 = 0
+    while is_ascii_digit_at(s, j) && digits < 3 {
+        digits += 1
+        j += 1
+    }
+    if digits == 0 {
+        return .None
+    }
+    j = skip_ascii_space_run(s, j)
+    if j >= s.len() {
+        return .None
+    }
+    let b = s.byte(j)
+    if b != 46 && b != 41 && b != 93 && b != 58 {
+        return .None
+    }
+    let after = skip_ascii_space_run(s, j + 1)
+    if after == j + 1 {
+        return .None
+    }
+    .Some(after)
+}
+
+priv fn match_dash_track(s: str) -> Option<(str, str)> {
+    let i = skip_ascii_space_run(s, 0)
+    let start = i
+    let digits: u64 = 0
+    while is_ascii_digit_at(s, i) && digits < 2 {
+        digits += 1
+        i += 1
+    }
+    if digits == 0 {
+        return .None
+    }
+    if is_ascii_digit_at(s, i) {
+        return .None
+    }
+    let num = s[start..i].clone()
+    i = skip_ascii_space_run(s, i)
+    if i >= s.len() {
+        return .None
+    }
+    let dash_len: u64 = 0
+    if s.byte(i) == 45 {
+        dash_len = 1
+    } else if s[i..s.len()].starts_with("–") {
+        dash_len = 3
+    } else if s[i..s.len()].starts_with("—") {
+        dash_len = 3
+    } else {
+        return .None
+    }
+    let after = skip_ascii_space_run(s, i + dash_len)
+    if after == i + dash_len {
+        return .None
+    }
+    let rest = s[after..s.len()].clone()
+    if rest.is_empty() {
+        return .None
+    }
+    .Some((num, rest))
+}
+
+pub fn strip_chapter_track_number(title: str, strip_dash_prefix: bool) -> str {
+    let s = collapse_whitespace(title)
+    if match_strong_track_prefix(s) is .Some(end) {
+        s = collapse_whitespace(s[end..s.len()])
+    }
+    if match_dash_track(s) is .Some(m) {
+        let num = m.0
+        let rest = m.1
+        let zero_padded = num.len() >= 2 && num.byte(0) == 48
+        if zero_padded || strip_dash_prefix {
+            s = collapse_whitespace(rest)
+        }
+    }
+    s
+}
+
+priv fn count_dash_track_numbers(entries: Vec<(i64, str)>) -> i64 {
+    let n: i64 = 0
+    for e in entries {
+        if match_dash_track(e.1) is .Some(_) {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn normalize_structure_label(s: str) -> str {
+    let lower = std.text.lower(collapse_whitespace(s))
+    let start: u64 = 0
+    while start < lower.len() {
+        let b = lower.byte(start)
+        if b != 58 && b != 45 && b != 46 && b != 33 && b != 63 && b != 40 && b != 41 && b != 91 && b != 93 && b != 32 {
+            break
+        }
+        start += 1
+    }
+    let end = lower.len()
+    while end > start {
+        let b = lower.byte(end - 1)
+        if b != 58 && b != 45 && b != 46 && b != 33 && b != 63 && b != 40 && b != 41 && b != 91 && b != 93 && b != 32 {
+            break
+        }
+        end -= 1
+    }
+    lower[start..end].clone()
+}
+
+priv fn is_verse_structure(norm: str) -> bool {
+    let prefixes = ["pre-chorus", "post-chorus", "verse", "chorus", "bridge", "hook", "drop"]
+    for p in prefixes {
+        if norm.starts_with(p) {
+            let rest = skip_ascii_space_run(norm, p.len())
+            let i = rest
+            while is_ascii_digit_at(norm, i) {
+                i += 1
+            }
+            if i == norm.len() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_song_structure_label(norm: str) -> bool {
+    if norm == "intro" || norm == "outro" || norm == "verse" || norm == "chorus" || norm == "pre-chorus" || norm == "prechorus" || norm == "post-chorus" || norm == "postchorus" || norm == "bridge" || norm == "hook" || norm == "breakdown" || norm == "solo" || norm == "guitar solo" || norm == "drum solo" || norm == "drop" || norm == "build up" || norm == "buildup" || norm == "credits" || norm == "end credits" || norm == "subscribe" || norm == "sponsor" || norm == "thanks for watching" || norm == "end screen" {
+        return true
+    }
+    is_verse_structure(norm)
+}
+
+priv fn is_bookend_label(norm: str) -> bool {
+    norm == "intro" || norm == "outro" || norm == "credits" || norm == "end credits" || norm == "subscribe" || norm == "thanks for watching" || norm == "end screen"
+}
+
+priv fn is_token_char(cp: u32) -> bool {
+    if cp < 128 {
+        let b = cp.to_u8()
+        return std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b)
+    }
+    if std.text.Char.check(cp) is .Some(ch) {
+        return std.text.is_alphanumeric(ch)
+    }
+    false
+}
+
+priv fn looks_like_multi_song_title(title: str) -> bool {
+    let lower = std.text.lower(collapse_whitespace(title))
+    let phrases = ["full album", "greatest hits", "best of", "double cd", "live set", "dj set", "compilation", "megamix", "soundtrack", "discography", "non-stop", "nonstop", "playlist", "album"]
+    for phrase in phrases {
+        if lower.contains(phrase) {
+            return true
+        }
+    }
+    let i: u64 = 0
+    while i < lower.len() {
+        let d = std.text.decode_char(lower, i)
+        if !is_token_char(d.c.to_u64().to_u32()) {
+            i += d.len
+            continue
+        }
+        let start = i
+        while i < lower.len() {
+            let dd = std.text.decode_char(lower, i)
+            if !is_token_char(dd.c.to_u64().to_u32()) {
+                break
+            }
+            i += dd.len
+        }
+        let tok = lower[start..i]
+        if tok == "mix" || tok == "ep" || tok == "ost" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_multi_track_list(raw_entries: Vec<(i64, str)>, parent: ResolvedTrack, max_tracks: i64) -> Vec<ResolvedTrack> {
+    if raw_entries.len() < 2 {
+        return []
+    }
+    let cap = if max_tracks <= 0 { DEFAULT_MAX_PLAYLIST_TRACKS } else { max_tracks }
+    let strip_dash = count_dash_track_numbers(raw_entries) >= 2
+    let timed: Vec<(str, i64)> = []
+    let structure_matches: i64 = 0
+    for i in 0..raw_entries.len() {
+        let e = raw_entries[i]
+        let dur_ms: i64 = 0
+        if i + 1 < raw_entries.len() {
+            let d = raw_entries[i + 1].0 - e.0
+            if d > 0 {
+                dur_ms = d
+            }
+        } else if parent.duration_ms > e.0 {
+            dur_ms = parent.duration_ms - e.0
+        }
+        let cleaned = strip_chapter_track_number(e.1, strip_dash)
+        if cleaned.is_empty() {
+            continue
+        }
+        let norm = normalize_structure_label(cleaned)
+        if is_song_structure_label(norm) {
+            structure_matches += 1
+        }
+        if dur_ms > 0 && dur_ms < 20000 && is_bookend_label(norm) {
+            continue
+        }
+        timed.push((cleaned, dur_ms))
+    }
+    if timed.len() < 2 {
+        return []
+    }
+    if structure_matches >= 2 || structure_matches.to_f64() / timed.len().to_f64() >= 0.40 {
+        return []
+    }
+    if parent.duration_ms > 0 && parent.duration_ms < 360000 && !looks_like_multi_song_title(parent.title) {
+        return []
+    }
+    let qualifying: i64 = 0
+    for t in timed {
+        if t.1 == 0 || t.1 >= 45000 {
+            qualifying += 1
+        }
+    }
+    if qualifying < 2 {
+        return []
+    }
+    let cleaned_meta = clean_youtube_metadata(parent.title, parent.artist)
+    let default_artist = if cleaned_meta.1.is_empty() { trim_unicode(parent.artist) } else { cleaned_meta.1 }
+    let out: Vec<ResolvedTrack> = []
+    let n = if timed.len().to_i64() < cap { timed.len() } else { cap.to_u64() }
+    for i in 0..n {
+        let t = timed[i]
+        let title = t.0.clone()
+        let artist = default_artist.clone()
+        if split_artist_song_title(t.0) is .Some(split) {
+            artist = split.0
+            title = split.1
+        }
+        out.push(ResolvedTrack {
+            source: .YouTube,
+            url: parent.url.clone(),
+            title,
+            artist,
+            duration_ms: t.1,
+            thumbnail_url: parent.thumbnail_url.clone(),
+        })
+    }
+    if out.len() < 2 {
+        return []
+    }
+    out
+}
+
+pub fn extract_multi_track_entries(html: str, short_desc: str, parent: ResolvedTrack, max_tracks: i64) -> Vec<ResolvedTrack> {
+    let entries = parse_youtube_chapters_html(html)
+    let chosen = if entries.len() < 2 { parse_description_tracklist(short_desc) } else { entries }
+    if chosen.len() < 2 {
+        return []
+    }
+    build_multi_track_list(chosen, parent, max_tracks)
+}
+
+test "extract assigned json keeps braces inside strings" {
+    let html = "<script>var ytInitialPlayerResponse = {\"videoDetails\":{\"title\":\"Test {Braces} Song\"}};</script>"
+    let .Some(raw) = extract_assigned_json(html, "ytInitialPlayerResponse") else { assert false }
+    assert raw.contains("Test {Braces} Song")
+    assert extract_assigned_json("<script>ytInitialPlayerResponse</script>", "ytInitialPlayerResponse") == .None
+}
+
+test "parse youtube oembed" {
+    let t = parse_youtube_oembed("{\"title\":\"OEmbed Song\",\"author_name\":\"OEmbed Artist\",\"thumbnail_url\":\"https://img/oe.jpg\"}", "https://www.youtube.com/watch?v=dQw4w9WgXcQ")?
+    assert t.title == "OEmbed Song"
+    assert t.artist == "OEmbed Artist"
+    assert t.thumbnail_url == "https://img/oe.jpg"
+    assert t.url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    let empty = try { parse_youtube_oembed("{\"title\":\"  \"}", "u")?; false } catch {
+        YoutubeHtmlError.EmptyOEmbedTitle => true,
+        YoutubeHtmlError.ParseOEmbed => false,
+        YoutubeHtmlError.MissingPlayerResponse => false,
+        YoutubeHtmlError.ParsePlayerResponse => false,
+        YoutubeHtmlError.MissingTitle => false,
+        YoutubeHtmlError.ParsePlaylist => false,
+        YoutubeHtmlError.EmptyPlaylist => false,
+    }
+    assert empty
+}
+
+test "parse youtube watch html braces and thumbnails" {
+    let html = "<html><script>var ytInitialPlayerResponse = {\"videoDetails\":{\"videoId\":\"watchFallback1\",\"title\":\"Test {Braces} Song\",\"author\":\"Test Channel\",\"lengthSeconds\":\"215\",\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://img/small.jpg\",\"width\":120,\"height\":90},{\"url\":\"https://img/hd.jpg\",\"width\":1280,\"height\":720}]}}};</script></html>"
+    let t = parse_youtube_watch_html(html, "watchFallback1", "https://www.youtube.com/watch?v=watchFallback1")?
+    assert t.title == "Test {Braces} Song"
+    assert t.artist == "Test Channel"
+    assert t.duration_ms == 215000
+    assert t.thumbnail_url == "https://img/hd.jpg"
+    assert t.url == "https://www.youtube.com/watch?v=watchFallback1"
+}
+
+test "parse youtube playlist html skips deleted" {
+    let html = "<html><script>var ytInitialData = {\"contents\":{\"items\":[{\"playlistVideoRenderer\":{\"videoId\":\"vid00000001\",\"title\":{\"runs\":[{\"text\":\"Track One\"}]},\"shortBylineText\":{\"runs\":[{\"text\":\"Artist 1\"}]},\"lengthSeconds\":\"120\",\"isPlayable\":true}},{\"playlistVideoRenderer\":{\"videoId\":\"vid00000002\",\"title\":{\"runs\":[{\"text\":\"[Deleted video]\"}]},\"isPlayable\":false}},{\"playlistVideoRenderer\":{\"videoId\":\"vid00000003\",\"title\":{\"runs\":[{\"text\":\"Track Two\"}]},\"shortBylineText\":{\"runs\":[{\"text\":\"Artist 2\"}]},\"lengthSeconds\":\"180\",\"isPlayable\":true}}]}};</script></html>"
+    let tracks = parse_youtube_playlist_html(html, 50)?
+    assert tracks.len() == 2
+    assert tracks[0].title == "Track One" && tracks[0].artist == "Artist 1" && tracks[0].duration_ms == 120000
+    assert tracks[1].title == "Track Two" && tracks[1].artist == "Artist 2" && tracks[1].duration_ms == 180000
+}
+
+test "multi track album chapters dedupe and strip numbers" {
+    let html = "<html><script>var ytInitialPlayerResponse = {\"videoDetails\":{\"videoId\":\"OB6X1AZgyWo\",\"title\":\"Infected Mushroom - Converting Vegetarians [Full Album] *Official Version*\",\"author\":\"Psychedelic Universe\",\"lengthSeconds\":\"9194\",\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://img/im.jpg\",\"width\":480,\"height\":360}]}}};</script><script>var ytInitialData = {\"panels\":[{\"chapterRenderer\":{\"title\":{\"simpleText\":\"1. Infected Mushroom - Albibeno\"},\"timeRangeStartMillis\":0}},{\"chapterRenderer\":{\"title\":{\"simpleText\":\"2. Infected Mushroom - Hush Mail\"},\"timeRangeStartMillis\":421000}},{\"chapterRenderer\":{\"title\":{\"simpleText\":\"1. Infected Mushroom - Converting Vegetarians\"},\"timeRangeStartMillis\":4559000}},{\"chapterRenderer\":{\"title\":{\"simpleText\":\"13. Infected Mushroom - Elevation\"},\"timeRangeStartMillis\":8877000}}],\"dup\":[{\"chapterRenderer\":{\"title\":{\"simpleText\":\"1. Infected Mushroom - Albibeno\"},\"timeRangeStartMillis\":\"0\"}}]};</script></html>"
+    let details = parse_youtube_watch_details(html, "OB6X1AZgyWo", "https://www.youtube.com/watch?v=OB6X1AZgyWo")?
+    let tracks = extract_multi_track_entries(html, details.short_description, details.track, 50)
+    assert tracks.len() == 4
+    assert tracks[0].title == "Albibeno" && tracks[0].artist == "Infected Mushroom" && tracks[0].duration_ms == 421000
+    assert tracks[2].title == "Converting Vegetarians" && tracks[2].artist == "Infected Mushroom"
+    assert tracks[3].title == "Elevation" && tracks[3].duration_ms == (9194 * 1000 - 8877000)
+}
+
+test "song-only chapters inherit artist from video title" {
+    let html = "<html><script>var ytInitialPlayerResponse = {\"videoDetails\":{\"videoId\":\"albumNoArt1\",\"title\":\"Pink Floyd - The Dark Side of the Moon [Full Album]\",\"author\":\"Classic Rock Archives\",\"lengthSeconds\":\"2580\"}};</script><script>var ytInitialData = {\"chapters\":[{\"chapterRenderer\":{\"title\":{\"simpleText\":\"1. Speak to Me / Breathe\"},\"timeRangeStartMillis\":0}},{\"chapterRenderer\":{\"title\":{\"simpleText\":\"2. On the Run\"},\"timeRangeStartMillis\":240000}},{\"chapterRenderer\":{\"title\":{\"simpleText\":\"3. Time\"},\"timeRangeStartMillis\":460000}}]};</script></html>"
+    let details = parse_youtube_watch_details(html, "albumNoArt1", "https://www.youtube.com/watch?v=albumNoArt1")?
+    let tracks = extract_multi_track_entries(html, details.short_description, details.track, 50)
+    assert tracks.len() == 3
+    assert tracks[2].title == "Time" && tracks[2].artist == "Pink Floyd"
+}
+
+test "description tracklist fallback" {
+    let html = "<html><script>var ytInitialPlayerResponse = {\"videoDetails\":{\"videoId\":\"descOnly123\",\"title\":\"Best Synthwave Compilation\",\"author\":\"Synth Channel\",\"lengthSeconds\":\"900\",\"shortDescription\":\"Tracklist:\\n0:00 Kavinsky - Nightcall\\n1. Timecop1983 - On the Run 4:15\\n08:30 The Midnight - Sunset\"}};</script><script>var ytInitialData = {};</script></html>"
+    let details = parse_youtube_watch_details(html, "descOnly123", "https://www.youtube.com/watch?v=descOnly123")?
+    let tracks = extract_multi_track_entries(html, details.short_description, details.track, 50)
+    assert tracks.len() == 3
+    assert tracks[0].artist == "Kavinsky" && tracks[0].title == "Nightcall" && tracks[0].duration_ms == 255000
+    assert tracks[1].artist == "Timecop1983" && tracks[1].title == "On the Run" && tracks[1].duration_ms == 255000
+    assert tracks[2].artist == "The Midnight" && tracks[2].title == "Sunset" && tracks[2].duration_ms == 390000
+}
+
+test "song-structure chapters stay a single track" {
+    let html = "<html><script>var ytInitialPlayerResponse = {\"videoDetails\":{\"videoId\":\"singleSong1\",\"title\":\"Cool Artist - Cool Track (Official Video)\",\"author\":\"Cool Artist\",\"lengthSeconds\":\"210\"}};</script><script>var ytInitialData = {\"chapters\":[{\"chapterRenderer\":{\"title\":{\"simpleText\":\"0:00 Intro\"},\"timeRangeStartMillis\":0}},{\"chapterRenderer\":{\"title\":{\"simpleText\":\"Verse 1\"},\"timeRangeStartMillis\":30000}},{\"chapterRenderer\":{\"title\":{\"simpleText\":\"Chorus\"},\"timeRangeStartMillis\":70000}},{\"chapterRenderer\":{\"title\":{\"simpleText\":\"Outro\"},\"timeRangeStartMillis\":165000}}]};</script></html>"
+    let details = parse_youtube_watch_details(html, "singleSong1", "https://www.youtube.com/watch?v=singleSong1")?
+    let tracks = extract_multi_track_entries(html, details.short_description, details.track, 50)
+    assert tracks.is_empty()
+}
+
+test "strip chapter track numbers" {
+    assert strip_chapter_track_number("311 - Amber", false) == "311 - Amber"
+    assert strip_chapter_track_number("01 - First Track", false) == "First Track"
+    assert strip_chapter_track_number("1. Infected Mushroom - Albibeno", false) == "Infected Mushroom - Albibeno"
+}
+
+test "parse youtube length and timestamps" {
+    assert parse_youtube_length_ms("215", "") == 215000
+    assert parse_youtube_length_ms("", "3:35") == 215000
+    assert parse_youtube_length_ms("", "1:02:03") == 3723000
+    assert parse_timestamp_to_ms("4:15") == .Some(255000)
+    assert parse_timestamp_to_ms("4:75") == .None
+}
