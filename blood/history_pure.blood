@@ -97,7 +97,9 @@ pub fn prune_history_to_cap(items: Vec<PlayHistoryItem>) -> Vec<PlayHistoryItem>
 }
 
 /// Case-insensitive substring match of the trimmed query against title
-/// or artist; an empty trimmed query matches everything.
+/// or artist; an empty trimmed query matches everything. Uses Unicode
+/// lowercasing, intentionally wider than SQLite's ASCII-only `LOWER`
+/// in `ListPlayHistory`.
 pub fn history_matches_query(item: PlayHistoryItem, query: str) -> bool {
     let q = query.trim()
     if q.is_empty() {

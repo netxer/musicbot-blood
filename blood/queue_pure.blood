@@ -113,6 +113,11 @@ pub fn move_queue_item(q: Vec<QueueItem>, from_pos: u64, to_pos: u64) -> (Vec<Qu
         }
         j += 1
     }
+    if to_pos > without.len() {
+        if moved is .Some(m) {
+            reordered.push(m.clone())
+        }
+    }
     (reordered, moved)
 }
 
@@ -272,6 +277,26 @@ test "queue move forward backward same and out of range" {
     let .Some(item) = moved else { return }
     assert item.id == 2
     assert test_same_ids(test_queue_ids(same_q), test_ids_list([1, 2, 3, 4]))
+
+    // Move to the last position appends after the shortened queue.
+    let (moved_q, moved) = move_queue_item(q, 1, 4)
+    assert moved.is_some()
+    let .Some(item) = moved else { return }
+    assert item.id == 1
+    assert test_same_ids(test_queue_ids(moved_q), test_ids_list([2, 3, 4, 1]))
+
+    let (moved_q, moved) = move_queue_item(q, 2, 4)
+    assert moved.is_some()
+    let .Some(item) = moved else { return }
+    assert item.id == 2
+    assert test_same_ids(test_queue_ids(moved_q), test_ids_list([1, 3, 4, 2]))
+
+    // Move to the first position.
+    let (moved_q, moved) = move_queue_item(q, 4, 1)
+    assert moved.is_some()
+    let .Some(item) = moved else { return }
+    assert item.id == 4
+    assert test_same_ids(test_queue_ids(moved_q), test_ids_list([4, 1, 2, 3]))
 
     let (bad_q, moved) = move_queue_item(q, 0, 2)
     assert moved.is_none()
