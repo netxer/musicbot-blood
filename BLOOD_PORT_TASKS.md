@@ -62,6 +62,8 @@ yet — they are listed last as blocked decisions, not silently dropped.
       (track/playlist JSON, thumbnails, source detection, host-checked URLs)
 - [x] yt-dlp stream format picking — `blood/ytdlp_stream.blood`
       (direct HTTP stream checks, best audio format, header key trim)
+- [x] YouTube HTML/JSON parsers — `blood/youtube_html.blood`
+      (oEmbed, watch player response, playlist data, chapters, multi-track)
 
 ## Remaining
 
