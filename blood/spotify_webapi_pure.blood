@@ -1,0 +1,391 @@
+﻿namespace musicbot
+
+// Pure helpers ported from internal/spotify/webapi.go.
+
+@derive(std.Json)
+priv struct SpotifyAPIErrorPayload {
+    error: SpotifyAPIErrorDetail
+}
+
+@derive(std.Json)
+priv struct SpotifyAPIErrorDetail {
+    status: i64
+    message: str
+    reason: str
+}
+
+@derive(Show)
+pub enum SpotifyWebAPIError {
+    PremiumRequired
+    Status { status_code: i64, message: str }
+}
+
+pub struct SpotifySearchArtist {
+    pub name: str
+}
+
+pub struct SpotifySearchTrackItem {
+    pub uri: str
+    pub name: str
+    pub duration_ms: i64
+    pub artists: Vec<SpotifySearchArtist>
+}
+
+pub struct SpotifyTrackURI {
+    pub uri: str
+    pub kind: str
+    pub id: str
+}
+
+/// Parse a Spotify track or episode URL/URI into its canonical URI, kind, and ID.
+pub fn parse_track_or_episode_uri(raw: str) -> SpotifyTrackURI fails { SpotifyURIError } {
+    let cleaned = trim_angle_brackets(std.text.trim(raw))
+    if cleaned.is_empty() {
+        fail .Empty
+    }
+    if std.text.ascii_lower_str(cleaned).starts_with("spotify:") {
+        let parts = cleaned.split(":")
+        if parts.len() != 3 {
+            fail .InvalidURI { value: cleaned }
+        }
+        let kind = std.text.ascii_lower_str(parts[1]).clone()
+        let id = parts[2].clone()
+        if kind != "track" && kind != "episode" {
+            fail .UnsupportedKind { kind }
+        }
+        if !is_valid_spotify_id(id) {
+            fail .InvalidID { kind, id }
+        }
+        return SpotifyTrackURI { uri: std.text.join(["spotify", kind.clone(), id.clone()], ":"), kind, id }
+    }
+    let .Some(url) = spotify_url_parts(cleaned) else { fail .InvalidLink { value: cleaned } }
+    let scheme = std.text.ascii_lower_str(url.scheme)
+    if scheme != "http" && scheme != "https" {
+        fail .InvalidScheme { scheme }
+    }
+    let host = std.text.ascii_lower_str(url.host)
+    if host != "open.spotify.com" && host != "play.spotify.com" {
+        fail .UnexpectedHost { host }
+    }
+    let segments = split_non_empty_path(url.path)
+    let offset: u64 = 0
+    while offset < segments.len() {
+        let first = std.text.ascii_lower_str(segments[offset])
+        if first == "embed" || first.starts_with("intl-") {
+            offset += 1
+        } else {
+            break
+        }
+    }
+    if segments.len() < offset + 2 {
+        fail .MissingPath
+    }
+    let kind = std.text.ascii_lower_str(segments[offset]).clone()
+    let id = segments[offset + 1].clone()
+    if kind != "track" && kind != "episode" {
+        fail .UnsupportedKind { kind }
+    }
+    if !is_valid_spotify_id(id) {
+        fail .InvalidID { kind, id }
+    }
+    SpotifyTrackURI { uri: std.text.join(["spotify", kind.clone(), id.clone()], ":"), kind, id }
+}
+
+@derive(Show)
+pub enum SpotifyURIError {
+    Empty
+    InvalidURI { value: str }
+    UnsupportedKind { kind: str }
+    InvalidID { kind: str, id: str }
+    InvalidLink { value: str }
+    InvalidScheme { scheme: str }
+    UnexpectedHost { host: str }
+    MissingPath
+}
+
+/// Remove surrounding angle brackets and trim the enclosed value.
+pub fn trim_angle_brackets(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == 60 && s.byte(s.len() - 1) == 62 {
+        return std.text.trim(s[1..s.len() - 1])
+    }
+    s.clone()
+}
+
+pub fn split_non_empty_path(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for segment in path.split("/") {
+        if !segment.is_empty() {
+            out.push(segment.clone())
+        }
+    }
+    out
+}
+
+priv struct SpotifyURLParts {
+    scheme: str
+    host: str
+    path: str
+}
+
+priv fn spotify_url_parts(raw: str) -> Option<SpotifyURLParts> {
+    let sep = raw.find("://") catch { NotFound { .. } => return .None }
+    let scheme = raw[0..sep].clone()
+    if !valid_spotify_url_scheme(scheme) {
+        return .None
+    }
+    let authority_start = sep + 3
+    let authority_end = first_spotify_url_delimiter(raw, authority_start) ?? raw.len()
+    let authority = raw[authority_start..authority_end]
+    if authority.is_empty() {
+        return .None
+    }
+    let at = authority.find("@") catch { NotFound { .. } => authority.len() }
+    let host_port = if at < authority.len() { authority[at + 1..authority.len()] } else { authority }
+    let colon = host_port.find(":") catch { NotFound { .. } => host_port.len() }
+    let host = host_port[0..colon].clone()
+    if host.is_empty() {
+        return .None
+    }
+    if colon < host_port.len() {
+        let port = host_port[colon + 1..host_port.len()]
+        if port.is_empty() {
+            return .None
+        }
+        for i in 0..port.len() {
+            let c = port.byte(i)
+            if c < 48 || c > 57 { return .None }
+        }
+    }
+    let path = if authority_end < raw.len() && raw.byte(authority_end) == 47 {
+        let path_end = first_spotify_query_delimiter(raw, authority_end) ?? raw.len()
+        raw[authority_end..path_end].clone()
+    } else { "" }
+    .Some(SpotifyURLParts { scheme, host, path })
+}
+
+priv fn first_spotify_query_delimiter(raw: str, start: u64) -> Option<u64> {
+    for i in start..raw.len() {
+        let c = raw.byte(i)
+        if c == 63 || c == 35 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn valid_spotify_url_scheme(scheme: str) -> bool {
+    if scheme.is_empty() {
+        return false
+    }
+    let first = scheme.byte(0)
+    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122)) {
+        return false
+    }
+    for i in 1..scheme.len() {
+        let c = scheme.byte(i)
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn first_spotify_url_delimiter(raw: str, start: u64) -> Option<u64> {
+    for i in start..raw.len() {
+        let c = raw.byte(i)
+        if c == 47 || c == 63 || c == 35 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn is_valid_spotify_id(id: str) -> bool {
+    if id.len() < 10 || id.len() > 32 {
+        return false
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pick_best_spotify_track(items: Vec<SpotifySearchTrackItem>, title: str, artist: str, expected_duration_ms: i64) -> Option<SpotifySearchTrackItem> {
+    let target_title_tokens = tokenize_search_words(title)
+    let target_title_set = to_token_set(target_title_tokens)
+    let target_norm_title = std.text.join(target_title_tokens, " ")
+    let target_artist_set = to_token_set(tokenize_search_words(artist))
+    let best_index: i64 = -1
+    let best_score: f64 = -1e18
+    for i in 0..items.len() {
+        let item = items[i]
+        let candidate_tokens = tokenize_search_words(item.name)
+        let candidate_set = to_token_set(candidate_tokens)
+        let candidate_norm = std.text.join(candidate_tokens, " ")
+        let title_overlap = count_token_overlap(target_title_set, candidate_set)
+        if target_title_set.len() > 0 && title_overlap == 0 {
+            continue
+        }
+        let artist_names: Vec<str> = []
+        for a in item.artists {
+            if !std.text.trim(a.name).is_empty() {
+                artist_names.push(std.text.trim(a.name))
+            }
+        }
+        let candidate_artist_set = to_token_set(tokenize_search_words(std.text.join(artist_names, " ")))
+        let score: f64 = title_overlap.to_f64() * 3.0
+        if !target_norm_title.is_empty() && candidate_norm == target_norm_title {
+            score += 4.0
+        }
+        score += count_token_overlap(target_artist_set, candidate_artist_set).to_f64() * 1.5
+        if expected_duration_ms > 0 && item.duration_ms > 0 {
+            let diff = item.duration_ms - expected_duration_ms
+            if diff < 0 { diff = -diff }
+            if diff <= 10000 {
+                score += 2.0
+            } else if diff <= 30000 {
+                score += 1.0
+            } else if diff > 90000 {
+                score -= 3.0
+            }
+        }
+        score += (items.len() - i).to_f64() * 0.05
+        if best_index < 0 || score > best_score {
+            best_score = score
+            best_index = i.to_i64()
+        }
+    }
+    if best_index < 0 { return .None }
+    items.get_cloned(best_index.to_u64())
+}
+
+pub fn tokenize_search_words(s: str) -> Vec<str> {
+    let lowered = std.text.lower(s)
+    let tokens: Vec<str> = []
+    let current = ""
+    let i: u64 = 0
+    while i < lowered.len() {
+        let decoded = std.text.decode_char(lowered, i)
+        let cp = decoded.c.to_u64()
+        if std.text.is_alphabetic(decoded.c) || is_unicode_decimal_digit(cp) {
+            current.push(lowered[i..i + decoded.len])
+        } else if !current.is_empty() {
+            tokens.push(current.clone())
+            current = ""
+        }
+        i += decoded.len
+    }
+    if !current.is_empty() {
+        tokens.push(current)
+    }
+    tokens
+}
+
+pub fn to_token_set(tokens: Vec<str>) -> Set<str> {
+    let set: Set<str> = Set.new()
+    for token in tokens {
+        set.insert(token.clone())
+    }
+    set
+}
+
+pub fn count_token_overlap(a: Set<str>, b: Set<str>) -> u64 {
+    if a.is_empty() || b.is_empty() {
+        return 0
+    }
+    let count: u64 = 0
+    for token in a.items_view() {
+        if b.contains(token.clone()) {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn map_spotify_api_error(status_code: i64, body: str) -> SpotifyWebAPIError {
+    let premium_text = std.text.ascii_upper_str(body).contains("PREMIUM_REQUIRED")
+    let decoded: Option<SpotifyAPIErrorPayload> = try { .Some(std.json.decode<SpotifyAPIErrorPayload>(body)?) } catch { std.json.Bad { .. } => .None }
+    let reason_premium = if decoded is .Some(payload) { std.text.ascii_lower_str(payload.error.reason) == "premium_required" } else { false }
+    if status_code == 403 && (reason_premium || premium_text) {
+        return .PremiumRequired
+    }
+    let api_message = if decoded is .Some(payload) { std.text.trim(payload.error.message) } else { "" }
+    let message = if !api_message.is_empty() { api_message } else { std.text.trim(body) }
+    if message.is_empty() {
+        let message = "spotify API returned HTTP "
+        message.push(std.text.show(status_code))
+        return .Status { status_code, message }
+    }
+    let error_message = "spotify API HTTP "
+    error_message.push(std.text.show(status_code))
+    error_message.push(": ")
+    error_message.push(message)
+    .Status { status_code, message: error_message }
+}
+
+pub fn spotify_web_api_error_message(error: SpotifyWebAPIError) -> str {
+    match error {
+        .PremiumRequired => "Spotify Premium is required"
+        .Status { message, .. } => message.clone()
+    }
+}
+
+priv fn is_unicode_decimal_digit(cp: u64) -> bool {
+    cp >= 48 && cp <= 57 || cp >= 1632 && cp <= 1641 || cp >= 1776 && cp <= 1785 ||
+        cp >= 1984 && cp <= 1993 || cp >= 2406 && cp <= 2415 || cp >= 2534 && cp <= 2543 ||
+        cp >= 2662 && cp <= 2671 || cp >= 2790 && cp <= 2799 || cp >= 2918 && cp <= 2927 ||
+        cp >= 3046 && cp <= 3055 || cp >= 3174 && cp <= 3183 || cp >= 3302 && cp <= 3311 ||
+        cp >= 3430 && cp <= 3439 || cp >= 3558 && cp <= 3567 || cp >= 3664 && cp <= 3673 ||
+        cp >= 3792 && cp <= 3801 || cp >= 3872 && cp <= 3881 || cp >= 4160 && cp <= 4169 ||
+        cp >= 4240 && cp <= 4249 || cp >= 42528 && cp <= 42537 || cp >= 43216 && cp <= 43225 ||
+        cp >= 43264 && cp <= 43273 || cp >= 43472 && cp <= 43481 || cp >= 43504 && cp <= 43513 ||
+        cp >= 43600 && cp <= 43609 || cp >= 44016 && cp <= 44025 || cp >= 65296 && cp <= 65305
+}
+
+test "parse Spotify track and episode URIs" {
+    let parsed = parse_track_or_episode_uri(" <https://open.spotify.com/intl-en/track/1wC3rXC305hGINI0cBFrK6?si=abc> ")?
+    assert parsed.uri == "spotify:track:1wC3rXC305hGINI0cBFrK6" && parsed.kind == "track" && parsed.id == "1wC3rXC305hGINI0cBFrK6"
+    let episode = parse_track_or_episode_uri("https://open.spotify.com/embed/episode/4rOoJ6Egrf8K2IrywzwOMk")?
+    assert episode.uri == "spotify:episode:4rOoJ6Egrf8K2IrywzwOMk"
+    let uri = parse_track_or_episode_uri("SPOTIFY:TRACK:1wC3rXC305hGINI0cBFrK6")?
+    assert uri.uri == "spotify:track:1wC3rXC305hGINI0cBFrK6"
+    let invalid = try { parse_track_or_episode_uri("https://open.spotify.com/track/bad")?; false } catch { SpotifyURIError.InvalidID { .. } => true, _ => false }
+    assert invalid
+    let unsupported = try { parse_track_or_episode_uri("spotify:album:1DFixLWuPkv3KT3TnV35m3")?; false } catch { SpotifyURIError.UnsupportedKind { .. } => true, _ => false }
+    assert unsupported
+}
+
+test "Spotify pure path and ID helpers" {
+    assert trim_angle_brackets("< hello >") == "hello"
+    let parts = split_non_empty_path("//track///id/")
+    assert parts.len() == 2 && parts[0] == "track" && parts[1] == "id"
+    assert is_valid_spotify_id("1wC3rXC305hGINI0cBFrK6")
+    assert !is_valid_spotify_id("bad") && !is_valid_spotify_id("123456789_")
+}
+
+test "Spotify search ranking and token helpers" {
+    let tokens = tokenize_search_words("Beyoncé déjà-vu ١٢")
+    assert tokens.len() == 4 && tokens[0] == "beyoncé" && tokens[1] == "déjà" && tokens[2] == "vu" && tokens[3] == "١٢"
+    let left = to_token_set(["one", "two", "two"])
+    let right = to_token_set(["two", "three"])
+    assert count_token_overlap(left, right) == 1
+    let items: Vec<SpotifySearchTrackItem> = [
+        SpotifySearchTrackItem { uri: "spotify:track:remix", name: "Bohemian Rhapsody - Club Remix", duration_ms: 480000, artists: [SpotifySearchArtist { name: "Queen" }] },
+        SpotifySearchTrackItem { uri: "spotify:track:snippet", name: "Bohemian Rhapsody", duration_ms: 30000, artists: [SpotifySearchArtist { name: "Queen" }] },
+        SpotifySearchTrackItem { uri: "spotify:track:original", name: "Bohemian Rhapsody", duration_ms: 354000, artists: [SpotifySearchArtist { name: "Queen" }] }
+    ]
+    let best = pick_best_spotify_track(items, "Bohemian Rhapsody", "Queen", 355000) ?? fail .NoMatch
+    assert best.uri == "spotify:track:original"
+    assert pick_best_spotify_track([SpotifySearchTrackItem { uri: "x", name: "other", duration_ms: 0, artists: [] }], "unrelated", "", 0) is .None
+}
+
+test "Spotify API status mapping" {
+    assert map_spotify_api_error(403, "{\"error\":{\"reason\":\"PREMIUM_REQUIRED\"}}") is .PremiumRequired
+    let mapped = map_spotify_api_error(429, "{\"error\":{\"message\":\"slow down\"}}")
+    assert spotify_web_api_error_message(mapped) == "spotify API HTTP 429: slow down"
+    assert spotify_web_api_error_message(map_spotify_api_error(500, "")) == "spotify API returned HTTP 500"
+}
+
