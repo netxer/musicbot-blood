@@ -1,0 +1,49 @@
+namespace musicbot
+
+// Process entry matching `cmd/musicbot/main.go`.
+// Loads config, opens the SQLite store, and runs the Discord bot.
+
+pub fn main() -> u8 {
+    provide { bloodcord.Host } {
+        let cfg = try { load_from_env()? } catch {
+            err => {
+                std.Log.error("configuration error: $err")
+                return 1
+            },
+        }
+        let db_path = std.path.join(cfg.data_dir.clone(), "musicbot.db")
+        try {
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+                store_init()?
+            }
+        } catch {
+            err => {
+                std.Log.error("failed to open SQLite session store: $err")
+                return 1
+            },
+        }
+        let token = cfg.discord_token.clone()
+        let runtime = bot_runtime_new(move cfg)
+        let state = std.sync.Shared.new_mutex<BotRuntime>(runtime)
+        let bot = discord_bot_create(token)
+        provide { bloodcord.Live(bot, discord_gateway_config()) } {
+            provide { bloodcord.Cached(discord_cache_options()) } {
+                provide { bloodcord.voice.Live } {
+                    provide { MusicbotRuntime(state) } {
+                        try { bloodcord.run()? } catch {
+                            err => {
+                                std.Log.error("failed to start Discord bot: $err")
+                                std.sync.Shared.release_mutex_with(move state) { move runtime => shutdown_runtime(move runtime) }
+                                bot.close()
+                                return 1
+                            },
+                        }
+                        std.sync.Shared.release_mutex_with(move state) { move runtime => shutdown_runtime(move runtime) }
+                        bot.close()
+                    }
+                }
+            }
+        }
+    }
+    0
+}

@@ -8,6 +8,7 @@ pub struct JoinModeDecision {
     pub not_linked: bool
 }
 
+@derive(Eq)
 pub enum JoinConflict {
     None
     AlreadyConnected

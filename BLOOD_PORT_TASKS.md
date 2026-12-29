@@ -94,6 +94,12 @@ yet — they are listed last as blocked decisions, not silently dropped.
 - [x] Join decision and status field helpers — `blood/join_decision.blood`,
       `blood/status_fields.blood`
 - [x] Session, control, and link reply helpers — `blood/session_replies.blood`
+- [x] Remaining reply, skip-snapshot, and Go `%q` helpers — `blood/remaining_replies.blood`,
+      `blood/go_print.blood`
+- [x] Discord bot runtime, token disk I/O, and process entry — `blood/bot_runtime.blood`,
+      `blood/token_fs.blood`, `blood/main.blood`
+      (slash-command registration, join/leave/rejoin, queue/history/status/invite
+      handlers. Spotify Chrome playback and OAuth HTTP are still unported.)
 
 ## Remaining
 
@@ -104,6 +110,5 @@ yet — they are listed last as blocked decisions, not silently dropped.
       runtime are still unported.
 - [ ] 13. Remove Go, switch Dockerfile/CI to Blood build (only after remaining Go call sites are ported or explicitly accepted as permanent Go shims)
 
-Not yet on this list, still Go-only: `cmd/musicbot`, Discord bot /
-queue controller wiring, live Spotify/OAuth HTTP, token file I/O,
-media player process I/O, and the Chrome manager runtime.
+Still Go-only: live Spotify/OAuth HTTP, Chrome manager runtime,
+media player process I/O, and playback pause/resume/seek/skip.

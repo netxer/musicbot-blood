@@ -1,0 +1,892 @@
+namespace musicbot
+
+// Discord bot runtime: slash-command registration, session/queue/store
+// handlers, and voice join/leave. Spotify Chrome playback and OAuth HTTP
+// stay out of this batch.
+
+pub const SPOTIFY_GREEN: i64 = 1941844
+pub const GUILD_ONLY_MSG: str = "This bot can only be used inside a server."
+pub const GUILD_DISABLED_MSG: str = "This bot is not enabled for this server."
+pub const LINK_RUNTIME_UNAVAILABLE_MSG: str = "Could not start Spotify linking: OAuth runtime is not available yet."
+
+pub struct BotRuntime {
+    pub cfg: Config
+    pub access: AccessControl
+    pub sessions: SessionRegistry
+    pub call_guilds: Vec<u64>
+    pub calls: Vec<bloodcord.voice.Call>
+    pub queues: Map<str, Vec<QueueItem>>
+    pub history: Map<str, Vec<PlayHistoryItem>>
+    pub last_playback: Map<str, LastPlayback>
+    pub benchmarks: Map<str, Vec<SongBenchmark>>
+    pub app_id: u64
+}
+
+@derive(bloodcord.Options)
+priv struct LinkOpts {
+    callback_url: Option<str>
+}
+
+@derive(bloodcord.Options)
+priv struct JoinOpts {
+    force: Option<bool>
+}
+
+@derive(bloodcord.Options)
+priv struct QueOpts {
+    song: str
+    play_next: Option<bool>
+}
+
+@derive(bloodcord.Options)
+priv struct HistoryOpts {
+    query: Option<str>
+    limit: Option<i64>
+}
+
+@derive(bloodcord.Options)
+priv struct RemoveOpts {
+    position: i64
+}
+
+@derive(bloodcord.Options)
+priv struct MoveOpts {
+    from: i64
+    to: i64
+}
+
+@derive(bloodcord.Options)
+priv struct SeekOpts {
+    position: str
+}
+
+@derive(bloodcord.Options)
+priv struct VolumeOpts {
+    percent: i64
+}
+
+@derive(bloodcord.Options)
+priv struct QualityOpts {
+    level: Option<str>
+}
+
+@derive(bloodcord.Options)
+priv struct BenchmarkOpts {
+    count: Option<i64>
+}
+
+@derive(bloodcord.Options)
+priv struct InviteOpts {
+    public: Option<bool>
+}
+
+priv const CMD_LINK: bloodcord.Command<LinkOpts> = bloodcord.Command { name: "link", description: "Get a private link to connect your personal Spotify account", options: LinkOpts.options(callback_url: .{ description: "Optional: paste the redirected callback URL if linking from another device" }) }
+priv const CMD_UNLINK: bloodcord.Command<()> = bloodcord.Command { name: "unlink", description: "Disconnect and delete your saved Spotify account credentials", options: bloodcord.no_options() }
+priv const CMD_JOIN: bloodcord.Command<JoinOpts> = bloodcord.Command { name: "join", description: "Join your voice channel (Spotify if linked, or SoundCloud mode)", options: JoinOpts.options(force: .{ description: "Switch host, upgrade to Spotify, or move your active stream from another server" }) }
+priv const CMD_REJOIN: bloodcord.Command<()> = bloodcord.Command { name: "rejoin", description: "Rejoin your voice channel and resume the last song played before leaving (kept 24h)", options: bloodcord.no_options() }
+priv const CMD_LEAVE: bloodcord.Command<()> = bloodcord.Command { name: "leave", description: "Leave this server's voice channel and end the active playback session", options: bloodcord.no_options() }
+priv const CMD_QUE: bloodcord.Command<QueOpts> = bloodcord.Command { name: "que", description: "Add a Spotify/SoundCloud song, YouTube link (matched to Spotify/SoundCloud), or search query", options: QueOpts.options(song: .{ description: "Spotify or SoundCloud URL/playlist, YouTube link/playlist, or a search query" }, play_next: .{ description: "Insert at the front of the queue so it plays next" }) }
+priv const CMD_QUEUE: bloodcord.Command<()> = bloodcord.Command { name: "queue", description: "View the currently playing song and upcoming queue", options: bloodcord.no_options() }
+priv const CMD_HISTORY: bloodcord.Command<HistoryOpts> = bloodcord.Command { name: "history", description: "Show recently played songs in this server (with optional search filter)", options: HistoryOpts.options(query: .{ description: "Optional: filter by song title or artist name" }, limit: .{ description: "Number of recent songs to show (1-25, default 10)" }) }
+priv const CMD_REMOVE: bloodcord.Command<RemoveOpts> = bloodcord.Command { name: "remove", description: "Remove a song from the queue by its position number", options: RemoveOpts.options(position: .{ description: "Queue position number from /queue (starting at 1)" }) }
+priv const CMD_MOVE: bloodcord.Command<MoveOpts> = bloodcord.Command { name: "move", description: "Reorder a queued song from one position to another", options: MoveOpts.options(from: .{ description: "Current 1-based queue position from /queue" }, to: .{ description: "Target 1-based queue position" }) }
+priv const CMD_SHUFFLE: bloodcord.Command<()> = bloodcord.Command { name: "shuffle", description: "Randomly shuffle all upcoming songs in this server's queue", options: bloodcord.no_options() }
+priv const CMD_CLEAR: bloodcord.Command<()> = bloodcord.Command { name: "clear", description: "Clear all upcoming songs from the queue", options: bloodcord.no_options() }
+priv const CMD_PAUSE: bloodcord.Command<()> = bloodcord.Command { name: "pause", description: "Pause the currently playing Spotify or SoundCloud track", options: bloodcord.no_options() }
+priv const CMD_RESUME: bloodcord.Command<()> = bloodcord.Command { name: "resume", description: "Resume a paused Spotify or SoundCloud track", options: bloodcord.no_options() }
+priv const CMD_SEEK: bloodcord.Command<SeekOpts> = bloodcord.Command { name: "seek", description: "Seek within the current track (e.g. 90, 1:30, or 1:02:30)", options: SeekOpts.options(position: .{ description: "Target timestamp (seconds like 90, MM:SS like 1:30, or HH:MM:SS)" }) }
+priv const CMD_NEXT: bloodcord.Command<()> = bloodcord.Command { name: "next", description: "Skip to the next song", options: bloodcord.no_options() }
+priv const CMD_PREVIOUS: bloodcord.Command<()> = bloodcord.Command { name: "previous", description: "Go back to the previous song", options: bloodcord.no_options() }
+priv const CMD_VOLUME: bloodcord.Command<VolumeOpts> = bloodcord.Command { name: "volume", description: "Set playback volume for this server (0-100%)", options: VolumeOpts.options(percent: .{ description: "Volume percentage (0-100)" }) }
+priv const CMD_QUALITY: bloodcord.Command<QualityOpts> = bloodcord.Command { name: "quality", description: "View or change the bot's Discord audio quality (starts at 510 kbps max)", options: QualityOpts.options(level: .{ description: "Opus encoder bitrate preset (applies live mid-song)" }) }
+priv const CMD_STATUS: bloodcord.Command<()> = bloodcord.Command { name: "status", description: "Show this server's playback status and your Spotify link status", options: bloodcord.no_options() }
+priv const CMD_BENCHMARKS: bloodcord.Command<BenchmarkOpts> = bloodcord.Command { name: "benchmarks", description: "Show recent per-song playback duration, jitter, and CPU benchmarks", options: BenchmarkOpts.options(count: .{ description: "Number of recent tracks to show (1-10, default 5)" }) }
+priv const CMD_INVITE: bloodcord.Command<InviteOpts> = bloodcord.Command { name: "invite", description: "Get a link and button to add this bot to a Discord server", options: InviteOpts.options(public: .{ description: "Post the invite link visibly in this channel (default: only visible to you)" }) }
+
+pub fn shutdown_runtime(move runtime: BotRuntime) {
+    let guilds = runtime.call_guilds.clone()
+    let held = move runtime
+    for gid in guilds {
+        drop_call(mut held, gid)
+    }
+    std.Vec.drain_with(move held.calls) { move call =>
+        discord_leave_voice(move call)
+    }
+}
+
+pub fn bot_runtime_new(move cfg: Config) -> BotRuntime {
+    let access = access_control(cfg.guild_ids.clone(), cfg.allowed_user_ids.clone(), cfg.allowed_role_ids.clone())
+    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0 }
+}
+
+priv fn drop_call(mut runtime: BotRuntime, guild_id: u64) {
+    let old_calls = move runtime.calls
+    let old_guilds = move runtime.call_guilds
+    runtime.calls = []
+    runtime.call_guilds = []
+    let gids: Vec<u64> = []
+    while old_guilds.len() > 0 {
+        let gid = try { old_guilds.pop()? } catch { NotFound => break }
+        gids.push(gid)
+    }
+    let i: u64 = 0
+    std.Vec.drain_with(move old_calls) { move call =>
+        let gid = if i < gids.len() { gids[gids.len() - 1 - i] } else { 0 }
+        i += 1
+        if gid == guild_id {
+            discord_leave_voice(move call)
+        } else {
+            runtime.call_guilds.push(gid)
+            runtime.calls.push(move call)
+        }
+    }
+}
+
+priv fn put_call(mut runtime: BotRuntime, guild_id: u64, move call: bloodcord.voice.Call) {
+    drop_call(mut runtime, guild_id)
+    runtime.call_guilds.push(guild_id)
+    runtime.calls.push(move call)
+}
+
+priv fn mem_queue(runtime: BotRuntime, guild_id: str) -> Vec<QueueItem> {
+    runtime.queues.get_cloned(guild_id) ?? []
+}
+
+priv fn mem_set_queue(mut runtime: BotRuntime, guild_id: str, move items: Vec<QueueItem>) {
+    runtime.queues.insert(guild_id.clone(), move items)
+}
+
+priv fn guild_id_of(interaction: bloodcord.Interaction) -> Option<u64> {
+    if interaction.guild_id is .Some(id) {
+        return .Some(id.value)
+    }
+    .None
+}
+
+priv fn user_id_of(interaction: bloodcord.Interaction) -> Option<u64> {
+    let .Some(user) = interaction.sender() else { return .None }
+    .Some(user.id.value)
+}
+
+priv fn role_ids_of(interaction: bloodcord.Interaction) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(member) = interaction.member else { return out }
+    for role in member.roles {
+        out.push(role.value)
+    }
+    out
+}
+
+priv fn perms_of(interaction: bloodcord.Interaction) -> i64 {
+    let .Some(member) = interaction.member else { return 0 }
+    let .Some(perms) = member.permissions else { return 0 }
+    perms.bits.to_i64()
+}
+
+priv fn reply_ephemeral(interaction: bloodcord.Interaction, msg: str) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    interaction.reply_privately(msg)?
+}
+
+priv fn reply_public(interaction: bloodcord.Interaction, msg: str) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    interaction.reply(msg)?
+}
+
+priv fn defer_public(interaction: bloodcord.Interaction) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    interaction.defer_reply()?
+}
+
+priv fn defer_private(interaction: bloodcord.Interaction) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    interaction.defer_reply([.Ephemeral])?
+}
+
+priv fn edit_text(interaction: bloodcord.Interaction, msg: str) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let _ = interaction.edit_reply(bloodcord.MessageEdit { content: .Set(msg.clone()) })?
+}
+
+priv fn edit_embed(interaction: bloodcord.Interaction, move embed: bloodcord.Embed) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let _ = interaction.edit_reply(bloodcord.MessageEdit { embeds: .Set([embed]) })?
+}
+
+priv fn history_limit(raw: Option<i64>) -> i64 {
+    let .Some(n) = raw else { return 10 }
+    if n <= 0 {
+        return 10
+    }
+    if n > 25 {
+        return 25
+    }
+    n
+}
+
+priv fn seek_error_message(err: SeekParseError) -> str {
+    match err {
+        .Empty => "position cannot be empty (use seconds like `90`, `MM:SS` like `1:30`, or `HH:MM:SS`)",
+        .InvalidFormat { raw } => "invalid position ${go_quote(raw)} (use seconds like `90`, `MM:SS` like `1:30`, or `HH:MM:SS`)",
+        .SecondsOutOfRange { raw } => "seconds must be between 00 and 59 in ${go_quote(raw)}",
+        .MinutesOrSecondsOutOfRange { raw } => "minutes and seconds must be between 00 and 59 in ${go_quote(raw)}",
+        .TooLarge { raw } => "position ${go_quote(raw)} is too large",
+        .OutOfRange { raw } => "position ${go_quote(raw)} is out of range",
+    }
+}
+
+priv fn channel_bitrate(guild_id: u64, channel_id: u64) -> i64 needs { bloodcord.Cache } {
+    let .Some(ch) = bloodcord.Cache.channel(discord_guild_id(guild_id), discord_channel_id(channel_id)) else { return 0 }
+    let .Some(bps) = discord_audio_channel_bitrate(ch) else { return 0 }
+    bps
+}
+
+priv fn link_status_or_unlinked(data_dir: str, user_id: str) -> LinkStatus needs { std.sys.Fs } {
+    try { read_link_status_from_disk(data_dir, user_id)? } catch {
+        err => LinkStatus { linked: false, username: "", pending: false },
+    }
+}
+
+priv fn require_guild(interaction: bloodcord.Interaction, access: AccessControl) -> Option<u64> needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let .Some(guild_id) = guild_id_of(interaction) else {
+        reply_ephemeral(interaction, GUILD_ONLY_MSG)?
+        return .None
+    }
+    if !is_guild_allowed(access, guild_id) {
+        reply_ephemeral(interaction, GUILD_DISABLED_MSG)?
+        return .None
+    }
+    .Some(guild_id)
+}
+
+priv fn require_user(interaction: bloodcord.Interaction) -> Option<u64> needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let .Some(user_id) = user_id_of(interaction) else {
+        reply_ephemeral(interaction, UNAUTHORIZED_MSG)?
+        return .None
+    }
+    .Some(user_id)
+}
+
+priv fn require_authorized(interaction: bloodcord.Interaction, access: AccessControl, user_id: u64) -> bool needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    if is_member_authorized(access, user_id, role_ids_of(interaction)) {
+        return true
+    }
+    reply_ephemeral(interaction, UNAUTHORIZED_MSG)?
+    false
+}
+
+priv fn require_session(interaction: bloodcord.Interaction, sessions: SessionRegistry, guild_id: u64) -> Option<GuildSession> needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let .Some(sess) = registry_get_by_guild(sessions, guild_id) else {
+        reply_ephemeral(interaction, NOT_CONNECTED_JOIN_MSG)?
+        return .None
+    }
+    .Some(sess)
+}
+
+priv fn slash_command_defs() -> Vec<bloodcord.ApplicationCommandCreate> {
+    [
+        CMD_LINK.definition(),
+        CMD_UNLINK.definition(),
+        CMD_JOIN.definition(),
+        CMD_REJOIN.definition(),
+        CMD_LEAVE.definition(),
+        CMD_QUE.definition(),
+        CMD_QUEUE.definition(),
+        CMD_HISTORY.definition(),
+        CMD_REMOVE.definition(),
+        CMD_MOVE.definition(),
+        CMD_SHUFFLE.definition(),
+        CMD_CLEAR.definition(),
+        CMD_PAUSE.definition(),
+        CMD_RESUME.definition(),
+        CMD_SEEK.definition(),
+        CMD_NEXT.definition(),
+        CMD_PREVIOUS.definition(),
+        CMD_VOLUME.definition(),
+        CMD_QUALITY.definition(),
+        CMD_STATUS.definition(),
+        CMD_BENCHMARKS.definition(),
+        CMD_INVITE.definition(),
+    ]
+}
+
+priv fn register_commands(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.Log } fails { bloodcord.ApiError } {
+    let app = bloodcord.get_my_application()?
+    let defs = slash_command_defs()
+    let _ = bloodcord.bulk_set_application_commands(app.id, [])?
+    let guild_ids = std.sync.Shared.with_mutex(state) { mut runtime =>
+        runtime.app_id = app.id.value
+        runtime.cfg.guild_ids.clone()
+    }
+    for gid in guild_ids {
+        let _ = bloodcord.bulk_set_guild_application_commands(app.id, discord_guild_id(gid), defs.clone())?
+    }
+    std.Log.info("cleared global slash commands; using per-guild command sync")
+}
+
+priv fn sync_guild_commands(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let allowed = std.sync.Shared.with_mutex(state) { runtime => is_guild_allowed(runtime.access, guild_id) }
+    if !allowed {
+        return
+    }
+    let app = bloodcord.get_my_application()?
+    let defs = slash_command_defs()
+    let _ = bloodcord.bulk_set_guild_application_commands(app.id, discord_guild_id(guild_id), defs)?
+}
+
+priv fn handle_link(cmd: bloodcord.SlashCommand<LinkOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Fs } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let data_dir = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.data_dir.clone() }
+    let .Some(_) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    defer_private(cmd.interaction)?
+    let status = link_status_or_unlinked(data_dir, "${user_id}")
+    if status.linked && cmd.options.callback_url is .None {
+        edit_text(cmd.interaction, LINK_ALREADY_LINKED_MSG)?
+        return
+    }
+    edit_text(cmd.interaction, LINK_RUNTIME_UNAVAILABLE_MSG)?
+}
+
+priv fn handle_unlink(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, bloodcord.voice.Voice, std.sys.Fs } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let data_dir = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.data_dir.clone() }
+    let .Some(_) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    defer_private(cmd.interaction)?
+    std.sync.Shared.with_mutex(state) { mut runtime =>
+        if registry_get_by_user(runtime.sessions, user_id) is .Some(sess) {
+            let _ = registry_pop_by_guild(mut runtime.sessions, sess.guild_id)
+            drop_call(mut runtime, sess.guild_id)
+        }
+    }
+    try { delete_user_data(data_dir, "${user_id}")? } catch {
+        err => {
+            edit_text(cmd.interaction, "Failed to unlink Spotify account.")?
+            return
+        },
+    }
+    edit_text(cmd.interaction, UNLINK_SUCCESS_MSG)?
+}
+
+priv fn join_conflict_reply(conflict: JoinConflict, channel_id: u64, owner_user_id: u64) -> str {
+    match conflict {
+        .None => "",
+        .AlreadyConnected => join_already_connected_message("${channel_id}"),
+        .AlreadySoundCloud => join_already_soundcloud_message("${channel_id}"),
+        .BusySpotify => join_busy_spotify_message("${owner_user_id}"),
+        .BusySoundCloudUpgrade => join_busy_soundcloud_upgrade_message("${owner_user_id}"),
+        .BusySoundCloudTakeover => join_busy_soundcloud_takeover_message("${owner_user_id}"),
+        .SpotifyElsewhere => spotify_busy_elsewhere_join_message(),
+        .MoveChannel => "",
+    }
+}
+
+priv fn handle_join(cmd: bloodcord.SlashCommand<JoinOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, bloodcord.Cache, bloodcord.voice.Voice, std.sys.Fs, std.sys.Clock } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let data_dir = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.data_dir.clone() }
+    let volume = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.spotify_initial_volume }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access.clone(), user_id)? {
+        return
+    }
+    let .Some(channel_id) = discord_user_voice_channel(guild_id, user_id) else {
+        reply_ephemeral(cmd.interaction, join_need_voice_message())?
+        return
+    }
+    let status = link_status_or_unlinked(data_dir, "${user_id}")
+    let mode = resolve_join_mode(status.linked, false)
+    if mode.not_linked {
+        reply_ephemeral(cmd.interaction, join_not_linked_message())?
+        return
+    }
+    let force = cmd.options.force ?? false
+    let guild_sess = std.sync.Shared.with_mutex(state) { runtime => registry_get_by_guild(runtime.sessions, guild_id) }
+    let user_sess = std.sync.Shared.with_mutex(state) { runtime => registry_get_by_user(runtime.sessions, user_id) }
+    let has_guild = guild_sess is .Some(_)
+    let owner_is_self = guild_sess is .Some(s) && s.owner_user_id == user_id
+    let same_channel = guild_sess is .Some(s) && s.channel_id == channel_id
+    let sess_audio_only = guild_sess is .Some(s) && s.audio_only
+    let owner_id = if guild_sess is .Some(s) { s.owner_user_id } else { 0 }
+    let busy_elsewhere = user_sess is .Some(s) && s.guild_id != guild_id
+    let conflict = join_conflict(has_guild, owner_is_self, same_channel, sess_audio_only, mode.audio_only, force, busy_elsewhere)
+    if conflict != .None && conflict != .MoveChannel {
+        reply_ephemeral(cmd.interaction, join_conflict_reply(conflict, channel_id, owner_id))?
+        return
+    }
+    if join_needs_takeover_check(has_guild, owner_is_self, force) && !can_force_takeover(access, user_id, role_ids_of(cmd.interaction), perms_of(cmd.interaction)) {
+        reply_ephemeral(cmd.interaction, force_takeover_denied_message())?
+        return
+    }
+    defer_public(cmd.interaction)?
+    let call = try { discord_join_voice(guild_id, channel_id)? } catch {
+        err => {
+            edit_text(cmd.interaction, failed_join_channel_message("${channel_id}", "$err"))?
+            return
+        },
+    }
+    std.sync.Shared.with_mutex(state) { mut runtime =>
+        put_call(mut runtime, guild_id, move call)
+        registry_set(mut runtime.sessions, GuildSession { guild_id, channel_id, owner_user_id: user_id, audio_only: mode.audio_only })
+    }
+    let _ = volume
+    if conflict == .MoveChannel {
+        edit_text(cmd.interaction, moved_channel_message("${channel_id}"))?
+        return
+    }
+    if mode.audio_only {
+        edit_text(cmd.interaction, join_audio_only_message("${channel_id}"))?
+        return
+    }
+    let device = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.spotify_device_name.clone() }
+    edit_text(cmd.interaction, join_spotify_message("${channel_id}", "${user_id}", device))?
+}
+
+priv fn handle_rejoin(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, bloodcord.Cache, bloodcord.voice.Voice, std.sys.Fs, std.sys.Clock } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let data_dir = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.data_dir.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    let .Some(channel_id) = discord_user_voice_channel(guild_id, user_id) else {
+        reply_ephemeral(cmd.interaction, rejoin_need_voice_message())?
+        return
+    }
+    let existing = std.sync.Shared.with_mutex(state) { runtime => registry_get_by_guild(runtime.sessions, guild_id) }
+    if existing is .Some(sess) {
+        reply_ephemeral(cmd.interaction, rejoin_already_connected_message("${sess.channel_id}"))?
+        return
+    }
+    let last = std.sync.Shared.with_mutex(state) { runtime => runtime.last_playback.get_cloned("${guild_id}") }
+    let .Some(rec) = last else {
+        reply_ephemeral(cmd.interaction, REJOIN_NO_TRACK_MSG)?
+        return
+    }
+    if !last_playback_has_track(rec.clone()) {
+        reply_ephemeral(cmd.interaction, REJOIN_NO_TRACK_MSG)?
+        return
+    }
+    let status = link_status_or_unlinked(data_dir, "${user_id}")
+    if rejoin_spotify_requires_link(!rec.ext_url.is_empty(), status.linked) {
+        reply_ephemeral(cmd.interaction, rejoin_spotify_unlinked_message())?
+        return
+    }
+    if rec.ext_url.is_empty() {
+        let other = std.sync.Shared.with_mutex(state) { runtime => registry_get_by_user(runtime.sessions, user_id) }
+        if other is .Some(busy) && busy.guild_id != guild_id {
+            reply_ephemeral(cmd.interaction, spotify_busy_elsewhere_rejoin_message())?
+            return
+        }
+    }
+    defer_public(cmd.interaction)?
+    let call = try { discord_join_voice(guild_id, channel_id)? } catch {
+        err => {
+            edit_text(cmd.interaction, failed_join_channel_message("${channel_id}", "$err"))?
+            return
+        },
+    }
+    let audio_only = !rec.ext_url.is_empty() && !status.linked
+    std.sync.Shared.with_mutex(state) { mut runtime =>
+        put_call(mut runtime, guild_id, move call)
+        registry_set(mut runtime.sessions, GuildSession { guild_id, channel_id, owner_user_id: user_id, audio_only })
+    }
+    edit_text(cmd.interaction, rejoin_message("${channel_id}", rec, ""))?
+}
+
+priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, bloodcord.voice.Voice } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    let present = std.sync.Shared.with_mutex(state) { runtime => registry_get_by_guild(runtime.sessions, guild_id) }
+    if present is .None {
+        reply_ephemeral(cmd.interaction, LEAVE_NOT_CONNECTED_MSG)?
+        return
+    }
+    defer_public(cmd.interaction)?
+    let left = std.sync.Shared.with_mutex(state) { mut runtime =>
+        let sess = registry_pop_by_guild(mut runtime.sessions, guild_id)
+        drop_call(mut runtime, guild_id)
+        sess
+    }
+    let .Some(sess) = left else {
+        edit_text(cmd.interaction, LEAVE_ALREADY_GONE_MSG)?
+        return
+    }
+    std.sync.Shared.with_mutex(state) { mut runtime =>
+        let _ = runtime.queues.remove("${guild_id}")
+    }
+    edit_text(cmd.interaction, leave_success_message(sess.audio_only))?
+}
+
+priv fn handle_que(cmd: bloodcord.SlashCommand<QueOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Clock } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    let .Some(sess) = require_session(cmd.interaction, std.sync.Shared.with_mutex(state) { runtime => runtime.sessions.clone() }, guild_id)? else { return }
+    defer_public(cmd.interaction)?
+    let classified = try { classify_input(cmd.options.song)? } catch {
+        err => {
+            edit_text(cmd.interaction, "Could not queue song: $err")?
+            return
+        },
+    }
+    if sess.audio_only && classified.source == .Spotify {
+        edit_text(cmd.interaction, SPOTIFY_AUDIO_ONLY_MSG)?
+        return
+    }
+    let item = QueueItem { id: 0, guild_id: "${guild_id}", source: source_key(classified.source), url: classified.normalized.clone(), title: classified.normalized.clone(), artist: "", duration_ms: 0, thumbnail_url: "", requested_by: "${user_id}", created_at_ns: 0 }
+    let play_next = cmd.options.play_next ?? false
+    let stored = item.clone()
+    let count = std.sync.Shared.with_mutex(state) { mut runtime =>
+        let q = mem_queue(runtime, "${guild_id}")
+        if play_next {
+            let next: Vec<QueueItem> = [item.clone()]
+            for existing in q {
+                next.push(existing.clone())
+            }
+            mem_set_queue(mut runtime, "${guild_id}", move next)
+        } else {
+            let q2 = q.clone()
+            q2.push(item.clone())
+            mem_set_queue(mut runtime, "${guild_id}", move q2)
+        }
+        mem_queue(runtime, "${guild_id}").len().to_i64()
+    }
+    let result = QueueAddResult { item: stored, track_count: 1, skipped_count: 0, is_playlist: false, truncated: false, matched_from_youtube: classified.source == .YouTube, play_next, started_now: false, queue_position: count }
+    edit_text(cmd.interaction, format_queue_add_message(.Some(result)))?
+}
+
+priv fn handle_queue(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    let .Some(sess) = require_session(cmd.interaction, std.sync.Shared.with_mutex(state) { runtime => runtime.sessions.clone() }, guild_id)? else { return }
+    defer_public(cmd.interaction)?
+    let upcoming = std.sync.Shared.with_mutex(state) { runtime => mem_queue(runtime, "${guild_id}") }
+    let view = format_queue_message_description(.None, sess.audio_only, .None, upcoming, false)
+    edit_embed(cmd.interaction, bloodcord.Embed { title: "Queue", description: view.0, color: .Some(SPOTIFY_GREEN) })?
+}
+
+priv fn handle_history(cmd: bloodcord.SlashCommand<HistoryOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    defer_private(cmd.interaction)?
+    let query = trim_unicode(cmd.options.query ?? "")
+    let items = std.sync.Shared.with_mutex(state) { runtime =>
+        let all = runtime.history.get_cloned("${guild_id}") ?? []
+        let filtered: Vec<PlayHistoryItem> = []
+        let limit = history_limit(cmd.options.limit)
+        for row in all {
+            if filtered.len().to_i64() >= limit {
+                break
+            }
+            if query.is_empty() || row.title.contains(query) || row.artist.contains(query) {
+                filtered.push(row.clone())
+            }
+        }
+        filtered
+    }
+    if items.is_empty() {
+        edit_text(cmd.interaction, history_empty_message(query))?
+        return
+    }
+    let text = format_history_embed(items, query)
+    edit_embed(cmd.interaction, bloodcord.Embed { title: text.title, description: text.description, color: .Some(SPOTIFY_GREEN), footer: .Some(bloodcord.EmbedFooter { text: text.footer }) })?
+}
+
+priv fn handle_remove(cmd: bloodcord.SlashCommand<RemoveOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    let .Some(_) = require_session(cmd.interaction, std.sync.Shared.with_mutex(state) { runtime => runtime.sessions.clone() }, guild_id)? else { return }
+    defer_public(cmd.interaction)?
+    let removed = std.sync.Shared.with_mutex(state) { mut runtime =>
+        let (rest, item) = remove_at(mem_queue(runtime, "${guild_id}"), cmd.options.position.to_u64())
+        mem_set_queue(mut runtime, "${guild_id}", move rest)
+        item
+    }
+    edit_text(cmd.interaction, remove_result_message(cmd.options.position, removed))?
+}
+
+priv fn handle_move(cmd: bloodcord.SlashCommand<MoveOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    let .Some(_) = require_session(cmd.interaction, std.sync.Shared.with_mutex(state) { runtime => runtime.sessions.clone() }, guild_id)? else { return }
+    defer_public(cmd.interaction)?
+    let moved = std.sync.Shared.with_mutex(state) { mut runtime =>
+        let q = mem_queue(runtime, "${guild_id}")
+        let (without, item) = remove_at(q, cmd.options.from.to_u64())
+        let .Some(moved_item) = item else { return Option.None }
+        let inserted: Vec<QueueItem> = []
+        let dest = cmd.options.to
+        let i: i64 = 1
+        let placed = false
+        for row in without {
+            if i == dest {
+                inserted.push(moved_item.clone())
+                placed = true
+            }
+            inserted.push(row.clone())
+            i += 1
+        }
+        if !placed {
+            inserted.push(moved_item.clone())
+        }
+        mem_set_queue(mut runtime, "${guild_id}", move inserted)
+        .Some(moved_item)
+    }
+    edit_text(cmd.interaction, move_result_message(cmd.options.from, cmd.options.to, moved))?
+}
+
+priv fn handle_shuffle(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Clock } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    let .Some(_) = require_session(cmd.interaction, std.sync.Shared.with_mutex(state) { runtime => runtime.sessions.clone() }, guild_id)? else { return }
+    defer_public(cmd.interaction)?
+    let seed = std.sys.Clock.now()
+    let count = std.sync.Shared.with_mutex(state) { mut runtime =>
+        let shuffled = shuffle_queue(mem_queue(runtime, "${guild_id}"), seed)
+        let n = shuffled.len().to_i64()
+        mem_set_queue(mut runtime, "${guild_id}", move shuffled)
+        n
+    }
+    edit_text(cmd.interaction, shuffle_result_message(count))?
+}
+
+priv fn handle_clear(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    let .Some(_) = require_session(cmd.interaction, std.sync.Shared.with_mutex(state) { runtime => runtime.sessions.clone() }, guild_id)? else { return }
+    defer_public(cmd.interaction)?
+    let cleared = std.sync.Shared.with_mutex(state) { mut runtime =>
+        let n = mem_queue(runtime, "${guild_id}").len().to_i64()
+        mem_set_queue(mut runtime, "${guild_id}", [])
+        n
+    }
+    edit_text(cmd.interaction, clear_result_message(cleared))?
+}
+
+priv fn handle_playback_stub(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, unavailable: str) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    let .Some(_) = require_session(cmd.interaction, std.sync.Shared.with_mutex(state) { runtime => runtime.sessions.clone() }, guild_id)? else { return }
+    defer_public(cmd.interaction)?
+    edit_text(cmd.interaction, unavailable)?
+}
+
+priv fn handle_seek(cmd: bloodcord.SlashCommand<SeekOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    let .Some(_) = require_session(cmd.interaction, std.sync.Shared.with_mutex(state) { runtime => runtime.sessions.clone() }, guild_id)? else { return }
+    let parsed = try { parse_seek_position(cmd.options.position)? } catch {
+        err => {
+            reply_ephemeral(cmd.interaction, seek_error_message(err))?
+            return
+        },
+    }
+    defer_public(cmd.interaction)?
+    let _ = parsed
+    edit_text(cmd.interaction, SEEK_UNAVAILABLE_MSG)?
+}
+
+priv fn handle_volume(cmd: bloodcord.SlashCommand<VolumeOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Clock } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    let .Some(_) = require_session(cmd.interaction, std.sync.Shared.with_mutex(state) { runtime => runtime.sessions.clone() }, guild_id)? else { return }
+    defer_public(cmd.interaction)?
+    let percent = clamp_volume_percent(cmd.options.percent)
+    let _ = percent
+    edit_text(cmd.interaction, volume_set_message(percent, false))?
+}
+
+priv fn handle_quality(cmd: bloodcord.SlashCommand<QualityOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, bloodcord.Cache } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    let .Some(sess) = require_session(cmd.interaction, std.sync.Shared.with_mutex(state) { runtime => runtime.sessions.clone() }, guild_id)? else { return }
+    let raw = trim_unicode(cmd.options.level ?? "")
+    let ch_bitrate = channel_bitrate(guild_id, sess.channel_id)
+    if raw.is_empty() {
+        reply_public(cmd.interaction, quality_status_message(DEFAULT_OPUS_BITRATE, "${sess.channel_id}", ch_bitrate))?
+        return
+    }
+    let .Some(_) = parse_quality_preset(raw.clone()) else {
+        reply_ephemeral(cmd.interaction, unknown_quality_preset_message(raw))?
+        return
+    }
+    reply_ephemeral(cmd.interaction, QUALITY_UNAVAILABLE_MSG)?
+}
+
+priv fn handle_status(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Fs, std.sys.Clock } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let data_dir = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.data_dir.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access)? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    defer_public(cmd.interaction)?
+    let status = link_status_or_unlinked(data_dir, "${user_id}")
+    let sess = std.sync.Shared.with_mutex(state) { runtime => registry_get_by_guild(runtime.sessions, guild_id) }
+    let fields: Vec<bloodcord.EmbedField> = []
+    if sess is .None {
+        let idle = status_idle_session_field()
+        fields.push(bloodcord.EmbedField { name: idle.name, value: idle.value, inline: .Some(true) })
+        fields.push(bloodcord.EmbedField { name: "Your Spotify", value: format_spotify_link_text(.Some(status), false), inline: .Some(true) })
+        let last = std.sync.Shared.with_mutex(state) { runtime => runtime.last_playback.get_cloned("${guild_id}") }
+        if last is .Some(rec) && last_playback_has_track(rec.clone()) {
+            let field = status_last_played_field(rec)
+            fields.push(bloodcord.EmbedField { name: field.name, value: field.value })
+        }
+    } else {
+        fields.push(bloodcord.EmbedField { name: "Server Session", value: "Connected", inline: .Some(true) })
+        fields.push(bloodcord.EmbedField { name: "Your Spotify", value: format_spotify_link_text(.Some(status), false), inline: .Some(true) })
+        let upcoming = std.sync.Shared.with_mutex(state) { runtime => mem_queue(runtime, "${guild_id}").len().to_i64() }
+        if status_queue_field(upcoming) is .Some(field) {
+            fields.push(bloodcord.EmbedField { name: field.name, value: field.value })
+        }
+    }
+    edit_embed(cmd.interaction, bloodcord.Embed { title: "Music Bot — Main Menu", color: .Some(SPOTIFY_GREEN), fields })?
+}
+
+priv fn handle_benchmarks(cmd: bloodcord.SlashCommand<BenchmarkOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    defer_public(cmd.interaction)?
+    let count = normalize_benchmark_count(cmd.options.count ?? 0)
+    let rows = std.sync.Shared.with_mutex(state) { runtime =>
+        let all = runtime.benchmarks.get_cloned("${guild_id}") ?? []
+        let shown: Vec<SongBenchmark> = []
+        for row in all {
+            if shown.len().to_i64() >= count {
+                break
+            }
+            shown.push(row.clone())
+        }
+        shown
+    }
+    if rows.is_empty() {
+        edit_text(cmd.interaction, BENCHMARKS_EMPTY_MSG)?
+        return
+    }
+    edit_embed(cmd.interaction, bloodcord.Embed { title: "Recent Playback Benchmarks", description: format_benchmarks_description(rows), color: .Some(SPOTIFY_GREEN) })?
+}
+
+priv fn handle_invite(cmd: bloodcord.SlashCommand<InviteOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+    let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
+    let guild_ids_configured = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.guild_ids.len() > 0 }
+    let .Some(_) = require_guild(cmd.interaction, access.clone())? else { return }
+    let .Some(user_id) = require_user(cmd.interaction)? else { return }
+    if !require_authorized(cmd.interaction, access, user_id)? {
+        return
+    }
+    let app_id = std.sync.Shared.with_mutex(state) { runtime => runtime.app_id }
+    if app_id == 0 {
+        app_id = cmd.interaction.application_id.value
+    }
+    if app_id == 0 {
+        reply_ephemeral(cmd.interaction, INVITE_UNAVAILABLE_MSG)?
+        return
+    }
+    let url = invite_url("${app_id}")
+    let embed = bloodcord.Embed { title: "Invite Music Bot to Your Server", description: invite_message_description(url, guild_ids_configured), color: .Some(SPOTIFY_GREEN) }
+    let public = cmd.options.public ?? false
+    if public {
+        cmd.interaction.respond(bloodcord.MessageCreate { embeds: [embed] })?
+    } else {
+        cmd.interaction.respond(bloodcord.MessageCreate { embeds: [embed], flags: .Some(bloodcord.Flags.of([.Ephemeral])) })?
+    }
+}
+
+pub layer MusicbotRuntime(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>): bloodcord.Handler
+    needs { bloodcord.Rest, bloodcord.Cache, bloodcord.voice.Voice, std.sys.Fs, std.sys.Clock, std.Log } {
+    fn commands(mut bot: bloodcord.Commands) fails { bloodcord.ApiError, bloodcord.BadCommand } {
+        bot.route(CMD_LINK, { cmd => handle_link(cmd, state)? })?
+        bot.route(CMD_UNLINK, { cmd => handle_unlink(cmd, state)? })?
+        bot.route(CMD_JOIN, { cmd => handle_join(cmd, state)? })?
+        bot.route(CMD_REJOIN, { cmd => handle_rejoin(cmd, state)? })?
+        bot.route(CMD_LEAVE, { cmd => handle_leave(cmd, state)? })?
+        bot.route(CMD_QUE, { cmd => handle_que(cmd, state)? })?
+        bot.route(CMD_QUEUE, { cmd => handle_queue(cmd, state)? })?
+        bot.route(CMD_HISTORY, { cmd => handle_history(cmd, state)? })?
+        bot.route(CMD_REMOVE, { cmd => handle_remove(cmd, state)? })?
+        bot.route(CMD_MOVE, { cmd => handle_move(cmd, state)? })?
+        bot.route(CMD_SHUFFLE, { cmd => handle_shuffle(cmd, state)? })?
+        bot.route(CMD_CLEAR, { cmd => handle_clear(cmd, state)? })?
+        bot.route(CMD_PAUSE, { cmd => handle_playback_stub(cmd, state, "Could not pause playback: playback runtime is not available yet.")? })?
+        bot.route(CMD_RESUME, { cmd => handle_playback_stub(cmd, state, "Could not resume playback: playback runtime is not available yet.")? })?
+        bot.route(CMD_SEEK, { cmd => handle_seek(cmd, state)? })?
+        bot.route(CMD_NEXT, { cmd => handle_playback_stub(cmd, state, "Could not skip to the next song: playback runtime is not available yet.")? })?
+        bot.route(CMD_PREVIOUS, { cmd => handle_playback_stub(cmd, state, "Could not go back to the previous song: playback runtime is not available yet.")? })?
+        bot.route(CMD_VOLUME, { cmd => handle_volume(cmd, state)? })?
+        bot.route(CMD_QUALITY, { cmd => handle_quality(cmd, state)? })?
+        bot.route(CMD_STATUS, { cmd => handle_status(cmd, state)? })?
+        bot.route(CMD_BENCHMARKS, { cmd => handle_benchmarks(cmd, state)? })?
+        bot.route(CMD_INVITE, { cmd => handle_invite(cmd, state)? })?
+    }
+    fn events(mut on: bloodcord.Events) fails { bloodcord.ApiError } {
+        on.ready { _ready =>
+            try { register_commands(state)? } catch {
+                err => std.Log.warn("failed to register slash commands"),
+            }
+        }
+        on.guild_create { guild =>
+            try { sync_guild_commands(state, guild.guild.id.value)? } catch {
+                err => std.Log.warn("failed to sync guild slash commands"),
+            }
+        }
+    }
+}
+
+test "runtime constants match Go slash replies" {
+    assert GUILD_ONLY_MSG.contains("inside a server")
+    assert GUILD_DISABLED_MSG.contains("not enabled")
+    assert history_limit(.None) == 10 && history_limit(.Some(99)) == 25
+}

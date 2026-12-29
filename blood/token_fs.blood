@@ -1,0 +1,56 @@
+namespace musicbot
+
+// Disk persistence for Spotify oauth.json, from `internal/spotify/user_store.go`.
+// HTTP token exchange stays out of scope.
+
+pub fn load_user_tokens(data_dir: str, user_id: str) -> UserTokens needs { std.sys.Fs } fails { SpotifyError, TokenStoreError, std.sys.IoError, std.Malformed } {
+    validate_user_id(user_id)?
+    let path = user_oauth_path(data_dir, user_id)
+    if !std.sys.Fs.exists(path)? {
+        fail SpotifyError.NotLinked
+    }
+    let raw = std.sys.Fs.read_text(path)?
+    decode_user_tokens(raw)?
+}
+
+pub fn save_user_tokens(data_dir: str, user_id: str, tok: UserTokens) -> () needs { std.sys.Fs } fails { SpotifyError, TokenStoreError, std.sys.IoError } {
+    validate_user_id(user_id)?
+    if tok.refresh_token.is_empty() {
+        fail .EmptyTokens
+    }
+    let dir = user_dir(data_dir, user_id)
+    std.sys.Fs.make_dir_all(dir)?
+    let path = user_oauth_path(data_dir, user_id)
+    std.sys.write_text(path, encode_user_tokens(tok)?)?
+}
+
+pub fn read_link_status_from_disk(data_dir: str, user_id: str) -> LinkStatus needs { std.sys.Fs } fails { SpotifyError, TokenStoreError, std.sys.IoError, std.Malformed } {
+    let tok = try { load_user_tokens(data_dir, user_id)? } catch {
+        SpotifyError.NotLinked => return link_status_from_tokens(.None),
+        TokenStoreError.NotLinked => return link_status_from_tokens(.None),
+        err => fail err,
+    }
+    link_status_from_tokens(.Some(tok))
+}
+
+pub fn delete_user_data(data_dir: str, user_id: str) -> () needs { std.sys.Fs } fails { SpotifyError, std.sys.IoError } {
+    validate_user_id(user_id)?
+    let dir = user_dir(data_dir, user_id)
+    if std.sys.Fs.exists(dir)? {
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "token disk roundtrip and unlink" {
+    provide { std.sys.MemFs } {
+        let tok = UserTokens { access_token: "a", refresh_token: "r", expires_at_ns: 0, spotify_user_id: "u", display_name: "Alice" }
+        save_user_tokens("/data", "123456789012345678", tok)?
+        let loaded = load_user_tokens("/data", "123456789012345678")?
+        assert loaded.refresh_token == "r" && loaded.display_name == "Alice"
+        let status = read_link_status_from_disk("/data", "123456789012345678")?
+        assert status.linked && status.username == "Alice"
+        delete_user_data("/data", "123456789012345678")?
+        let missing = read_link_status_from_disk("/data", "123456789012345678")?
+        assert !missing.linked
+    }
+}
