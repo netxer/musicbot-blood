@@ -86,6 +86,9 @@ yet — they are listed last as blocked decisions, not silently dropped.
 - [x] Stream cache TTL and previous-restart helpers — `blood/stream_cache.blood`
 - [x] Queue view and external status helpers — `blood/bot_pure.blood`
 - [x] Enqueue item and search-query helpers — `blood/queue_enqueue.blood`
+- [x] Session, pipeline, WebSDK, restore, and benchmark helpers — `blood/session_pure.blood`,
+      `blood/control_buttons.blood`, `blood/pipeline_pure.blood`, `blood/websdk_pure.blood`,
+      `blood/restore_pure.blood`, `blood/benchmark_progress.blood`
 
 ## Remaining
 
