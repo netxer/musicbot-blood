@@ -7,8 +7,9 @@ namespace musicbot
 // Probe: derived JSON decode accepts omitted fields when they have
 // defaults; `std.enc.base64_str(..., .Standard)` matches Go
 // `base64.StdEncoding` (`cid:csec` -> `Y2lkOmNzZWM=`).
+// JSON `null` is not a `str`/`i64`; Go `encoding/json` treats null as
+// the zero value, so decode goes through Option fields first.
 
-@derive(std.Json)
 pub struct OauthTokenResponse {
     pub access_token: str = ""
     pub token_type: str = ""
@@ -19,10 +20,46 @@ pub struct OauthTokenResponse {
     pub error_description: str = ""
 }
 
-@derive(std.Json)
 pub struct SpotifyProfile {
     pub id: str = ""
     pub display_name: str = ""
+}
+
+@derive(std.Json)
+priv struct OauthTokenJson {
+    access_token: Option<str> = .None
+    token_type: Option<str> = .None
+    scope: Option<str> = .None
+    expires_in: Option<i64> = .None
+    refresh_token: Option<str> = .None
+    error: Option<str> = .None
+    error_description: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct SpotifyProfileJson {
+    id: Option<str> = .None
+    display_name: Option<str> = .None
+}
+
+priv fn opt_str(value: Option<str>) -> str {
+    (value ?? "").clone()
+}
+
+priv fn token_from_json(raw: OauthTokenJson) -> OauthTokenResponse {
+    OauthTokenResponse {
+        access_token: opt_str(raw.access_token),
+        token_type: opt_str(raw.token_type),
+        scope: opt_str(raw.scope),
+        expires_in: raw.expires_in ?? 0,
+        refresh_token: opt_str(raw.refresh_token),
+        error: opt_str(raw.error),
+        error_description: opt_str(raw.error_description),
+    }
+}
+
+priv fn profile_from_json(raw: SpotifyProfileJson) -> SpotifyProfile {
+    SpotifyProfile { id: opt_str(raw.id), display_name: opt_str(raw.display_name) }
 }
 
 @derive(Show)
@@ -61,7 +98,7 @@ pub fn oauth_basic_auth(client_id: str, client_secret: str) -> str {
 
 /// Go ignores token JSON unmarshal errors and treats the payload as empty.
 priv fn parse_oauth_token_or_empty(body: str) -> OauthTokenResponse {
-    try { std.json.decode<OauthTokenResponse>(body)? } catch {
+    try { token_from_json(std.json.decode<OauthTokenJson>(body)?) } catch {
         std.json.Bad { .. } => OauthTokenResponse {},
     }
 }
@@ -95,7 +132,7 @@ pub fn parse_spotify_profile_http(status: i64, body: str) -> SpotifyProfile fail
     if status != 200 {
         fail .ProfileHTTP { status, body: trim_unicode(body) }
     }
-    try { std.json.decode<SpotifyProfile>(body)? } catch {
+    try { profile_from_json(std.json.decode<SpotifyProfileJson>(body)?) } catch {
         std.json.Bad { .. } => fail .ProfileParse,
     }
 }
@@ -156,6 +193,8 @@ test "token http parse success omitted fields and errors" {
     assert tok.access_token == "access-1" && tok.refresh_token == "refresh-1" && tok.expires_in == 3600
     let omitted = parse_oauth_token_http(200, "{\"access_token\":\"access-2\"}")?
     assert omitted.refresh_token == "" && omitted.expires_in == 0
+    let nulls = parse_oauth_token_http(200, "{\"access_token\":\"access-2\",\"refresh_token\":null,\"expires_in\":null}")?
+    assert nulls.access_token == "access-2" && nulls.refresh_token == "" && nulls.expires_in == 0
     let grant = try { parse_oauth_token_http(400, "{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token revoked\"}")?; false } catch {
         SpotifyOAuthError.AuthExpired { desc } => desc == "Refresh token revoked",
         SpotifyOAuthError.TokenOAuth { .. } => false,
@@ -207,6 +246,8 @@ test "profile parse and display name fallback" {
     assert profile.id == "sp-user-1" && profile_display_name(profile) == "Alice"
     let blank = parse_spotify_profile_http(200, "{\"id\":\"sp-user-1\",\"display_name\":\"  \"}")?
     assert profile_display_name(blank) == "sp-user-1"
+    let null_name = parse_spotify_profile_http(200, "{\"id\":\"sp-user-1\",\"display_name\":null}")?
+    assert null_name.display_name == "" && profile_display_name(null_name) == "sp-user-1"
     let unauth = try { parse_spotify_profile_http(401, "")?; false } catch {
         SpotifyOAuthError.ProfileUnauthorized => true,
         SpotifyOAuthError.AuthExpired { .. } => false,
