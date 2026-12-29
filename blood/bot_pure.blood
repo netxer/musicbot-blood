@@ -729,6 +729,134 @@ pub fn format_benchmarks_description(rows: Vec<SongBenchmark>) -> str {
     trim_unicode(desc)
 }
 
+pub const SPOTIFY_AUDIO_ONLY_MSG: str = "Spotify tracks require a linked Spotify Premium account. Run `/link` and `/join force:true` to enable Spotify playback — SoundCloud links, YouTube links (auto-matched to SoundCloud), or search queries work without linking."
+
+pub fn link_success_message(username: str) -> str {
+    "Spotify account linked (**${username}**)! Join a voice channel and run `/join` to start listening."
+}
+
+pub fn link_prompt_description(auth_url: str, expires_unix: i64) -> str {
+    "[Click here to authorize Spotify](${auth_url})\nExpires <t:${expires_unix}:R>.\n\nIf you open the link on another device and your browser redirects to `127.0.0.1`, copy the full URL from your browser's address bar and run `/link callback_url:<url>`.\n\nOnly you can see this message."
+}
+
+pub fn join_audio_only_message(channel_id: str) -> str {
+    "Joined <#${channel_id}> in **SoundCloud mode**! Queue SoundCloud links, YouTube links (auto-matched to SoundCloud), or searches with `/que` (`/link` is optional — link anytime and run `/join force:true` to enable Spotify Connect)."
+}
+
+pub fn join_spotify_message(channel_id: str, user_id: str, device_name: str) -> str {
+    "Joined <#${channel_id}> using <@${user_id}>'s Spotify. Select **${device_name}** in Spotify to start streaming."
+}
+
+pub fn join_upgrade_message(channel_id: str, user_id: str, device_name: str) -> str {
+    "Upgraded <#${channel_id}> to <@${user_id}>'s Spotify! Select **${device_name}** in Spotify to start streaming (SoundCloud & YouTube-matched `/que` continues to work too)."
+}
+
+pub fn rejoin_message(channel_id: str, last: Option<LastPlayback>, resume_err: str) -> str {
+    let .Some(lp) = last else { return "Rejoined <#${channel_id}>." }
+    let display = format_last_playback_display(.Some(lp.clone()))
+    if resume_err.is_empty() {
+        return "Rejoined <#${channel_id}> and resumed ${display}."
+    }
+    "Rejoined <#${channel_id}>, but could not resume ${display}: ${resume_err}"
+}
+
+pub fn remove_result_message(pos: i64, removed: Option<QueueItem>) -> str {
+    let .Some(item) = removed else {
+        return "No song at queue position **#${pos}**. Run `/queue` to see valid positions."
+    }
+    "Removed **#${pos}**: ${format_queue_item_display(item)} (${source_label_str(item.source)})."
+}
+
+pub fn move_result_message(from_pos: i64, to_pos: i64, moved: Option<QueueItem>) -> str {
+    let .Some(item) = moved else {
+        return "Invalid queue position (**#${from_pos}** → **#${to_pos}**). Run `/queue` to see valid positions."
+    }
+    if from_pos == to_pos {
+        return "${format_queue_item_display(item)} is already at position **#${to_pos}**."
+    }
+    "Moved ${format_queue_item_display(item)} from **#${from_pos}** to **#${to_pos}**."
+}
+
+pub fn shuffle_result_message(count: i64) -> str {
+    if count == 0 {
+        return "The queue is empty — nothing to shuffle."
+    }
+    if count == 1 {
+        return "Only **1** song is in the queue — add more songs to shuffle."
+    }
+    "Shuffled **${count}** upcoming songs in the queue."
+}
+
+pub fn clear_result_message(cleared: i64) -> str {
+    if cleared == 0 {
+        return "The queue is already empty."
+    }
+    "Cleared **${cleared}** song(s) from the queue."
+}
+
+pub fn volume_set_message(percent: i64, playback_only: bool) -> str {
+    if playback_only {
+        return "Playback volume set to **${percent}%**."
+    }
+    "Volume set to **${percent}%**."
+}
+
+pub fn seek_done_message(pos_ms: i64) -> str {
+    "Seeked to `${format_duration_ms(pos_ms)}`."
+}
+
+pub fn leave_success_message(audio_only: bool) -> str {
+    if audio_only {
+        return "Left the voice channel and ended this server's playback session. Use `/rejoin` within 24 hours to pick up where you left off."
+    }
+    "Left the voice channel and disconnected this server's Spotify session. Use `/rejoin` within 24 hours to pick up where you left off."
+}
+
+pub const UNLINK_SUCCESS_MSG: str = "Your Spotify account has been unlinked and your saved credentials were deleted. Run `/link` anytime to reconnect."
+
+pub fn history_empty_message(query: str) -> str {
+    let q = trim_unicode(query)
+    if q.is_empty() {
+        return "No songs have been recorded in this server's play history yet."
+    }
+    "No recently played songs matched **${q}**."
+}
+
+pub const PAUSED_PLAYBACK_MSG: str = "Paused playback."
+pub const RESUMED_PLAYBACK_MSG: str = "Resumed playback."
+pub const SKIPPED_NEXT_MSG: str = "Skipped to the next song."
+pub const PREVIOUS_SONG_MSG: str = "Went back to the previous song."
+pub const INVITE_UNAVAILABLE_MSG: str = "Invite link is unavailable right now (bot application ID is not initialized)."
+pub const UNAUTHORIZED_MSG: str = "You are not authorized to control this bot."
+pub const NOT_CONNECTED_JOIN_MSG: str = "I'm not connected to a voice channel in this server. Run `/join` first."
+pub const QUEUE_UNAVAILABLE_MSG: str = "Queue tracking is unavailable on this session."
+pub const SEEK_UNAVAILABLE_MSG: str = "Seeking is unavailable on this session."
+pub const BENCHMARKS_EMPTY_MSG: str = "No completed or skipped track benchmarks recorded for this server yet."
+
+pub fn join_already_connected_message(channel_id: str) -> str {
+    "Already connected to <#${channel_id}>."
+}
+
+pub fn join_already_soundcloud_message(channel_id: str) -> str {
+    "Already connected to <#${channel_id}> in SoundCloud mode. Run `/join force:true` to upgrade this session to your linked Spotify account."
+}
+
+pub fn join_busy_spotify_message(owner_user_id: str) -> str {
+    "This server already has an active Spotify session hosted by <@${owner_user_id}>. Wait until it ends, or run `/join force:true` to switch to your Spotify account."
+}
+
+pub fn join_busy_soundcloud_upgrade_message(owner_user_id: str) -> str {
+    "This server already has an active SoundCloud session hosted by <@${owner_user_id}>. Run `/join force:true` to upgrade to your Spotify account."
+}
+
+pub fn join_busy_soundcloud_takeover_message(owner_user_id: str) -> str {
+    "This server already has an active SoundCloud session hosted by <@${owner_user_id}>. Wait until it ends, or run `/join force:true` to take over."
+}
+
+pub fn rejoin_already_connected_message(channel_id: str) -> str {
+    "Already connected to <#${channel_id}>. Use `/status` to control playback or `/leave` first."
+}
+
 test "status and queue descriptions" {
     let playing = Status { connected: true, username: "", device_name: "Kitchen", stopped: false, paused: false, buffering: false, volume: 50, volume_steps: 100, context_uri: "", last_error: "", track: .Some(TrackInfo { uri: "spotify:track:1", name: "Song", artists: ["A"], album: "LP", album_cover_url: "", position_ms: 1500, duration_ms: 90000 }) }
     let view = status_playback_view(.None, false, .Some(playing.clone()))
@@ -746,4 +874,28 @@ test "status and queue descriptions" {
     ]
     let bench = format_benchmarks_description(rows)
     assert bench.contains("**Song** — A") && bench.contains("[OK]") && bench.contains("+100ms")
+    assert link_success_message("dj").contains("**dj**")
+    assert join_audio_only_message("99").contains("SoundCloud mode")
+    assert remove_result_message(3, .None).contains("#3")
+    assert shuffle_result_message(0).contains("empty")
+    assert clear_result_message(2) == "Cleared **2** song(s) from the queue."
+    assert volume_set_message(40, false) == "Volume set to **40%**."
+    assert seek_done_message(90000) == "Seeked to `1:30`."
+    assert leave_success_message(true).contains("ended this server's playback session")
+    assert leave_success_message(false).contains("disconnected this server's Spotify session")
+    assert history_empty_message("").contains("play history yet")
+    assert history_empty_message(" café ") == "No recently played songs matched **café**."
+    assert join_already_connected_message("9") == "Already connected to <#9>."
+    assert join_already_soundcloud_message("9").contains("SoundCloud mode")
+    assert join_busy_spotify_message("42").contains("<@42>")
+    assert join_busy_soundcloud_upgrade_message("42").contains("upgrade to your Spotify")
+    assert join_busy_soundcloud_takeover_message("42").contains("take over")
+    let removed = QueueItem { id: 0, guild_id: "", source: "soundcloud", url: "", title: "LoFi", artist: "ChilledCow", duration_ms: 120000, thumbnail_url: "", requested_by: "", created_at_ns: 0 }
+    assert remove_result_message(2, .Some(removed.clone())) == "Removed **#2**: **LoFi** — ChilledCow (`2:00`) (SoundCloud)."
+    assert move_result_message(1, 3, .Some(removed.clone())) == "Moved **LoFi** — ChilledCow (`2:00`) from **#1** to **#3**."
+    assert move_result_message(2, 2, .Some(removed)) == "**LoFi** — ChilledCow (`2:00`) is already at position **#2**."
+    let last = LastPlayback { guild_id: "", owner_user_id: "", volume: 50, audio_only: false, context_uri: "", track_uri: "spotify:track:1", track_title: "Song", track_artist: "A", position_ms: 1500, ext_source: "", ext_url: "", ext_title: "", ext_artist: "", ext_duration_ms: 0, ext_thumbnail_url: "", ext_position_ms: 0, left_at_ns: 0, expires_at_ns: 0 }
+    assert rejoin_message("9", .None, "") == "Rejoined <#9>."
+    assert rejoin_message("9", .Some(last.clone()), "") == "Rejoined <#9> and resumed **Song** — A (Spotify at `0:01`)."
+    assert rejoin_message("9", .Some(last), "timeout") == "Rejoined <#9>, but could not resume **Song** — A (Spotify at `0:01`): timeout"
 }
