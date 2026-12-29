@@ -66,6 +66,8 @@ yet — they are listed last as blocked decisions, not silently dropped.
       (oEmbed, watch player response, playlist data, chapters, multi-track)
 - [x] Remaining resolve helpers — `blood/resolve.blood`
       (dedupe, first line, SoundCloud/YouTube search targets)
+- [x] Discord queue/history display helpers — `blood/bot_pure.blood`
+      (invite URL, queue-add messages, history embed text, bitrate/position clamps)
 
 ## Remaining
 
