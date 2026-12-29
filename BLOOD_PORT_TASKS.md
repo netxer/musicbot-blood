@@ -72,6 +72,8 @@ yet — they are listed last as blocked decisions, not silently dropped.
       `blood/pulse_pure.blood`, `blood/manager_pure.blood`
 - [x] Idle timeout, volume, invite, Spotify control helpers — `blood/bot_pure.blood`
 - [x] Song benchmark anomaly and seek helpers — `blood/benchmark_pure.blood`
+- [x] Session snapshot builders and cgroup CPU helpers — `blood/bot_pure.blood`,
+      `blood/metrics_pure.blood`
 
 ## Remaining
 
