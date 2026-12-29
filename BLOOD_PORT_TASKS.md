@@ -98,17 +98,19 @@ yet — they are listed last as blocked decisions, not silently dropped.
       `blood/go_print.blood`
 - [x] Discord bot runtime, token disk I/O, and process entry — `blood/bot_runtime.blood`,
       `blood/token_fs.blood`, `blood/main.blood`
-      (slash-command registration, join/leave/rejoin, queue/history/status/invite
-      handlers. Spotify Chrome playback and OAuth HTTP are still unported.)
+- [x] Live Spotify OAuth HTTP, `/link` callback server, Pulse/Chrome session
+      start, Web Playback SDK HTTP/WS, and pause/resume/seek/skip/volume —
+      `blood/spotify_http.blood`, `blood/oauth_runtime.blood`,
+      `blood/pulse_runtime.blood`, `blood/chrome_runtime.blood`,
+      `blood/session_runtime.blood`, `blood/http_runtime.blood`
 
 ## Remaining
 
-- [ ] 12. Chrome / Widevine Web Playback SDK — `internal/spotify/manager.go` WS player (headless Chrome + Xvfb).
-      Pure helpers landed in `blood/chrome_player.blood` (Chrome flags,
-      env overrides, WS JSON decode/encode, script-safe player-page config).
-      Chrome spawn, Xvfb/`DISPLAY`, Pulse sink wiring, and Widevine
-      runtime are still unported.
+- [ ] 12. Chrome / Widevine Web Playback SDK — runtime landed; remaining gaps
+      are concurrent WS accept (the player server currently handles one
+      connection at a time), Pulse PCM capture into Discord voice, and
+      external media process I/O (`internal/media/player_*.go`).
 - [ ] 13. Remove Go, switch Dockerfile/CI to Blood build (only after remaining Go call sites are ported or explicitly accepted as permanent Go shims)
 
-Still Go-only: live Spotify/OAuth HTTP, Chrome manager runtime,
-media player process I/O, and playback pause/resume/seek/skip.
+Still Go-only: Discord voice PCM pump from Pulse, and external
+SoundCloud/YouTube media player process I/O.

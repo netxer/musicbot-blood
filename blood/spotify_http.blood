@@ -1,0 +1,273 @@
+namespace musicbot
+
+// Live Spotify OAuth and Web API HTTP, from `internal/spotify/oauth.go`
+// and `internal/spotify/webapi.go`. Request bodies and status mapping
+// reuse the pure helpers already ported.
+
+@derive(Show)
+pub enum SpotifyHttpError {
+    Transport { detail: str }
+    Oauth(SpotifyOAuthError)
+    Player(SpotifyPlayerAPIError)
+    Search { status: i64, body: str }
+    NoMatch
+}
+
+priv fn client_body_text(resp: http.ClientResponse) -> str {
+    try { resp.text()? } catch {
+        http.ClientError.Request { .. } => std.text.from_utf8_lossy(resp.body.view_of()),
+        http.ClientError.Response { .. } => std.text.from_utf8_lossy(resp.body.view_of()),
+    }
+}
+
+priv fn transport_error(err: http.ClientError) -> SpotifyHttpError {
+    .Transport { detail: err.describe() }
+}
+
+priv fn player_options(access_token: str) -> http.RequestOptions {
+    http.RequestOptions { bearer: .Some(access_token.clone()) }
+}
+
+pub fn oauth_exchange_code(client: OAuthClient, code: str, now_ns: i64) -> UserTokens needs { http.Client } fails { SpotifyHttpError } {
+    let form = oauth_code_form(code, client.redirect_uri)
+    let opts = http.RequestOptions {
+        headers: [("Authorization", oauth_basic_auth(client.client_id, client.client_secret)), ("Content-Type", "application/x-www-form-urlencoded")],
+        max_response_bytes: .Some(1048576),
+    }
+    let resp = try { http.Client.post(client.token_url, .Text { data: form }, opts)? } catch {
+        err => fail transport_error(err),
+    }
+    let tok = try { parse_oauth_token_http(resp.status.to_i64(), client_body_text(resp))? } catch {
+        err => fail .Oauth(err),
+    }
+    let profile = oauth_fetch_profile(client, tok.access_token)?
+    try { tokens_from_code_exchange(tok, profile, now_ns)? } catch {
+        err => fail .Oauth(err),
+    }
+}
+
+pub fn oauth_refresh_token(client: OAuthClient, current: UserTokens, now_ns: i64) -> UserTokens needs { http.Client } fails { SpotifyHttpError, SpotifyError } {
+    let held = refresh_requires_token(.Some(current.clone()))?
+    let form = oauth_refresh_form(held.refresh_token)
+    let opts = http.RequestOptions {
+        headers: [("Authorization", oauth_basic_auth(client.client_id, client.client_secret)), ("Content-Type", "application/x-www-form-urlencoded")],
+        max_response_bytes: .Some(1048576),
+    }
+    let resp = try { http.Client.post(client.token_url, .Text { data: form }, opts)? } catch {
+        err => fail transport_error(err),
+    }
+    let tok = try { parse_oauth_token_http(resp.status.to_i64(), client_body_text(resp))? } catch {
+        err => fail .Oauth(err),
+    }
+    tokens_from_refresh(tok, held, now_ns)
+}
+
+pub fn oauth_fetch_profile(client: OAuthClient, access_token: str) -> SpotifyProfile needs { http.Client } fails { SpotifyHttpError } {
+    let opts = http.RequestOptions { bearer: .Some(access_token.clone()), max_response_bytes: .Some(1048576) }
+    let resp = try { http.Client.get(client.me_url, opts)? } catch {
+        err => fail transport_error(err),
+    }
+    try { parse_spotify_profile_http(resp.status.to_i64(), client_body_text(resp))? } catch {
+        err => fail .Oauth(err),
+    }
+}
+
+priv fn player_action(method: http.Method, url: str, access_token: str, body: Option<str>) -> () needs { http.Client } fails { SpotifyHttpError } {
+    let opts = player_options(access_token)
+    let resp = try {
+        match method {
+            .Put => {
+                if body is .Some(payload) {
+                    http.Client.put(url, .Text { data: payload.clone() }, http.RequestOptions { bearer: .Some(access_token.clone()), headers: [("Content-Type", "application/json")] })?
+                } else {
+                    http.Client.put(url, .Empty, opts)?
+                }
+            },
+            .Post => http.Client.post(url, .Empty, opts)?,
+            .Get => http.Client.get(url, opts)?,
+            _ => http.Client.put(url, .Empty, opts)?,
+        }
+    } catch {
+        err => fail transport_error(err),
+    }
+    try { map_player_action_status(resp.status.to_i64(), client_body_text(resp))? } catch {
+        err => fail .Player(err),
+    }
+}
+
+pub fn spotify_next_url(base: str, device_id: str) -> str {
+    let out = if base.is_empty() { DEFAULT_SPOTIFY_API_BASE_URL.clone() } else { base.clone() }
+    out.push("/v1/me/player/next")
+    if device_id.is_empty() {
+        return out
+    }
+    out.push("?device_id=")
+    out.push(query_escape(device_id))
+    out
+}
+
+pub fn spotify_previous_url(base: str, device_id: str) -> str {
+    let out = if base.is_empty() { DEFAULT_SPOTIFY_API_BASE_URL.clone() } else { base.clone() }
+    out.push("/v1/me/player/previous")
+    if device_id.is_empty() {
+        return out
+    }
+    out.push("?device_id=")
+    out.push(query_escape(device_id))
+    out
+}
+
+pub fn spotify_volume_url(base: str, device_id: str, percent: i64) -> str {
+    let vol = clamp_volume_percent(percent)
+    let out = if base.is_empty() { DEFAULT_SPOTIFY_API_BASE_URL.clone() } else { base.clone() }
+    out.push("/v1/me/player/volume?volume_percent=")
+    out.push(std.text.show(vol))
+    if !device_id.is_empty() {
+        out.push("&device_id=")
+        out.push(query_escape(device_id))
+    }
+    out
+}
+
+pub fn player_pause(access_token: str, device_id: str) -> () needs { http.Client } fails { SpotifyHttpError } {
+    player_action(.Put, spotify_pause_url("", device_id), access_token, .None)?
+}
+
+pub fn player_resume(access_token: str, device_id: str) -> () needs { http.Client } fails { SpotifyHttpError } {
+    player_action(.Put, spotify_play_url("", device_id), access_token, .None)?
+}
+
+pub fn player_seek(access_token: str, device_id: str, position_ms: i64) -> () needs { http.Client } fails { SpotifyHttpError } {
+    player_action(.Put, spotify_seek_url("", device_id, position_ms), access_token, .None)?
+}
+
+pub fn player_next(access_token: str, device_id: str) -> () needs { http.Client } fails { SpotifyHttpError } {
+    player_action(.Post, spotify_next_url("", device_id), access_token, .None)?
+}
+
+pub fn player_previous(access_token: str, device_id: str) -> () needs { http.Client } fails { SpotifyHttpError } {
+    player_action(.Post, spotify_previous_url("", device_id), access_token, .None)?
+}
+
+pub fn player_set_volume(access_token: str, device_id: str, percent: i64) -> () needs { http.Client } fails { SpotifyHttpError } {
+    player_action(.Put, spotify_volume_url("", device_id, percent), access_token, .None)?
+}
+
+pub fn player_add_to_queue(access_token: str, device_id: str, uri: str) -> () needs { http.Client } fails { SpotifyHttpError } {
+    player_action(.Post, spotify_queue_url("", uri, device_id), access_token, .None)?
+}
+
+pub fn player_start_uri(access_token: str, device_id: str, uri: str) -> () needs { http.Client } fails { SpotifyHttpError } {
+    let payload = encode_play_payload(play_payload_track_fallback(uri, 0))
+    player_action(.Put, spotify_play_url("", device_id), access_token, .Some(payload))?
+}
+
+pub fn player_resume_snapshot(access_token: str, device_id: str, context_uri: str, track_uri: str, position_ms: i64) -> () needs { http.Client } fails { SpotifyHttpError } {
+    let .Some(payload) = play_payload_for_resume(context_uri, track_uri, position_ms) else { return }
+    let encoded = encode_play_payload(payload)
+    let first = try { player_action(.Put, spotify_play_url("", device_id), access_token, .Some(encoded.clone()))?; true } catch {
+        SpotifyHttpError.Player(SpotifyPlayerAPIError.API { status, .. }) => status != 400 && status != 403,
+        err => fail err,
+    }
+    if first {
+        return
+    }
+    if track_uri.is_empty() {
+        fail SpotifyHttpError.Player(.API { status: 400, message: "spotify rejected context resume" })
+    }
+    player_action(.Put, spotify_play_url("", device_id), access_token, .Some(encode_play_payload(play_payload_track_fallback(track_uri, position_ms))))?
+}
+
+pub fn player_search_track(access_token: str, title: str, artist: str, expected_duration_ms: i64) -> QueueResult needs { http.Client } fails { SpotifyHttpError } {
+    let .Some(primary) = spotify_search_primary_query(title, artist) else { fail .NoMatch }
+    let items = search_track_items(access_token, primary.clone())?
+    let picked = pick_best_spotify_track(items, title, artist, expected_duration_ms)
+    if picked is .Some(best) {
+        return queue_result_from_search(best)
+    }
+    if !title.is_empty() && primary != title {
+        let retry = search_track_items(access_token, title)?
+        let .Some(best) = pick_best_spotify_track(retry, title, artist, expected_duration_ms) else { fail .NoMatch }
+        return queue_result_from_search(best)
+    }
+    fail .NoMatch
+}
+
+priv fn search_track_items(access_token: str, query: str) -> Vec<SpotifySearchTrackItem> needs { http.Client } fails { SpotifyHttpError } {
+    let resp = try { http.Client.get(spotify_search_url("", query), player_options(access_token))? } catch {
+        err => fail transport_error(err),
+    }
+    if resp.status.to_i64() == 401 {
+        fail .Player(.AuthExpired)
+    }
+    if resp.status.to_i64() != 200 {
+        fail .Search { status: resp.status.to_i64(), body: client_body_text(resp) }
+    }
+    parse_spotify_search_items(client_body_text(resp))
+}
+
+priv fn queue_result_from_search(best: SpotifySearchTrackItem) -> QueueResult {
+    let artists: Vec<str> = []
+    for a in best.artists {
+        let name = trim_unicode(a.name)
+        if !name.is_empty() {
+            artists.push(name)
+        }
+    }
+    QueueResult {
+        uri: trim_unicode(best.uri),
+        title: trim_unicode(best.name),
+        artists,
+        duration_ms: best.duration_ms,
+        thumbnail_url: "",
+        started_direct: false,
+    }
+}
+
+pub fn spotify_http_error_text(err: SpotifyHttpError) -> str {
+    match err {
+        .Transport { detail } => detail.clone(),
+        .Oauth(inner) => "$inner",
+        .Player(inner) => "$inner",
+        .Search { status, body } => "spotify search HTTP ${status}: ${body}",
+        .NoMatch => "no matching Spotify track",
+    }
+}
+
+test "player next previous and volume urls" {
+    assert spotify_next_url("", "") == "https://api.spotify.com/v1/me/player/next"
+    assert spotify_previous_url("", "dev 1") == "https://api.spotify.com/v1/me/player/previous?device_id=dev+1"
+    assert spotify_volume_url("", "", 140) == "https://api.spotify.com/v1/me/player/volume?volume_percent=100"
+}
+
+test "oauth exchange and refresh over stub http" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Prefix { prefix: "/api/token" }, 200, "{\"access_token\":\"access-1\",\"refresh_token\":\"refresh-1\",\"expires_in\":3600}")
+        http.ClientStubCtrl.on(.Get, .Prefix { prefix: "/v1/me" }, 200, "{\"id\":\"spot-1\",\"display_name\":\"Alice\"}")
+        let client = new_oauth_client("cid", "csec", "http://127.0.0.1:8080/callback")
+        let tok = oauth_exchange_code(client, "auth-code", 1000)?
+        assert tok.access_token == "access-1" && tok.refresh_token == "refresh-1" && tok.display_name == "Alice"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Prefix { prefix: "/api/token" }, 200, "{\"access_token\":\"access-2\",\"expires_in\":1200}")
+        let refreshed = oauth_refresh_token(client, tok, 2000)?
+        assert refreshed.access_token == "access-2" && refreshed.refresh_token == "refresh-1"
+    }
+}
+
+test "player pause maps stub status" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/v1/me/player/pause" }, 204, "")
+        player_pause("tok", "")?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/v1/me/player/pause" }, 401, "")
+        let expired = try { player_pause("tok", "")?; false } catch {
+            SpotifyHttpError.Player(SpotifyPlayerAPIError.AuthExpired) => true,
+            SpotifyHttpError.Transport { .. } => false,
+            SpotifyHttpError.Oauth(_) => false,
+            SpotifyHttpError.Player(_) => false,
+            SpotifyHttpError.Search { .. } => false,
+            SpotifyHttpError.NoMatch => false,
+        }
+        assert expired
+    }
+}

@@ -1,0 +1,445 @@
+namespace musicbot
+
+// Combined OAuth callback, landing page, and Web Playback SDK HTTP/WS
+// server. Chrome loads `/player/<token>` and opens `/ws/<token>` on the
+// same listen port as Go's public OAuth server plus internal player.
+
+pub struct HttpReply {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+}
+
+pub fn parse_listen_port(addr: str) -> u16 {
+    let cleaned = trim_unicode(addr)
+    let colon = cleaned.find(":") ?? cleaned.len()
+    let raw = if colon < cleaned.len() { cleaned[colon + 1..cleaned.len()].clone() } else { cleaned.clone() }
+    try { std.num.parse_u64(raw)?.to_u16() } catch {
+        std.Malformed { .. } => 8080,
+        std.Overflow { .. } => 8080,
+    }
+}
+
+pub fn redirect_path_from_uri(redirect_uri: str) -> str {
+    let .Some(parts) = parse_url_parts(redirect_uri) else { return "/callback" }
+    normalize_redirect_path(parts.path)
+}
+
+pub fn internal_player_base(port: u16) -> str {
+    "http://127.0.0.1:${port}"
+}
+
+priv fn html_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+pub fn landing_html(data: LandingPageData) -> str {
+    let invite = if data.invite_url.is_empty() { "" } else { "<p><a href=\"${html_escape(data.invite_url)}\">Invite the bot</a></p>" }
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>${html_escape(data.device_name)}</title></head><body><h1>${html_escape(data.device_name)}</h1><p>Servers: ${html_escape(data.servers)}</p><p>Songs played: ${html_escape(data.songs_played)}</p><p>Active sessions: ${html_escape(data.active_sessions)}</p><p>Uptime: ${html_escape(data.uptime)}</p>${invite}</body></html>"
+}
+
+pub fn callback_html(data: CallbackPageData) -> str {
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>${html_escape(data.title)}</title></head><body><h1>${html_escape(data.title)}</h1><p>${html_escape(data.message)}</p><p>${html_escape(data.username)}</p><p>${html_escape(data.device_name)}</p></body></html>"
+}
+
+pub fn oauth_http_reply(method: str, path: str, query: str, cfg: Config, metrics: WebMetrics) -> HttpReply {
+    let cb = redirect_path_from_uri(cfg.spotify_redirect_uri)
+    if path == "/healthz" {
+        if method != "GET" && method != "HEAD" {
+            return HttpReply { status: 405, content_type: "text/plain; charset=utf-8", body: "method not allowed" }
+        }
+        return HttpReply { status: 200, content_type: "text/plain; charset=utf-8", body: if method == "HEAD" { "" } else { "ok\n" } }
+    }
+    if path == "/api/stats" {
+        if method != "GET" && method != "HEAD" {
+            return HttpReply { status: 405, content_type: "text/plain; charset=utf-8", body: "method not allowed" }
+        }
+        return HttpReply { status: 200, content_type: "application/json; charset=utf-8", body: if method == "HEAD" { "" } else { encode_stats_response(metrics) } }
+    }
+    if path == cb || (path == "/" && cb == "/" && has_oauth_query_params(query)) {
+        return HttpReply { status: 0, content_type: "oauth-callback", body: query.clone() }
+    }
+    if path == "/" {
+        if method != "GET" && method != "HEAD" {
+            return HttpReply { status: 405, content_type: "text/plain; charset=utf-8", body: "method not allowed" }
+        }
+        let page = landing_html(landing_page_data(cfg.spotify_device_name, metrics))
+        return HttpReply { status: 200, content_type: "text/html; charset=utf-8", body: if method == "HEAD" { "" } else { page } }
+    }
+    if path == "/invite" {
+        if cb == "/invite" {
+            return HttpReply { status: 0, content_type: "oauth-callback", body: query.clone() }
+        }
+        let invite = safe_discord_invite_url(metrics.invite_url)
+        if invite.is_empty() {
+            return HttpReply { status: 404, content_type: "text/plain; charset=utf-8", body: "not found" }
+        }
+        return HttpReply { status: 302, content_type: "text/plain; charset=utf-8", body: invite }
+    }
+    if session_token_from_path(path, "/player/") is .Some(token) {
+        return HttpReply { status: 0, content_type: "player-page", body: token }
+    }
+    if session_token_from_path(path, "/ws/") is .Some(token) {
+        return HttpReply { status: 0, content_type: "player-ws", body: token }
+    }
+    HttpReply { status: 404, content_type: "text/plain; charset=utf-8", body: "not found" }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 3 < buf.len() {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i + 4)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn header_value(headers: str, name: str) -> str {
+    let want = std.text.lower(name)
+    for line in headers.split("\r\n") {
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() {
+            continue
+        }
+        let key = std.text.lower(trim_unicode(line[0..colon]))
+        if key == want {
+            return trim_unicode(line[colon + 1..line.len()])
+        }
+    }
+    ""
+}
+
+priv fn write_http(fd: std.os.Fd, status: u16, content_type: str, body: str, extra: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let reason = if status == 200 { "OK" } else if status == 204 { "No Content" } else if status == 302 { "Found" } else if status == 400 { "Bad Request" } else if status == 403 { "Forbidden" } else if status == 404 { "Not Found" } else if status == 405 { "Method Not Allowed" } else { "OK" }
+    let out = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\n${extra}\r\n"
+    out.push(body)
+    std.sys.Net.send(fd, std.bytes.of_str(out).view_of())?
+}
+
+priv fn write_ws_text(fd: std.os.Fd, text: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(text).view_of(), .None)
+    std.sys.Net.send(fd, frame.view_of())?
+}
+
+priv fn read_http_head(fd: std.os.Fd) -> (str, std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+        if n == 0 {
+            break
+        }
+        if find_header_end(buf.view_of()) is .Some(_) {
+            break
+        }
+        if buf.len() > 16384 {
+            break
+        }
+    }
+    (std.text.from_utf8_lossy(buf.view_of()), buf)
+}
+
+priv fn request_line_parts(head: str) -> (str, str, str) {
+    let line_end = head.find("\r\n") ?? head.len()
+    let line = head[0..line_end].clone()
+    let parts = line.split(" ")
+    if parts.len() < 2 {
+        return ("", "", "")
+    }
+    let target = parts[1].clone()
+    let q = target.find("?") ?? target.len()
+    let path = if q < target.len() { target[0..q].clone() } else { target.clone() }
+    let query = if q < target.len() { target[q + 1..target.len()].clone() } else { "" }
+    (parts[0].clone(), path, query)
+}
+
+priv fn runtime_metrics(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> WebMetrics {
+    std.sync.Shared.with_mutex(state) { runtime =>
+        WebMetrics {
+            servers: runtime.cfg.guild_ids.len().to_i64(),
+            active_sessions: runtime.sessions.by_guild.len().to_i64(),
+            songs_played: 0,
+            uptime_ns: 0,
+            invite_url: "",
+        }
+    }
+}
+
+priv fn lookup_chrome_by_token(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, token: str) -> Option<ChromeSession> {
+    std.sync.Shared.with_mutex(state) { runtime =>
+        let .Some(guild) = runtime.player_tokens.get_cloned(token) else { return .None }
+        runtime.chrome_sessions.get_cloned(guild)
+    }
+}
+
+priv fn handle_oauth_callback(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, query: str) -> HttpReply needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let params = oauth_callback_params(query)
+    let cfg = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.clone() }
+    let pending = std.sync.Shared.with_mutex(state) { runtime => runtime.pending_states.get_cloned(trim_unicode(params.state)) }
+    let pending_link: Option<PendingLink> = match pending {
+        .Some(uid) => std.sync.Shared.with_mutex(state) { runtime => runtime.pending_links.get_cloned(uid) },
+        .None => .None,
+    }
+    let now = now_ns()
+    let result = try { complete_oauth_params(cfg.clone(), "", params, pending_link.clone(), now)? } catch {
+        err => {
+            return HttpReply { status: 400, content_type: "text/html; charset=utf-8", body: callback_html(callback_failure_page(cfg.spotify_device_name, link_flow_error_text(err))) }
+        },
+    }
+    if pending_link is .Some(p) {
+        std.sync.Shared.with_mutex(state) { mut runtime =>
+            let _ = runtime.pending_links.remove(p.user_id)
+            let _ = runtime.pending_states.remove(p.state)
+        }
+    }
+    HttpReply { status: 200, content_type: "text/html; charset=utf-8", body: callback_html(callback_success_page(cfg.spotify_device_name, result)) }
+}
+
+priv fn handle_player_ws(fd: std.os.Fd, move leftover: std.bytes.Bytes, token: str, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Net, http.Client, std.sys.Fs, std.sys.Clock } {
+    let rx = leftover
+    loop {
+        let decoded = http.ws_decode_frame(rx.view_of(), 1048576)
+        match decoded {
+            .Incomplete => {
+                let n = try { std.sys.Net.recv_upto(fd, mut rx, 4096)? } catch { err => return }
+                if n == 0 {
+                    return
+                }
+            },
+            .TooLarge { .. } => return,
+            .Malformed => return,
+            .Frame { frame, consumed } => {
+                let rest = if consumed < rx.len() { rx.view_of()[consumed..rx.len()] } else { [] }
+                let next = std.bytes.Bytes.new()
+                next.push_bytes(rest)
+                rx = next
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    return
+                }
+                if frame.opcode == http.WS_OPCODE_PING {
+                    let pong = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                    let _ = try { std.sys.Net.send(fd, pong.view_of())? } catch { err => return }
+                    continue
+                }
+                if frame.opcode != http.WS_OPCODE_TEXT {
+                    continue
+                }
+                let text = std.text.from_utf8_lossy(frame.payload.view_of())
+                let msg = try { decode_ws_inbound(text)? } catch { err => continue }
+                handle_ws_player_msg(fd, token, msg, state)
+            },
+        }
+    }
+}
+
+priv fn handle_ws_player_msg(fd: std.os.Fd, token: str, msg: WsInboundMsg, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Net, http.Client, std.sys.Fs, std.sys.Clock } {
+    if msg.type == "token_request" {
+        let cfg = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.clone() }
+        let sess = lookup_chrome_by_token(state, token)
+        let reply = if sess is .Some(s) {
+            try {
+                let tok = access_token_for_user(cfg, "${s.user_id}")?
+                encode_ws_token_response(msg.id, .Some(tok), .None)
+            } catch {
+                SpotifyError.NotLinked => encode_ws_token_response(msg.id, .None, .Some("not linked")),
+                SpotifyError.AuthExpired => encode_ws_token_response(msg.id, .None, .Some("auth expired")),
+                SpotifyError.AlreadyLinked => encode_ws_token_response(msg.id, .None, .Some("already linked")),
+                SpotifyError.PremiumRequired => encode_ws_token_response(msg.id, .None, .Some("premium required")),
+                SpotifyError.NoMatch => encode_ws_token_response(msg.id, .None, .Some("no match")),
+                SpotifyError.InvalidUserId { .. } => encode_ws_token_response(msg.id, .None, .Some("invalid user")),
+                LinkFlowError.Http(inner) => encode_ws_token_response(msg.id, .None, .Some(spotify_http_error_text(inner))),
+                LinkFlowError.Store { detail } => encode_ws_token_response(msg.id, .None, .Some(detail)),
+                LinkFlowError.AlreadyLinked => encode_ws_token_response(msg.id, .None, .Some("already linked")),
+                LinkFlowError.InvalidCallback => encode_ws_token_response(msg.id, .None, .Some("invalid callback")),
+                LinkFlowError.MissingState => encode_ws_token_response(msg.id, .None, .Some("missing state")),
+                LinkFlowError.NoPending => encode_ws_token_response(msg.id, .None, .Some("no pending link")),
+                LinkFlowError.Expired => encode_ws_token_response(msg.id, .None, .Some("link expired")),
+                LinkFlowError.Denied { desc } => encode_ws_token_response(msg.id, .None, .Some(desc)),
+                LinkFlowError.MissingCode => encode_ws_token_response(msg.id, .None, .Some("missing code")),
+                LinkFlowError.InvalidUser => encode_ws_token_response(msg.id, .None, .Some("invalid user")),
+            }
+        } else {
+            encode_ws_token_response(msg.id, .None, .Some("unknown player session"))
+        }
+        let _ = try { write_ws_text(fd, reply)? } catch { err => () }
+        return
+    }
+    if msg.type == "ready" {
+        std.sync.Shared.with_mutex(state) { mut runtime =>
+            if runtime.player_tokens.get_cloned(token) is .Some(guild) {
+                if runtime.chrome_sessions.get_cloned(guild) is .Some(sess) {
+                    let next = sess.clone()
+                    next.device_id = msg.device_id.clone()
+                    next.ready = true
+                    next.last_error = ""
+                    runtime.chrome_sessions.insert(guild, next)
+                }
+            }
+        }
+        return
+    }
+    if msg.type == "not_ready" {
+        std.sync.Shared.with_mutex(state) { mut runtime =>
+            if runtime.player_tokens.get_cloned(token) is .Some(guild) {
+                if runtime.chrome_sessions.get_cloned(guild) is .Some(sess) {
+                    let next = sess.clone()
+                    next.ready = false
+                    runtime.chrome_sessions.insert(guild, next)
+                }
+            }
+        }
+        return
+    }
+    if msg.type == "error" {
+        std.sync.Shared.with_mutex(state) { mut runtime =>
+            if runtime.player_tokens.get_cloned(token) is .Some(guild) {
+                if runtime.chrome_sessions.get_cloned(guild) is .Some(sess) {
+                    let next = sess.clone()
+                    next.last_error = "${msg.kind}: ${msg.message}"
+                    runtime.chrome_sessions.insert(guild, next)
+                }
+            }
+        }
+        return
+    }
+    if msg.type == "state_changed" {
+        std.sync.Shared.with_mutex(state) { mut runtime =>
+            if runtime.player_tokens.get_cloned(token) is .Some(guild) {
+                if runtime.chrome_sessions.get_cloned(guild) is .Some(sess) {
+                    let next = sess.clone()
+                    next.paused = msg.paused
+                    if chrome_player_volume(msg.volume) is .Some(v) {
+                        next.volume = (v * 100.0).to_i64()
+                    }
+                    runtime.chrome_sessions.insert(guild, next)
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_client(move fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Net, http.Client, std.sys.Fs, std.sys.Clock } {
+    let (head, buf) = try { read_http_head(fd)? } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            return
+        },
+    }
+    let (method, path, query) = request_line_parts(head)
+    let cfg = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.clone() }
+    let reply = oauth_http_reply(method, path, query, cfg.clone(), runtime_metrics(state))
+    if reply.content_type == "oauth-callback" {
+        let done = handle_oauth_callback(state, reply.body)
+        let _ = try { write_http(fd, done.status, done.content_type, done.body, "")? } catch { err => () }
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    if reply.content_type == "player-page" {
+        let sess = lookup_chrome_by_token(state, reply.body)
+        if sess is .None {
+            let _ = try { write_http(fd, 404, "text/plain; charset=utf-8", "not found", "")? } catch { err => () }
+        } else {
+            let html = render_session_player_page(reply.body, cfg.spotify_device_name, cfg.spotify_initial_volume.to_f64() / 100.0)
+            let _ = try { write_http(fd, 200, "text/html; charset=utf-8", html, "")? } catch { err => () }
+        }
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    if reply.content_type == "player-ws" {
+        if lookup_chrome_by_token(state, reply.body) is .None {
+            let _ = try { write_http(fd, 404, "text/plain; charset=utf-8", "not found", "")? } catch { err => () }
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        let key = header_value(head, "Sec-WebSocket-Key")
+        if key.is_empty() {
+            let _ = try { write_http(fd, 400, "text/plain; charset=utf-8", "missing websocket key", "")? } catch { err => () }
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        let accept = http.websocket_accept_key(key)
+        let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+        let _ = try { std.sys.Net.send(fd, std.bytes.of_str(upgrade).view_of())? } catch {
+            err => {
+                std.sys.Net.close_quiet(move fd)
+                return
+            },
+        }
+        let leftover = std.bytes.Bytes.new()
+        if find_header_end(buf.view_of()) is .Some(end) {
+            if end < buf.len() {
+                leftover.push_bytes(buf.view_of()[end..buf.len()])
+            }
+        }
+        handle_player_ws(fd, move leftover, reply.body, state)
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let extra = if reply.status == 302 { "Location: ${reply.body}\r\n" } else { "" }
+    let body = if reply.status == 302 { "" } else { reply.body.clone() }
+    let _ = try { write_http(fd, reply.status, reply.content_type, body, extra)? } catch { err => () }
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn serve_oauth_and_player(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Net, http.Client, std.sys.Fs, std.sys.Clock, std.Log } {
+    let addr = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.spotify_oauth_listen_addr.clone() }
+    let port = parse_listen_port(addr)
+    let listener = try { http.listen(port)? } catch {
+        err => {
+            std.Log.error("failed to listen for Spotify OAuth/player HTTP: $err")
+            return
+        },
+    }
+    std.Log.info("Spotify OAuth callback and player servers listening on port ${port}")
+    loop {
+        let fd = try { std.sys.Net.accept(listener)? } catch {
+            err => continue,
+        }
+        handle_client(move fd, state)
+        let stop = std.sync.Shared.with_mutex(state) { runtime => runtime.stop_http }
+        if stop {
+            break
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+pub fn wake_oauth_http(port: u16) -> () needs { std.sys.Net } {
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)? } catch {
+        err => return,
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "listen port and oauth http replies" {
+    assert parse_listen_port(":8080") == 8080
+    assert parse_listen_port("127.0.0.1:9090") == 9090
+    let cfg = Config {
+        discord_token: "t",
+        guild_ids: [],
+        allowed_user_ids: Set.new(),
+        allowed_role_ids: Set.new(),
+        spotify_client_id: "cid",
+        spotify_client_secret: "csec",
+        spotify_redirect_uri: "http://127.0.0.1:8080/callback",
+        spotify_oauth_listen_addr: ":8080",
+        spotify_device_name: "Bot",
+        spotify_initial_volume: 80,
+        chrome_bin: "chrome",
+        chrome_display: ":99",
+        data_dir: "/data",
+        log_level: .Info,
+        idle_leave_timeout: 0,
+    }
+    let metrics = WebMetrics { servers: 1, active_sessions: 0, songs_played: 2, uptime_ns: 0, invite_url: "" }
+    let health = oauth_http_reply("GET", "/healthz", "", cfg, metrics)
+    assert health.status == 200 && health.body == "ok\n"
+    let cb = oauth_http_reply("GET", "/callback", "code=a&state=b", cfg, metrics)
+    assert cb.content_type == "oauth-callback"
+    let player = oauth_http_reply("GET", "/player/tok", "", cfg, metrics)
+    assert player.content_type == "player-page" && player.body == "tok"
+}

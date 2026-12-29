@@ -1,0 +1,267 @@
+namespace musicbot
+
+// Live Spotify /link state, token refresh, and callback completion from
+// `internal/spotify/manager.go` and `internal/spotify/oauth.go`.
+
+pub const LINK_FLOW_TIMEOUT_NS: i64 = 15 * 60 * 1000 * 1000 * 1000
+
+pub struct PendingLink {
+    pub user_id: str
+    pub state: str
+    pub url: str
+    pub expires_at_ns: i64
+}
+
+pub struct LinkStart {
+    pub url: str
+    pub expires_at_ns: i64
+    pub reused: bool
+}
+
+@derive(Show)
+pub enum LinkFlowError {
+    AlreadyLinked
+    InvalidCallback
+    MissingState
+    NoPending
+    Expired
+    Denied { desc: str }
+    MissingCode
+    InvalidUser
+    Http(SpotifyHttpError)
+    Store { detail: str }
+}
+
+pub fn random_hex(n_bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(n_bytes)?
+    std.enc.hex_str(bytes.view_of())
+}
+
+pub fn oauth_client_from_config(cfg: Config) -> OAuthClient {
+    new_oauth_client(cfg.spotify_client_id, cfg.spotify_client_secret, cfg.spotify_redirect_uri)
+}
+
+pub fn now_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
+}
+
+pub fn pending_is_live(pending: PendingLink, now: i64) -> bool {
+    now < pending.expires_at_ns
+}
+
+pub fn link_status_with_pending(data_dir: str, user_id: str, pending: Option<PendingLink>, now: i64) -> LinkStatus needs { std.sys.Fs } {
+    let status = try { read_link_status_from_disk(data_dir, user_id)? } catch {
+        err => LinkStatus { linked: false, username: "", pending: false },
+    }
+    let live = pending is .Some(p) && pending_is_live(p, now)
+    LinkStatus { linked: status.linked, username: status.username.clone(), pending: live }
+}
+
+pub fn access_token_for_user(cfg: Config, user_id: str) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } fails { LinkFlowError, SpotifyError } {
+    let tok = try { load_user_tokens(cfg.data_dir, user_id)? } catch {
+        SpotifyError.NotLinked => fail SpotifyError.NotLinked,
+        SpotifyError.InvalidUserId { .. } => fail .InvalidUser,
+        SpotifyError.AlreadyLinked => fail .Store { detail: "already linked" },
+        SpotifyError.AuthExpired => fail SpotifyError.AuthExpired,
+        SpotifyError.PremiumRequired => fail .Store { detail: "premium required" },
+        SpotifyError.NoMatch => fail .Store { detail: "no match" },
+        TokenStoreError.NotLinked => fail SpotifyError.NotLinked,
+        TokenStoreError.EmptyTokens => fail .Store { detail: "empty tokens" },
+        TokenStoreError.Parse => fail .Store { detail: "token parse error" },
+        TokenStoreError.InvalidExpiry => fail .Store { detail: "invalid token expiry" },
+        std.sys.IoError { .. } => fail .Store { detail: "disk error" },
+        std.Malformed { .. } => fail .Store { detail: "malformed token file" },
+    }
+    let now = now_ns()
+    if tok.access_token.is_empty() || token_needs_refresh(tok.expires_at_ns, now) {
+        let client = oauth_client_from_config(cfg)
+        let updated = try { oauth_refresh_token(client, tok, now)? } catch {
+            SpotifyHttpError.Oauth(SpotifyOAuthError.AuthExpired { .. }) => fail SpotifyError.AuthExpired,
+            SpotifyHttpError.Oauth(SpotifyOAuthError.ProfileUnauthorized) => fail SpotifyError.AuthExpired,
+            SpotifyHttpError.Transport { detail } => fail .Http(.Transport { detail }),
+            SpotifyHttpError.Oauth(inner) => fail .Http(.Oauth(inner)),
+            SpotifyHttpError.Player(inner) => fail .Http(.Player(inner)),
+            SpotifyHttpError.Search { status, body } => fail .Http(.Search { status, body }),
+            SpotifyHttpError.NoMatch => fail .Http(.NoMatch),
+            SpotifyError.AuthExpired => fail SpotifyError.AuthExpired,
+            SpotifyError.NotLinked => fail SpotifyError.NotLinked,
+            SpotifyError.AlreadyLinked => fail .Store { detail: "already linked" },
+            SpotifyError.PremiumRequired => fail .Store { detail: "premium required" },
+            SpotifyError.NoMatch => fail .Store { detail: "no match" },
+            SpotifyError.InvalidUserId { .. } => fail .InvalidUser,
+        }
+        try { save_user_tokens(cfg.data_dir, user_id, updated.clone())? } catch {
+            SpotifyError.NotLinked => fail .Store { detail: "not linked" },
+            SpotifyError.InvalidUserId { .. } => fail .InvalidUser,
+            SpotifyError.AlreadyLinked => fail .Store { detail: "already linked" },
+            SpotifyError.AuthExpired => fail .Store { detail: "auth expired" },
+            SpotifyError.PremiumRequired => fail .Store { detail: "premium required" },
+            SpotifyError.NoMatch => fail .Store { detail: "no match" },
+            TokenStoreError.NotLinked => fail .Store { detail: "not linked" },
+            TokenStoreError.EmptyTokens => fail .Store { detail: "empty tokens" },
+            TokenStoreError.Parse => fail .Store { detail: "token parse error" },
+            TokenStoreError.InvalidExpiry => fail .Store { detail: "invalid token expiry" },
+            std.sys.IoError { .. } => fail .Store { detail: "disk error" },
+        }
+        return updated.access_token
+    }
+    tok.access_token
+}
+
+pub fn start_link_flow(cfg: Config, user_id: str, existing: Option<PendingLink>, now: i64) -> (LinkStart, PendingLink) needs { std.sys.Fs, std.sys.Random } fails { LinkFlowError } {
+    try { validate_user_id(user_id)? } catch {
+        err => fail .InvalidUser,
+    }
+    let status = try { read_link_status_from_disk(cfg.data_dir, user_id)? } catch {
+        SpotifyError.NotLinked => LinkStatus { linked: false, username: "", pending: false },
+        TokenStoreError.NotLinked => LinkStatus { linked: false, username: "", pending: false },
+        SpotifyError.AlreadyLinked => fail .Store { detail: "already linked" },
+        SpotifyError.AuthExpired => fail .Store { detail: "auth expired" },
+        SpotifyError.PremiumRequired => fail .Store { detail: "premium required" },
+        SpotifyError.NoMatch => fail .Store { detail: "no match" },
+        SpotifyError.InvalidUserId { .. } => fail .InvalidUser,
+        TokenStoreError.EmptyTokens => fail .Store { detail: "empty tokens" },
+        TokenStoreError.Parse => fail .Store { detail: "token parse error" },
+        TokenStoreError.InvalidExpiry => fail .Store { detail: "invalid token expiry" },
+        std.sys.IoError { .. } => fail .Store { detail: "disk error" },
+        std.Malformed { .. } => fail .Store { detail: "malformed token file" },
+    }
+    if status.linked {
+        fail LinkFlowError.AlreadyLinked
+    }
+    if existing is .Some(p) && pending_is_live(p, now) {
+        return (LinkStart { url: p.url.clone(), expires_at_ns: p.expires_at_ns, reused: true }, p.clone())
+    }
+    let state = try { random_hex(16)? } catch {
+        std.os.Errno { .. } => fail .Store { detail: "generate oauth state failed" },
+    }
+    let client = oauth_client_from_config(cfg)
+    let url = authorize_url(client, state)
+    let pending = PendingLink { user_id: user_id.clone(), state, url: url.clone(), expires_at_ns: now + LINK_FLOW_TIMEOUT_NS }
+    (LinkStart { url, expires_at_ns: pending.expires_at_ns, reused: false }, pending)
+}
+
+pub fn complete_link_from_callback_url(cfg: Config, user_id: str, raw_url: str, pending: Option<PendingLink>, now: i64) -> str needs { http.Client, std.sys.Fs } fails { LinkFlowError } {
+    let .Some(params) = parse_callback_url(raw_url) else { fail .InvalidCallback }
+    complete_oauth_params(cfg, user_id, params, pending, now)?
+}
+
+pub fn complete_oauth_params(cfg: Config, expected_user_id: str, params: OAuthCallbackParams, pending: Option<PendingLink>, now: i64) -> str needs { http.Client, std.sys.Fs } fails { LinkFlowError } {
+    let state = trim_unicode(params.state)
+    if state.is_empty() {
+        fail .MissingState
+    }
+    let .Some(p) = pending else { fail .NoPending }
+    if p.state != state {
+        fail .NoPending
+    }
+    if !expected_user_id.is_empty() && p.user_id != expected_user_id {
+        fail .NoPending
+    }
+    if now >= p.expires_at_ns {
+        fail .Expired
+    }
+    let oauth_err = trim_unicode(params.error)
+    if !oauth_err.is_empty() {
+        let desc = trim_unicode(params.error_description)
+        fail .Denied { desc: if desc.is_empty() { oauth_err } else { desc } }
+    }
+    let code = trim_unicode(params.code)
+    if code.is_empty() {
+        fail .MissingCode
+    }
+    let client = oauth_client_from_config(cfg)
+    let tok = try { oauth_exchange_code(client, code, now)? } catch {
+        err => fail .Http(err),
+    }
+    try { save_user_tokens(cfg.data_dir, p.user_id, tok.clone())? } catch {
+        SpotifyError.NotLinked => fail .Store { detail: "not linked" },
+        SpotifyError.InvalidUserId { .. } => fail .InvalidUser,
+        SpotifyError.AlreadyLinked => fail .Store { detail: "already linked" },
+        SpotifyError.AuthExpired => fail .Store { detail: "auth expired" },
+        SpotifyError.PremiumRequired => fail .Store { detail: "premium required" },
+        SpotifyError.NoMatch => fail .Store { detail: "no match" },
+        TokenStoreError.NotLinked => fail .Store { detail: "not linked" },
+        TokenStoreError.EmptyTokens => fail .Store { detail: "empty tokens" },
+        TokenStoreError.Parse => fail .Store { detail: "token parse error" },
+        TokenStoreError.InvalidExpiry => fail .Store { detail: "invalid token expiry" },
+        std.sys.IoError { .. } => fail .Store { detail: "disk error" },
+    }
+    display_name_or_id(tok)
+}
+
+pub fn link_flow_error_text(err: LinkFlowError) -> str {
+    match err {
+        .AlreadyLinked => LINK_ALREADY_LINKED_MSG,
+        .InvalidCallback => INVALID_CALLBACK_URL_MSG,
+        .MissingState => OAUTH_STATE_MISSING_MSG,
+        .NoPending => OAUTH_NO_PENDING_MSG,
+        .Expired => OAUTH_EXPIRED_MSG,
+        .Denied { desc } => "spotify authorization denied: ${desc}",
+        .MissingCode => OAUTH_CODE_MISSING_MSG,
+        .InvalidUser => "invalid Discord user id",
+        .Http(inner) => spotify_http_error_text(inner),
+        .Store { detail } => detail.clone(),
+    }
+}
+
+test "start link reuses a live pending prompt" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let cfg = Config {
+            discord_token: "t",
+            guild_ids: [],
+            allowed_user_ids: Set.new(),
+            allowed_role_ids: Set.new(),
+            spotify_client_id: "cid",
+            spotify_client_secret: "csec",
+            spotify_redirect_uri: "http://127.0.0.1:8080/callback",
+            spotify_oauth_listen_addr: ":8080",
+            spotify_device_name: "Bot",
+            spotify_initial_volume: 80,
+            chrome_bin: "chrome",
+            chrome_display: ":99",
+            data_dir: "/data",
+            log_level: .Info,
+            idle_leave_timeout: 0,
+        }
+        let (first, pending) = start_link_flow(cfg, "123456789012345678", .None, 0)?
+        assert !first.reused && first.url.contains("accounts.spotify.com/authorize")
+        let (second, again) = start_link_flow(cfg, "123456789012345678", .Some(pending), 1)?
+        assert second.reused && again.url == first.url
+    }
+}
+
+test "complete link rejects a bad callback url" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test } {
+        let cfg = Config {
+            discord_token: "t",
+            guild_ids: [],
+            allowed_user_ids: Set.new(),
+            allowed_role_ids: Set.new(),
+            spotify_client_id: "cid",
+            spotify_client_secret: "csec",
+            spotify_redirect_uri: "http://127.0.0.1:8080/callback",
+            spotify_oauth_listen_addr: ":8080",
+            spotify_device_name: "Bot",
+            spotify_initial_volume: 80,
+            chrome_bin: "chrome",
+            chrome_display: ":99",
+            data_dir: "/data",
+            log_level: .Info,
+            idle_leave_timeout: 0,
+        }
+        let bad = try { complete_link_from_callback_url(cfg, "123456789012345678", "not-a-url", .None, 0)?; false } catch {
+            LinkFlowError.InvalidCallback => true,
+            LinkFlowError.AlreadyLinked => false,
+            LinkFlowError.MissingState => false,
+            LinkFlowError.NoPending => false,
+            LinkFlowError.Expired => false,
+            LinkFlowError.Denied { .. } => false,
+            LinkFlowError.MissingCode => false,
+            LinkFlowError.InvalidUser => false,
+            LinkFlowError.Http(_) => false,
+            LinkFlowError.Store { .. } => false,
+        }
+        assert bad
+    }
+}

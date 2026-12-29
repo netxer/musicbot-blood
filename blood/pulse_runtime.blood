@@ -1,0 +1,124 @@
+namespace musicbot
+
+// Live PulseAudio sink helpers from `internal/spotify/pulse.go`.
+// `pactl` / `parec` stay Linux process calls; tests cover parsers.
+
+@derive(Show)
+pub enum PulseRuntimeError {
+    Pactl { detail: str }
+    ParseModuleId { value: str }
+}
+
+priv fn pactl_output(args: Vec<str>) -> str needs { std.sys.Process } fails { PulseRuntimeError } {
+    let cmd = std.sys.command("pactl")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => fail .Pactl { detail: "pactl failed to start" },
+        std.sys.Nonzero { output } => {
+            let detail = if output.stderr.is_empty() { output.stdout.clone() } else { output.stderr.clone() }
+            fail .Pactl { detail: trim_unicode(detail) }
+        },
+    }
+    out.stdout
+}
+
+pub fn parse_pactl_module_id(raw: str) -> i64 fails { PulseRuntimeError } {
+    let cleaned = trim_unicode(raw)
+    try { std.num.parse_i64(cleaned)? } catch {
+        std.Malformed { .. } => fail .ParseModuleId { value: cleaned },
+        std.Overflow { .. } => fail .ParseModuleId { value: cleaned },
+    }
+}
+
+pub fn sink_index_from_short_list(sinks_out: str, sink_name: str) -> str {
+    for line in sinks_out.split("\n") {
+        let fields = split_ascii_fields(trim_unicode(line))
+        if fields.len() >= 2 && fields[1] == sink_name {
+            return fields[0].clone()
+        }
+    }
+    ""
+}
+
+priv fn split_ascii_fields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 32 || b == 9 {
+            if !cur.is_empty() {
+                out.push(cur.clone())
+                cur = ""
+            }
+        } else {
+            cur.push(line[i..i + 1])
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur)
+    }
+    out
+}
+
+pub fn create_null_sink(sink_name: str) -> i64 needs { std.sys.Process } fails { PulseRuntimeError } {
+    let out = pactl_output(["load-module", "module-null-sink", "sink_name=$sink_name", "rate=48000", "channels=2", "format=float32le"])?
+    parse_pactl_module_id(out)?
+}
+
+pub fn unload_module(module_id: i64) -> () needs { std.sys.Process } fails { PulseRuntimeError } {
+    if module_id <= 0 {
+        return
+    }
+    let _ = pactl_output(["unload-module", std.text.show(module_id)])?
+}
+
+pub fn mute_spotify_sink_inputs(sink_name: str, spotify_pid: i64, mute: bool) -> () needs { std.sys.Process } fails { PulseRuntimeError } {
+    if trim_unicode(sink_name).is_empty() {
+        return
+    }
+    let sinks_out = pactl_output(["list", "sinks", "short"])?
+    let sink_idx = sink_index_from_short_list(sinks_out, sink_name)
+    if sink_idx.is_empty() {
+        return
+    }
+    let inputs_out = pactl_output(["list", "sink-inputs"])?
+    let same = Set.new<i64>()
+    let ids = select_spotify_sink_inputs(inputs_out, sink_idx, spotify_pid, same)
+    let mute_val = if mute { "1" } else { "0" }
+    for id in ids {
+        let cmd = std.sys.command("pactl")
+        std.sys.arg(mut cmd, "set-sink-input-mute")
+        std.sys.arg(mut cmd, id)
+        std.sys.arg(mut cmd, mute_val)
+        let _ = try { std.sys.Process.run(cmd)? } catch {
+            err => std.sys.Output { status: .Unknown, stdout: "", stderr: "" },
+        }
+    }
+}
+
+pub fn parec_monitor_args(sink_name: str) -> Vec<str> {
+    ["--raw", "--format=float32le", "--rate=48000", "--channels=2", "--latency-msec=150", "--process-time-msec=20", "--device=${sink_name}.monitor"]
+}
+
+pub fn start_monitor_capture(sink_name: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("parec")
+    for a in parec_monitor_args(sink_name) {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+}
+
+test "pactl module id and sink index parsers" {
+    assert parse_pactl_module_id("  42\n")? == 42
+    let bad = try { parse_pactl_module_id("nope")?; false } catch {
+        PulseRuntimeError.ParseModuleId { .. } => true,
+        PulseRuntimeError.Pactl { .. } => false,
+    }
+    assert bad
+    let sinks = "1\talsa_output\n7\tmb_guild_abcd\n"
+    assert sink_index_from_short_list(sinks, "mb_guild_abcd") == "7"
+    assert sink_index_from_short_list(sinks, "missing") == ""
+    assert parec_monitor_args("sink1")[6] == "--device=sink1.monitor"
+}

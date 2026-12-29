@@ -30,13 +30,17 @@ pub fn main() -> u8 {
             provide { bloodcord.Cached(discord_cache_options()) } {
                 provide { bloodcord.voice.Live } {
                     provide { MusicbotRuntime(state) } {
-                        try { bloodcord.run()? } catch {
-                            err => {
-                                std.Log.error("failed to start Discord bot: $err")
-                                std.sync.Shared.release_mutex_with(move state) { move runtime => shutdown_runtime(move runtime) }
-                                bot.close()
-                                return 1
-                            },
+                        let port = parse_listen_port(std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.spotify_oauth_listen_addr.clone() })
+                        scope {
+                            let bot_task = fork {
+                                try { bloodcord.run()? } catch {
+                                    err => std.Log.error("failed to start Discord bot: $err"),
+                                }
+                                std.sync.Shared.with_mutex(state) { mut runtime => runtime.stop_http = true }
+                                wake_oauth_http(port)
+                            }
+                            serve_oauth_and_player(state)
+                            let _ = std.tasks.Task.join_ok(move bot_task)
                         }
                         std.sync.Shared.release_mutex_with(move state) { move runtime => shutdown_runtime(move runtime) }
                         bot.close()
