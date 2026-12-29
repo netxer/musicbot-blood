@@ -15,6 +15,7 @@ pub const INVALID_CALLBACK_URL_MSG: str = "invalid callback URL; paste the full 
 pub const OAUTH_STATE_MISSING_MSG: str = "missing OAuth state parameter"
 pub const OAUTH_NO_PENDING_MSG: str = "no matching pending /link session found; run /link to generate a new link"
 pub const OAUTH_EXPIRED_MSG: str = "Spotify authorization link expired; run /link again"
+pub const OAUTH_CODE_MISSING_MSG: str = "missing authorization code"
 
 pub struct SpotifyResumeSnapshot {
     pub context_uri: str
@@ -83,6 +84,22 @@ pub fn link_complete_failed_message(err: str) -> str {
     "Could not complete Spotify linking: ${err}"
 }
 
+pub fn history_load_failed_message(err: str) -> str {
+    "Could not load play history: ${err}"
+}
+
+pub fn benchmarks_load_failed_message(err: str) -> str {
+    "Failed loading benchmarks: ${err}"
+}
+
+pub fn unknown_quality_preset_message(raw_level: str) -> str {
+    "Unknown quality preset ${go_quote(raw_level)}."
+}
+
+pub fn quality_update_failed_message(err: str) -> str {
+    "Could not update audio quality: ${err}"
+}
+
 test "remaining reply and skip snapshot helpers" {
     assert LINK_ALREADY_LINKED_MSG.contains("already linked")
     assert LEAVE_NOT_CONNECTED_MSG.contains("not connected")
@@ -102,4 +119,9 @@ test "remaining reply and skip snapshot helpers" {
     assert !callback_url_valid("http://127.0.0.1/callback")
     assert queue_load_failed_message("db") == "Could not load queue: db"
     assert unlink_failed_message("io") == "Failed to unlink Spotify account: io"
+    assert OAUTH_CODE_MISSING_MSG == "missing authorization code"
+    assert history_load_failed_message("db") == "Could not load play history: db"
+    assert benchmarks_load_failed_message("db") == "Failed loading benchmarks: db"
+    assert unknown_quality_preset_message("loud") == "Unknown quality preset \"loud\"."
+    assert quality_update_failed_message("busy") == "Could not update audio quality: busy"
 }
