@@ -93,7 +93,7 @@ pub fn benchmarks_load_failed_message(err: str) -> str {
 }
 
 pub fn unknown_quality_preset_message(raw_level: str) -> str {
-    "Unknown quality preset ${go_quote(raw_level)}."
+    "Unknown quality preset ${go_quote(trim_unicode(raw_level))}."
 }
 
 pub fn quality_update_failed_message(err: str) -> str {
@@ -123,5 +123,9 @@ test "remaining reply and skip snapshot helpers" {
     assert history_load_failed_message("db") == "Could not load play history: db"
     assert benchmarks_load_failed_message("db") == "Failed loading benchmarks: db"
     assert unknown_quality_preset_message("loud") == "Unknown quality preset \"loud\"."
+    assert unknown_quality_preset_message(" loud ") == "Unknown quality preset \"loud\"."
+    assert unknown_quality_preset_message("a${std.text.from_scalar(10)}b") == "Unknown quality preset \"a\\nb\"."
+    assert unknown_quality_preset_message("café") == "Unknown quality preset \"café\"."
+    assert unknown_quality_preset_message("a${std.text.from_scalar(160)}b") == "Unknown quality preset \"a\\u00a0b\"."
     assert quality_update_failed_message("busy") == "Could not update audio quality: busy"
 }
