@@ -139,6 +139,59 @@ pub fn encode_stats_response(metrics: WebMetrics) -> str {
     std.json.encode(stats_response(metrics))
 }
 
+pub struct CallbackPageData {
+    pub device_name: str
+    pub success: bool
+    pub title: str
+    pub username: str
+    pub message: str
+}
+
+pub struct OAuthCallbackParams {
+    pub state: str
+    pub code: str
+    pub error: str
+    pub error_description: str
+}
+
+pub fn callback_success_page(device_name: str, username: str) -> CallbackPageData {
+    CallbackPageData {
+        device_name: normalize_device_name(device_name),
+        success: true,
+        title: "Spotify Linked",
+        username: username.clone(),
+        message: "Your Spotify account is now connected and ready for playback.",
+    }
+}
+
+pub fn callback_failure_page(device_name: str, err_text: str) -> CallbackPageData {
+    CallbackPageData {
+        device_name: normalize_device_name(device_name),
+        success: false,
+        title: "Spotify Linking Failed",
+        username: "",
+        message: "Could not link Spotify: ${err_text}",
+    }
+}
+
+pub fn oauth_callback_params(query: str) -> OAuthCallbackParams {
+    OAuthCallbackParams {
+        state: query_param(query, "state"),
+        code: query_param(query, "code"),
+        error: query_param(query, "error"),
+        error_description: query_param(query, "error_description"),
+    }
+}
+
+pub fn parse_callback_url(raw_url: str) -> Option<OAuthCallbackParams> {
+    let cleaned = trim_unicode(raw_url)
+    let .Some(parts) = parse_url_parts(cleaned) else { return .None }
+    if parts.query.is_empty() {
+        return .None
+    }
+    .Some(oauth_callback_params(parts.query))
+}
+
 pub fn has_oauth_query_params(query: str) -> bool {
     for pair in query.split("&") {
         if pair.is_empty() {
@@ -237,4 +290,11 @@ test "landing page data and oauth query params" {
     assert has_oauth_query_params("code=abc&state=xyz")
     assert has_oauth_query_params("error=access_denied")
     assert !has_oauth_query_params("foo=1")
+    let ok = callback_success_page("Bot", "dj")
+    assert ok.success && ok.title == "Spotify Linked" && ok.username == "dj"
+    let bad = callback_failure_page("Bot", "denied")
+    assert !bad.success && bad.message == "Could not link Spotify: denied"
+    let .Some(params) = parse_callback_url("http://127.0.0.1:8080/callback?code=abc&state=xyz") else { assert false }
+    assert params.code == "abc" && params.state == "xyz"
+    assert parse_callback_url("not-a-url") is .None
 }
