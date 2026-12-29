@@ -133,8 +133,12 @@ pub fn is_direct_http_stream(raw_url: str, protocol: str, ext: str, canonical_ur
 priv fn clone_headers(src: Map<str, str>) -> Map<str, str> {
     let out = Map.new<str, str>()
     for k in src.keys_view() {
+        let clean = trim_unicode("$k")
+        if clean.is_empty() {
+            continue
+        }
         let .Some(v) = src.get_view(k) else { continue }
-        out.insert("$k", "$v")
+        out.insert(clean, "$v")
     }
     out
 }
@@ -205,6 +209,15 @@ test "pick best audio format prefers audio-only higher abr" {
     ]
     let picked = pick_best_direct_audio_format(formats, "https://www.youtube.com/watch?v=abc", Map.new())
     assert picked.0 == "https://cdn.example/a.webm"
+    let blank_headers = Map.new<str, str>()
+    blank_headers.insert("  ", "x")
+    let fallback = Map.new<str, str>()
+    fallback.insert("User-Agent", "bot")
+    let with_fallback: Vec<YtDlpFormat> = [
+        YtDlpFormat { url: "https://cdn.example/a.webm", protocol: "https", ext: "webm", acodec: "opus", vcodec: "none", abr: 160.0, tbr: 160.0, http_headers: blank_headers },
+    ]
+    let picked_fallback = pick_best_direct_audio_format(with_fallback, "https://www.youtube.com/watch?v=abc", fallback)
+    assert picked_fallback.1.contains("User-Agent")
 }
 
 test "extract stream info prefers top-level direct url" {
