@@ -1,0 +1,214 @@
+namespace musicbot
+
+// Pure yt-dlp stream URL/format picking from `internal/media/resolve.go`.
+// Process execution stays out of scope. JSON `null` maps to Go zero values.
+
+pub struct YtDlpFormat {
+    pub url: str
+    pub protocol: str
+    pub ext: str
+    pub acodec: str
+    pub vcodec: str
+    pub abr: f64
+    pub tbr: f64
+    pub http_headers: Map<str, str>
+}
+
+pub struct YtDlpStreamInfo {
+    pub url: str
+    pub protocol: str
+    pub ext: str
+    pub acodec: str
+    pub http_headers: Map<str, str>
+    pub requested_formats: Vec<YtDlpFormat>
+    pub formats: Vec<YtDlpFormat>
+}
+
+@derive(std.Json)
+priv struct FormatJson {
+    url: Option<str> = .None
+    protocol: Option<str> = .None
+    ext: Option<str> = .None
+    acodec: Option<str> = .None
+    vcodec: Option<str> = .None
+    abr: Option<f64> = .None
+    tbr: Option<f64> = .None
+    http_headers: Option<Map<str, str>> = .None
+}
+
+@derive(std.Json)
+priv struct StreamInfoJson {
+    url: Option<str> = .None
+    protocol: Option<str> = .None
+    ext: Option<str> = .None
+    acodec: Option<str> = .None
+    http_headers: Option<Map<str, str>> = .None
+    requested_formats: Option<Vec<FormatJson>> = .None
+    formats: Option<Vec<FormatJson>> = .None
+}
+
+priv fn s_str(value: Option<str>) -> str {
+    (value ?? "").clone()
+}
+
+priv fn headers_of(value: Option<Map<str, str>>) -> Map<str, str> {
+    if value is .Some(m) {
+        return clone_headers(m)
+    }
+    Map.new()
+}
+
+priv fn format_from_json(raw: FormatJson) -> YtDlpFormat {
+    YtDlpFormat {
+        url: s_str(raw.url),
+        protocol: s_str(raw.protocol),
+        ext: s_str(raw.ext),
+        acodec: s_str(raw.acodec),
+        vcodec: s_str(raw.vcodec),
+        abr: raw.abr ?? 0.0,
+        tbr: raw.tbr ?? 0.0,
+        http_headers: headers_of(raw.http_headers),
+    }
+}
+
+pub fn parse_ytdlp_stream_info(raw: str) -> YtDlpStreamInfo fails { YtDlpParseError } {
+    let parsed = try { std.json.decode<StreamInfoJson>(raw)? } catch {
+        std.json.Bad { .. } => fail .Parse,
+    }
+    let requested: Vec<YtDlpFormat> = []
+    if parsed.requested_formats is .Some(list) {
+        for f in list {
+            requested.push(format_from_json(f))
+        }
+    }
+    let formats: Vec<YtDlpFormat> = []
+    if parsed.formats is .Some(list) {
+        for f in list {
+            formats.push(format_from_json(f))
+        }
+    }
+    YtDlpStreamInfo {
+        url: s_str(parsed.url),
+        protocol: s_str(parsed.protocol),
+        ext: s_str(parsed.ext),
+        acodec: s_str(parsed.acodec),
+        http_headers: headers_of(parsed.http_headers),
+        requested_formats: requested,
+        formats,
+    }
+}
+
+pub fn is_direct_http_stream(raw_url: str, protocol: str, ext: str, canonical_url: str) -> bool {
+    let trimmed = trim_unicode(raw_url)
+    if trimmed.is_empty() || trimmed == trim_unicode(canonical_url) {
+        return false
+    }
+    let .Some(parts) = parse_url_parts(trimmed) else { return false }
+    if parts.host.is_empty() {
+        return false
+    }
+    let scheme = std.text.lower(parts.scheme)
+    if scheme != "http" && scheme != "https" {
+        return false
+    }
+    let host = std.text.lower(parts.host)
+    if is_youtube_host(host) || is_soundcloud_host(host) {
+        return false
+    }
+    let proto = std.text.lower(trim_unicode(protocol))
+    if !proto.is_empty() && proto != "http" && proto != "https" {
+        return false
+    }
+    let lower_ext = std.text.lower(trim_unicode(ext))
+    if lower_ext == "mhtml" || lower_ext == "m3u8" || lower_ext == "mpd" {
+        return false
+    }
+    let lower_path = std.text.lower(parts.path)
+    if lower_path.ends_with(".m3u8") || lower_path.ends_with(".mpd") || lower_path.ends_with(".mhtml") {
+        return false
+    }
+    true
+}
+
+priv fn clone_headers(src: Map<str, str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for k in src.keys_view() {
+        let .Some(v) = src.get_view(k) else { continue }
+        out.insert("$k", "$v")
+    }
+    out
+}
+
+pub fn pick_best_direct_audio_format(formats: Vec<YtDlpFormat>, canonical_url: str, fallback_headers: Map<str, str>) -> (str, Map<str, str>) {
+    let best_idx: i64 = -1
+    let best_tier: i64 = 0
+    let best_abr = -1.0
+    let best_tbr = -1.0
+    for i in 0..formats.len() {
+        let f = formats[i]
+        if !is_direct_http_stream(f.url, f.protocol, f.ext, canonical_url) {
+            continue
+        }
+        let ac = std.text.lower(trim_unicode(f.acodec))
+        if ac == "none" {
+            continue
+        }
+        let vc = std.text.lower(trim_unicode(f.vcodec))
+        let tier = if vc == "none" && !ac.is_empty() {
+            3
+        } else if vc == "none" || vc.is_empty() {
+            2
+        } else {
+            1
+        }
+        if tier > best_tier || (tier == best_tier && f.abr > best_abr) || (tier == best_tier && f.abr == best_abr && f.tbr > best_tbr) {
+            best_idx = i.to_i64()
+            best_tier = tier
+            best_abr = f.abr
+            best_tbr = f.tbr
+        }
+    }
+    if best_idx < 0 {
+        return ("", Map.new())
+    }
+    let best = formats[best_idx.to_u64()]
+    let headers = clone_headers(best.http_headers)
+    let chosen = if headers.len() == 0 { clone_headers(fallback_headers) } else { headers }
+    (trim_unicode(best.url), chosen)
+}
+
+pub fn extract_stream_info(info: YtDlpStreamInfo, canonical_url: str) -> (str, Map<str, str>) {
+    if is_direct_http_stream(info.url, info.protocol, info.ext, canonical_url)
+        && std.text.lower(trim_unicode(info.acodec)) != "none"
+    {
+        return (trim_unicode(info.url), clone_headers(info.http_headers))
+    }
+    let requested = pick_best_direct_audio_format(info.requested_formats, canonical_url, info.http_headers)
+    if !requested.0.is_empty() {
+        return requested
+    }
+    pick_best_direct_audio_format(info.formats, canonical_url, info.http_headers)
+}
+
+test "direct http stream rejects youtube hosts and playlists" {
+    assert is_direct_http_stream("https://cdn.example/a.webm", "https", "webm", "https://www.youtube.com/watch?v=abc")
+    assert !is_direct_http_stream("https://www.youtube.com/watch?v=abc", "https", "mp4", "https://www.youtube.com/watch?v=abc")
+    assert !is_direct_http_stream("https://cdn.example/a.m3u8", "https", "m3u8", "https://www.youtube.com/watch?v=abc")
+    assert !is_direct_http_stream("https://", "https", "webm", "https://www.youtube.com/watch?v=abc")
+}
+
+test "pick best audio format prefers audio-only higher abr" {
+    let formats: Vec<YtDlpFormat> = [
+        YtDlpFormat { url: "https://cdn.example/v.mp4", protocol: "https", ext: "mp4", acodec: "mp4a", vcodec: "avc1", abr: 128.0, tbr: 500.0, http_headers: Map.new() },
+        YtDlpFormat { url: "https://cdn.example/a.webm", protocol: "https", ext: "webm", acodec: "opus", vcodec: "none", abr: 160.0, tbr: 160.0, http_headers: Map.new() },
+        YtDlpFormat { url: "https://cdn.example/low.webm", protocol: "https", ext: "webm", acodec: "opus", vcodec: "none", abr: 64.0, tbr: 64.0, http_headers: Map.new() },
+    ]
+    let picked = pick_best_direct_audio_format(formats, "https://www.youtube.com/watch?v=abc", Map.new())
+    assert picked.0 == "https://cdn.example/a.webm"
+}
+
+test "extract stream info prefers top-level direct url" {
+    let info = parse_ytdlp_stream_info("{\"url\":\"https://cdn.example/direct.webm\",\"protocol\":\"https\",\"ext\":\"webm\",\"acodec\":\"opus\",\"formats\":[{\"url\":\"https://cdn.example/other.webm\",\"protocol\":\"https\",\"ext\":\"webm\",\"acodec\":\"opus\",\"vcodec\":\"none\",\"abr\":90}]}")?
+    let got = extract_stream_info(info, "https://www.youtube.com/watch?v=abc")
+    assert got.0 == "https://cdn.example/direct.webm"
+}
