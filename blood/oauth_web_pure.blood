@@ -95,6 +95,64 @@ pub fn format_uptime(duration_ns: i64) -> str {
     "${mins}m"
 }
 
+pub struct LandingPageData {
+    pub device_name: str
+    pub servers: str
+    pub songs_played: str
+    pub active_sessions: str
+    pub uptime: str
+    pub invite_url: str
+}
+
+@derive(std.Json)
+pub struct StatsResponse {
+    pub servers: i64
+    @std.Json(rename: "active_sessions")
+    pub active_sessions: i64
+    @std.Json(rename: "songs_played")
+    pub songs_played: i64
+    @std.Json(rename: "uptime_seconds")
+    pub uptime_seconds: i64
+}
+
+pub fn landing_page_data(device_name: str, metrics: WebMetrics) -> LandingPageData {
+    LandingPageData {
+        device_name: normalize_device_name(device_name),
+        servers: format_count(metrics.servers),
+        songs_played: format_count(metrics.songs_played),
+        active_sessions: format_count(metrics.active_sessions),
+        uptime: format_uptime(metrics.uptime_ns),
+        invite_url: safe_discord_invite_url(metrics.invite_url),
+    }
+}
+
+pub fn stats_response(metrics: WebMetrics) -> StatsResponse {
+    StatsResponse {
+        servers: if metrics.servers < 0 { 0 } else { metrics.servers },
+        active_sessions: if metrics.active_sessions < 0 { 0 } else { metrics.active_sessions },
+        songs_played: if metrics.songs_played < 0 { 0 } else { metrics.songs_played },
+        uptime_seconds: if metrics.uptime_ns < 0 { 0 } else { metrics.uptime_ns / 1000000000 },
+    }
+}
+
+pub fn encode_stats_response(metrics: WebMetrics) -> str {
+    std.json.encode(stats_response(metrics))
+}
+
+pub fn has_oauth_query_params(query: str) -> bool {
+    for pair in query.split("&") {
+        if pair.is_empty() {
+            continue
+        }
+        let eq = find_substr(pair, "=") ?? pair.len()
+        let key = pair[0..eq]
+        if key == "code" || key == "state" || key == "error" {
+            return true
+        }
+    }
+    false
+}
+
 test "normalize_device_name trims unicode and defaults" {
     let nbsp = std.text.from_scalar(160)
     assert normalize_device_name("") == "Discord Music Bot"
@@ -169,4 +227,14 @@ test "format_uptime matches Go duration buckets" {
     assert format_uptime(day + hour + 30 * min) == "1d 1h"
     assert format_uptime(3 * day + 59 * min) == "3d 0h"
     assert format_uptime(std.i64.MAX) == "106751d 23h"
+}
+
+test "landing page data and oauth query params" {
+    let metrics = WebMetrics { servers: 12, active_sessions: 3, songs_played: 1420, uptime_ns: 8100000000000, invite_url: "https://discord.com/oauth2/authorize?client_id=1" }
+    let page = landing_page_data("  Bot  ", metrics)
+    assert page.device_name == "Bot" && page.servers == "12" && page.songs_played == "1,420" && page.uptime == "2h 15m"
+    assert encode_stats_response(metrics).contains("\"songs_played\":1420")
+    assert has_oauth_query_params("code=abc&state=xyz")
+    assert has_oauth_query_params("error=access_denied")
+    assert !has_oauth_query_params("foo=1")
 }
