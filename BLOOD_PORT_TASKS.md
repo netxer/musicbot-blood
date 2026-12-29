@@ -54,6 +54,8 @@ yet — they are listed last as blocked decisions, not silently dropped.
       (device name, redirect path, counts, invite URL, uptime)
 - [x] Spotify player API helpers — `blood/spotify_player_api.blood`
       (queue/seek/pause/play/search URLs, play payloads, status mapping)
+- [x] Spotify oauth.json codec — `blood/spotify_token_store.blood`
+      (pretty JSON, RFC3339 expiry, Go zero-time, link-status mapping)
 
 ## Remaining
 
