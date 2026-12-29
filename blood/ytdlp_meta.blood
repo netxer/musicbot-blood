@@ -1,0 +1,290 @@
+namespace musicbot
+
+// Pure yt-dlp metadata/playlist parsers from `internal/media/resolve.go`.
+// Process execution and stream-format picking stay out of scope.
+// JSON `null` maps to Go zero values.
+
+pub const DEFAULT_MAX_PLAYLIST_TRACKS: i64 = 50
+
+pub struct ResolvedTrack {
+    pub source: Source
+    pub url: str
+    pub title: str
+    pub artist: str
+    pub duration_ms: i64
+    pub thumbnail_url: str
+}
+
+@derive(Show)
+pub enum YtDlpParseError {
+    Parse
+    NoMatch
+    EmptyPlaylist
+}
+
+@derive(std.Json)
+priv struct YtDlpThumbJson {
+    url: Option<str> = .None
+    width: Option<i64> = .None
+    height: Option<i64> = .None
+}
+
+@derive(std.Json)
+priv struct YtDlpInfoJson {
+    @std.Json(rename: "_type")
+    type: Option<str> = .None
+    id: Option<str> = .None
+    title: Option<str> = .None
+    artist: Option<str> = .None
+    creator: Option<str> = .None
+    uploader: Option<str> = .None
+    channel: Option<str> = .None
+    duration: Option<f64> = .None
+    webpage_url: Option<str> = .None
+    original_url: Option<str> = .None
+    url: Option<str> = .None
+    thumbnail: Option<str> = .None
+    thumbnails: Option<Vec<YtDlpThumbJson>> = .None
+    extractor_key: Option<str> = .None
+    extractor: Option<str> = .None
+    ie_key: Option<str> = .None
+    availability: Option<str> = .None
+    entries: Option<Vec<Option<YtDlpInfoJson>>> = .None
+}
+
+priv fn y_str(value: Option<str>) -> str {
+    (value ?? "").clone()
+}
+
+priv fn first_non_empty(values: Vec<str>) -> str {
+    for v in values {
+        let trimmed = trim_unicode(v)
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    ""
+}
+
+priv fn is_http_url(raw: str) -> bool {
+    let s = trim_unicode(raw)
+    std.text.lower(s).starts_with("http://") || std.text.lower(s).starts_with("https://")
+}
+
+pub fn pick_thumbnail(primary: str, thumbs: Vec<(str, i64, i64)>) -> str {
+    let p = trim_unicode(primary)
+    if !p.is_empty() {
+        return p
+    }
+    let best_url = ""
+    let best_area: i64 = -1
+    for (url, w, h) in thumbs {
+        let u = trim_unicode(url)
+        if u.is_empty() {
+            continue
+        }
+        let area = w * h
+        if area >= best_area {
+            best_area = area
+            best_url = u
+        }
+    }
+    best_url
+}
+
+priv fn thumbs_of(info: YtDlpInfoJson) -> Vec<(str, i64, i64)> {
+    let out: Vec<(str, i64, i64)> = []
+    let .Some(list) = info.thumbnails else { return out }
+    for t in list {
+        out.push((y_str(t.url), t.width ?? 0, t.height ?? 0))
+    }
+    out
+}
+
+pub fn detect_resolved_source(extractor_key: str, extractor: str, canonical_url: str, hint: Option<Source>) -> Option<Source> {
+    let ext = std.text.lower("$extractor_key $extractor")
+    if ext.contains("soundcloud") {
+        return .Some(.SoundCloud)
+    }
+    if ext.contains("youtube") {
+        return .Some(.YouTube)
+    }
+    if parse_url_parts(canonical_url) is .Some(parts) {
+        let host = std.text.lower(parts.host)
+        if is_soundcloud_host(host) {
+            return .Some(.SoundCloud)
+        }
+        if is_youtube_host(host) {
+            return .Some(.YouTube)
+        }
+    }
+    hint
+}
+
+priv fn duration_ms_of(info: YtDlpInfoJson) -> i64 {
+    let d = info.duration ?? 0.0
+    if d > 0.0 { (d * 1000.0).to_i64() } else { 0 }
+}
+
+priv fn artist_of(info: YtDlpInfoJson) -> str {
+    first_non_empty([y_str(info.artist), y_str(info.creator), y_str(info.uploader), y_str(info.channel)])
+}
+
+priv fn canonical_of(info: YtDlpInfoJson) -> str {
+    first_non_empty([y_str(info.webpage_url), y_str(info.original_url), y_str(info.url)])
+}
+
+priv fn decode_info(raw: str) -> YtDlpInfoJson fails { YtDlpParseError } {
+    try { std.json.decode<YtDlpInfoJson>(raw)? } catch {
+        std.json.Bad { .. } => fail .Parse,
+    }
+}
+
+pub fn parse_ytdlp_metadata(raw: str, hint: Option<Source>) -> ResolvedTrack fails { YtDlpParseError } {
+    let info = decode_info(raw)?
+    let entries_present = info.entries is .Some(_)
+    let entries = info.entries ?? []
+    if entries.is_empty() && (std.text.lower(trim_unicode(y_str(info.type))) == "playlist" || entries_present) {
+        fail .NoMatch
+    }
+    let chosen = if !entries.is_empty() {
+        let found: Option<YtDlpInfoJson> = .None
+        for e in entries {
+            if e is .Some(v) {
+                found = .Some(v.clone())
+                break
+            }
+        }
+        let .Some(first) = found else { fail .NoMatch }
+        first
+    } else {
+        info
+    }
+    let canonical = canonical_of(chosen)
+    if canonical.is_empty() {
+        fail .NoMatch
+    }
+    let title_raw = trim_unicode(y_str(chosen.title))
+    let title = if title_raw.is_empty() { canonical.clone() } else { title_raw }
+    let source = detect_resolved_source(
+        first_non_empty([y_str(chosen.extractor_key), y_str(chosen.ie_key)]),
+        y_str(chosen.extractor),
+        canonical,
+        hint,
+    ) ?? .Search
+    ResolvedTrack {
+        source,
+        url: canonical,
+        title,
+        artist: artist_of(chosen),
+        duration_ms: duration_ms_of(chosen),
+        thumbnail_url: pick_thumbnail(y_str(chosen.thumbnail), thumbs_of(chosen)),
+    }
+}
+
+priv fn unavailable_entry(entry: YtDlpInfoJson) -> bool {
+    let title = std.text.lower(trim_unicode(y_str(entry.title)))
+    if (title == "[deleted video]" || title == "[private video]" || title == "[unavailable video]")
+        && (entry.duration ?? 0.0) <= 0.0
+        && artist_of(entry).is_empty()
+    {
+        return true
+    }
+    std.text.lower(trim_unicode(y_str(entry.availability))) == "private" && (entry.duration ?? 0.0) <= 0.0
+}
+
+priv fn playlist_entry_url(entry: YtDlpInfoJson, parent_key: str, parent_ext: str, hint: Option<Source>) -> str {
+    let candidate = canonical_of(entry)
+    if is_http_url(candidate) {
+        return candidate
+    }
+    let id = first_non_empty([y_str(entry.id), y_str(entry.url)])
+    if id.is_empty() {
+        return ""
+    }
+    let source = detect_resolved_source(
+        first_non_empty([y_str(entry.extractor_key), y_str(entry.ie_key), parent_key.clone()]),
+        first_non_empty([y_str(entry.extractor), parent_ext.clone()]),
+        candidate,
+        hint,
+    )
+    if source is .Some(.YouTube) {
+        return "https://www.youtube.com/watch?v=$id"
+    }
+    ""
+}
+
+pub fn parse_ytdlp_playlist(raw: str, hint: Option<Source>, max_playlist: i64) -> Vec<ResolvedTrack> fails { YtDlpParseError } {
+    let info = decode_info(raw)?
+    let cap = if max_playlist <= 0 { DEFAULT_MAX_PLAYLIST_TRACKS } else { max_playlist }
+    let entries_present = info.entries is .Some(_)
+    let entries = info.entries ?? []
+    if entries.is_empty() {
+        if std.text.lower(trim_unicode(y_str(info.type))) == "playlist" || entries_present {
+            fail .EmptyPlaylist
+        }
+        let track = parse_ytdlp_metadata(raw, hint)?
+        return [track]
+    }
+    let tracks: Vec<ResolvedTrack> = []
+    for entry_opt in entries {
+        if tracks.len().to_i64() >= cap {
+            break
+        }
+        let .Some(entry) = entry_opt else { continue }
+        if unavailable_entry(entry) {
+            continue
+        }
+        let canonical = playlist_entry_url(entry, y_str(info.extractor_key), y_str(info.extractor), hint)
+        if canonical.is_empty() {
+            continue
+        }
+        let title_raw = trim_unicode(y_str(entry.title))
+        let title = if title_raw.is_empty() { canonical.clone() } else { title_raw }
+        let source = detect_resolved_source(
+            first_non_empty([y_str(entry.extractor_key), y_str(entry.ie_key), y_str(info.extractor_key)]),
+            first_non_empty([y_str(entry.extractor), y_str(info.extractor)]),
+            canonical,
+            hint,
+        ) ?? .Search
+        tracks.push(ResolvedTrack {
+            source,
+            url: canonical,
+            title,
+            artist: artist_of(entry),
+            duration_ms: duration_ms_of(entry),
+            thumbnail_url: pick_thumbnail(y_str(entry.thumbnail), thumbs_of(entry)),
+        })
+    }
+    if tracks.is_empty() {
+        fail .EmptyPlaylist
+    }
+    tracks
+}
+
+test "parse ytdlp track metadata" {
+    let raw = "{\"title\":\" Song \",\"uploader\":\"Chan\",\"duration\":12.5,\"webpage_url\":\"https://www.youtube.com/watch?v=abc\",\"extractor\":\"youtube\",\"thumbnail\":\"\",\"thumbnails\":[{\"url\":\"http://t1\",\"width\":10,\"height\":10},{\"url\":\"http://t2\",\"width\":20,\"height\":20}]}"
+    let track = parse_ytdlp_metadata(raw, .None)?
+    assert track.title == "Song" && track.artist == "Chan" && track.duration_ms == 12500
+    assert track.source == .YouTube && track.thumbnail_url == "http://t2"
+    let playlist_empty = try { parse_ytdlp_metadata("{\"_type\":\"playlist\",\"entries\":[]}", .None)?; false } catch {
+        YtDlpParseError.NoMatch => true,
+        YtDlpParseError.Parse => false,
+        YtDlpParseError.EmptyPlaylist => false,
+    }
+    assert playlist_empty
+}
+
+test "parse ytdlp playlist skips unavailable and builds watch urls" {
+    let raw = "{\"extractor_key\":\"Youtube\",\"entries\":[null,{\"title\":\"[Deleted video]\",\"id\":\"x\"},{\"title\":\"Keep\",\"id\":\"vid1\",\"duration\":3},{\"title\":\"HTTP\",\"webpage_url\":\"https://soundcloud.com/a/b\",\"extractor\":\"soundcloud\"}]}"
+    let tracks = parse_ytdlp_playlist(raw, .Some(.YouTube), 10)?
+    assert tracks.len() == 2
+    assert tracks[0].url == "https://www.youtube.com/watch?v=vid1" && tracks[0].title == "Keep"
+    assert tracks[1].source == .SoundCloud
+}
+
+test "thumbnail and source helpers" {
+    assert pick_thumbnail("  http://p  ", []) == "http://p"
+    assert detect_resolved_source("", "", "https://youtu.be/abc", .None) == .Some(.YouTube)
+    assert detect_resolved_source("SoundCloud", "", "", .None) == .Some(.SoundCloud)
+}
