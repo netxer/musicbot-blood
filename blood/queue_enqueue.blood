@@ -1,0 +1,119 @@
+namespace musicbot
+
+// Pure enqueue item/query helpers from `internal/discordbot/queue_controller.go`.
+// Live resolve, SQLite writes, and playback start stay out of scope.
+
+pub fn source_key(src: Source) -> str {
+    match src {
+        .Spotify => "spotify"
+        .YouTube => "youtube"
+        .SoundCloud => "soundcloud"
+        .Search => "search"
+    }
+}
+
+pub fn non_empty(vals: Vec<str>) -> str {
+    for v in vals {
+        if !trim_unicode(v).is_empty() {
+            return v.clone()
+        }
+    }
+    ""
+}
+
+pub fn queue_item_from_resolved(guild_id: str, track: ResolvedTrack, requested_by: str) -> QueueItem {
+    QueueItem {
+        id: 0,
+        guild_id: guild_id.clone(),
+        source: source_key(track.source),
+        url: track.url.clone(),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        duration_ms: track.duration_ms,
+        thumbnail_url: track.thumbnail_url.clone(),
+        requested_by: requested_by.clone(),
+        created_at_ns: 0,
+    }
+}
+
+pub fn queue_item_from_spotify(guild_id: str, uri: str, title: str, artists: Vec<str>, duration_ms: i64, thumbnail_url: str, requested_by: str) -> QueueItem {
+    QueueItem {
+        id: 0,
+        guild_id: guild_id.clone(),
+        source: "spotify",
+        url: uri.clone(),
+        title: if title.is_empty() { uri.clone() } else { title.clone() },
+        artist: std.text.join(artists, ", "),
+        duration_ms,
+        thumbnail_url: thumbnail_url.clone(),
+        requested_by: requested_by.clone(),
+        created_at_ns: 0,
+    }
+}
+
+pub fn search_queries_for_track(title: str, artist: str, from_youtube: bool) -> (str, str, str, str) {
+    if from_youtube {
+        return clean_youtube_metadata(title, artist)
+    }
+    let clean_title = trim_unicode(title)
+    let clean_artist = trim_unicode(artist)
+    if clean_artist.is_empty() {
+        return (clean_title.clone(), clean_artist, clean_title, "")
+    }
+    (clean_title.clone(), clean_artist.clone(), trim_unicode("${clean_title} ${clean_artist}"), clean_title)
+}
+
+pub fn playlist_truncated(is_playlist: bool, track_count: i64) -> bool {
+    is_playlist && track_count >= DEFAULT_MAX_PLAYLIST_TRACKS
+}
+
+pub fn collect_matched_playlist(results: Vec<Option<QueueItem>>) -> (Vec<QueueItem>, i64) {
+    let items: Vec<QueueItem> = []
+    for i in 0..results.len() {
+        if results.get_cloned(i) is .Some(slot) {
+            if slot is .Some(item) {
+                items.push(item)
+            }
+        }
+    }
+    (items.clone(), results.len().to_i64() - items.len().to_i64())
+}
+
+pub fn enqueue_idle_queue_position(started_first: bool, before_count: i64) -> i64 {
+    if started_first {
+        return 0
+    }
+    if before_count < 1 { 1 } else { before_count }
+}
+
+pub fn enqueue_busy_queue_position(before_count: i64, play_next: bool) -> i64 {
+    if play_next { 1 } else { before_count + 1 }
+}
+
+pub fn soundcloud_search_target(query: str) -> str {
+    "scsearch1:${trim_unicode(query)}"
+}
+
+test "enqueue item query and position helpers" {
+    let track = ResolvedTrack { source: .SoundCloud, url: "https://sc/x", title: "LoFi", artist: "ChilledCow", duration_ms: 120000, thumbnail_url: "https://img" }
+    let item = queue_item_from_resolved("g", track, "42")
+    assert item.source == "soundcloud" && item.title == "LoFi" && item.requested_by == "42"
+    let spot = queue_item_from_spotify("g", "spotify:track:1", "", ["A", "B"], 90000, "", "42")
+    assert spot.title == "spotify:track:1" && spot.artist == "A, B"
+    let spaced = queue_item_from_spotify("g", "spotify:track:1", "  ", ["A"], 1, "", "42")
+    assert spaced.title == "  "
+    let q = search_queries_for_track(" Song ", " Artist ", false)
+    assert q.0 == "Song" && q.1 == "Artist" && q.2 == "Song Artist" && q.3 == "Song"
+    let bare = search_queries_for_track("Song", "", false)
+    assert bare.2 == "Song" && bare.3 == ""
+    assert playlist_truncated(true, 50) && !playlist_truncated(false, 50) && !playlist_truncated(true, 49)
+    let matched = collect_matched_playlist([.Some(item.clone()), .None, .Some(spot)])
+    assert matched.0.len() == 2 && matched.1 == 1
+    assert enqueue_idle_queue_position(true, 3) == 0
+    assert enqueue_idle_queue_position(false, 0) == 1
+    assert enqueue_idle_queue_position(false, 4) == 4
+    assert enqueue_busy_queue_position(4, false) == 5
+    assert enqueue_busy_queue_position(4, true) == 1
+    assert soundcloud_search_target("  daft  ") == "scsearch1:daft"
+    assert non_empty(["", "  ", "hit"]) == "hit"
+}
