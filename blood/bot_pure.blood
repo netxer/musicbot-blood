@@ -862,6 +862,61 @@ pub fn rejoin_already_connected_message(channel_id: str) -> str {
     "Already connected to <#${channel_id}>. Use `/status` to control playback or `/leave` first."
 }
 
+pub fn pause_already_message(item: Option<QueueItem>, paused_ms: i64) -> str {
+    "**${format_item_title(item)}** is already paused at `${format_duration_ms(paused_ms)}`."
+}
+
+pub fn pause_external_message(item: Option<QueueItem>, pos_ms: i64) -> str {
+    "Paused **${format_item_title(item)}** at `${format_duration_ms(pos_ms)}`."
+}
+
+pub fn resume_already_playing_message(item: Option<QueueItem>) -> str {
+    "**${format_item_title(item)}** is already playing."
+}
+
+pub fn resume_external_message(item: Option<QueueItem>, paused_ms: i64) -> str {
+    "Resumed **${format_item_title(item)}** from `${format_duration_ms(paused_ms)}`."
+}
+
+pub fn seek_external_paused_message(item: Option<QueueItem>, target_ms: i64) -> str {
+    "Seeked **${format_item_title(item)}** to `${format_duration_ms(target_ms)}` (paused)."
+}
+
+pub fn seek_external_message(item: Option<QueueItem>, target_ms: i64) -> str {
+    "Seeked **${format_item_title(item)}** to `${format_duration_ms(target_ms)}`."
+}
+
+pub fn skip_item_message(item: Option<QueueItem>, next_msg: str) -> str {
+    let skipped = "Skipped **${format_item_title(item)}**."
+    if next_msg.is_empty() {
+        return skipped
+    }
+    "${skipped} ${next_msg}"
+}
+
+pub fn skip_to_queued_message(started: Option<QueueItem>) -> str {
+    let .Some(item) = started else { return "Skipped to the next queued song." }
+    "Skipped to **${format_item_title(.Some(item.clone()))}** (${source_label_str(item.source)})."
+}
+
+pub const SKIPPED_NEXT_TRACK_MSG: str = "Skipped to the next track."
+
+pub fn previous_restarted_message(item: QueueItem) -> str {
+    "Restarted **${format_item_title(.Some(item.clone()))}**."
+}
+
+pub fn previous_returned_message(item: QueueItem) -> str {
+    "Returned to **${format_item_title(.Some(item.clone()))}** (${source_label_str(item.source)})."
+}
+
+pub const RETURNED_PREVIOUS_TRACK_MSG: str = "Returned to the previous track."
+
+pub fn now_playing_queue_item_message(item: QueueItem) -> str {
+    "Now playing **${format_item_title(.Some(item.clone()))}** (${source_label_str(item.source)})."
+}
+
+pub const QUEUE_FINISHED_RESUME_SPOTIFY_MSG: str = "Queue finished — resuming Spotify."
+
 test "status and queue descriptions" {
     let playing = Status { connected: true, username: "", device_name: "Kitchen", stopped: false, paused: false, buffering: false, volume: 50, volume_steps: 100, context_uri: "", last_error: "", track: .Some(TrackInfo { uri: "spotify:track:1", name: "Song", artists: ["A"], album: "LP", album_cover_url: "", position_ms: 1500, duration_ms: 90000 }) }
     let view = status_playback_view(.None, false, .Some(playing.clone()))
@@ -904,4 +959,18 @@ test "status and queue descriptions" {
     assert rejoin_joined_message("9") == "Rejoined <#9>."
     assert rejoin_message("9", last.clone(), "") == "Rejoined <#9> and resumed **Song** — A (Spotify at `0:01`)."
     assert rejoin_message("9", last, "timeout") == "Rejoined <#9>, but could not resume **Song** — A (Spotify at `0:01`): timeout"
+    let ext = QueueItem { id: 0, guild_id: "", source: "soundcloud", url: "https://sc/x", title: "LoFi", artist: "ChilledCow", duration_ms: 120000, thumbnail_url: "", requested_by: "", created_at_ns: 0 }
+    assert pause_already_message(.Some(ext.clone()), 1500) == "**LoFi — ChilledCow** is already paused at `0:01`."
+    assert pause_external_message(.Some(ext.clone()), 90000) == "Paused **LoFi — ChilledCow** at `1:30`."
+    assert resume_already_playing_message(.Some(ext.clone())) == "**LoFi — ChilledCow** is already playing."
+    assert resume_external_message(.Some(ext.clone()), 1500) == "Resumed **LoFi — ChilledCow** from `0:01`."
+    assert seek_external_paused_message(.Some(ext.clone()), 90000) == "Seeked **LoFi — ChilledCow** to `1:30` (paused)."
+    assert seek_external_message(.Some(ext.clone()), 90000) == "Seeked **LoFi — ChilledCow** to `1:30`."
+    assert skip_item_message(.Some(ext.clone()), "") == "Skipped **LoFi — ChilledCow**."
+    assert skip_item_message(.Some(ext.clone()), "Now playing **Next** (SoundCloud).") == "Skipped **LoFi — ChilledCow**. Now playing **Next** (SoundCloud)."
+    assert skip_to_queued_message(.Some(ext.clone())) == "Skipped to **LoFi — ChilledCow** (SoundCloud)."
+    assert skip_to_queued_message(.None) == "Skipped to the next queued song."
+    assert previous_restarted_message(ext.clone()) == "Restarted **LoFi — ChilledCow**."
+    assert previous_returned_message(ext.clone()) == "Returned to **LoFi — ChilledCow** (SoundCloud)."
+    assert now_playing_queue_item_message(ext) == "Now playing **LoFi — ChilledCow** (SoundCloud)."
 }
