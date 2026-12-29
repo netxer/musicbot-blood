@@ -1,0 +1,234 @@
+namespace musicbot
+
+// Pure metadata URL builders and JSON parsers from
+// `internal/spotify/webapi.go` FetchTrackMeta / search decode.
+// Live HTTP stays out of scope. JSON `null` maps to Go zero values.
+
+pub const DEFAULT_SPOTIFY_OEMBED_URL: str = "https://open.spotify.com/oembed"
+
+pub struct SpotifyTrackMeta {
+    pub title: str
+    pub artists: Vec<str>
+    pub duration_ms: i64
+    pub thumbnail_url: str
+}
+
+@derive(std.Json)
+priv struct MetaImageJson {
+    url: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct MetaArtistJson {
+    name: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct TrackMetaJson {
+    name: Option<str> = .None
+    duration_ms: Option<i64> = .None
+    album: Option<TrackAlbumJson> = .None
+    artists: Option<Vec<MetaArtistJson>> = .None
+}
+
+@derive(std.Json)
+priv struct TrackAlbumJson {
+    images: Option<Vec<MetaImageJson>> = .None
+}
+
+@derive(std.Json)
+priv struct EpisodeShowJson {
+    name: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct EpisodeMetaJson {
+    name: Option<str> = .None
+    duration_ms: Option<i64> = .None
+    images: Option<Vec<MetaImageJson>> = .None
+    show: Option<EpisodeShowJson> = .None
+}
+
+@derive(std.Json)
+priv struct OEmbedJson {
+    title: Option<str> = .None
+    thumbnail_url: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct SearchAlbumJson {
+    images: Option<Vec<MetaImageJson>> = .None
+}
+
+@derive(std.Json)
+priv struct SearchItemJson {
+    uri: Option<str> = .None
+    name: Option<str> = .None
+    duration_ms: Option<i64> = .None
+    artists: Option<Vec<MetaArtistJson>> = .None
+    album: Option<SearchAlbumJson> = .None
+}
+
+@derive(std.Json)
+priv struct SearchTracksJson {
+    items: Option<Vec<SearchItemJson>> = .None
+}
+
+@derive(std.Json)
+priv struct SearchPayloadJson {
+    tracks: Option<SearchTracksJson> = .None
+}
+
+priv fn meta_str(value: Option<str>) -> str {
+    (value ?? "").clone()
+}
+
+priv fn first_image_url(images: Option<Vec<MetaImageJson>>) -> str {
+    let .Some(list) = images else { return "" }
+    if list.is_empty() {
+        return ""
+    }
+    trim_unicode(meta_str(list[0].url))
+}
+
+priv fn artist_names(artists: Option<Vec<MetaArtistJson>>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = artists else { return out }
+    for a in list {
+        let name = meta_str(a.name)
+        if !name.is_empty() {
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// Path-escape like Go `url.PathEscape`: spaces become `%20`, not `+`.
+priv fn path_escape(s: str) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126 {
+            bytes.push(b)
+        } else {
+            bytes.push(37)
+            bytes.push(hex_digit_byte((b >> 4) & 15))
+            bytes.push(hex_digit_byte(b & 15))
+        }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+pub fn spotify_meta_url(base: str, kind: str, id: str) -> Option<str> {
+    if kind != "track" && kind != "episode" {
+        return .None
+    }
+    let root = if base.is_empty() { DEFAULT_SPOTIFY_API_BASE_URL } else { base.clone() }
+    .Some("$root/v1/${kind}s/${path_escape(id)}")
+}
+
+pub fn spotify_oembed_url(oembed_base: str, kind: str, id: str) -> str {
+    let root = if oembed_base.is_empty() { DEFAULT_SPOTIFY_OEMBED_URL } else { oembed_base.clone() }
+    let target = "https://open.spotify.com/$kind/$id"
+    let out = root
+    out.push("?url=")
+    out.push(query_escape(target))
+    out
+}
+
+pub fn parse_spotify_track_meta(body: str) -> Option<SpotifyTrackMeta> {
+    let parsed = try { std.json.decode<TrackMetaJson>(body)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let title = trim_unicode(meta_str(parsed.name))
+    if title.is_empty() {
+        return .None
+    }
+    .Some(SpotifyTrackMeta {
+        title,
+        artists: artist_names(parsed.artists),
+        duration_ms: parsed.duration_ms ?? 0,
+        thumbnail_url: first_image_url(if parsed.album is .Some(album) { album.images } else { .None }),
+    })
+}
+
+pub fn parse_spotify_episode_meta(body: str) -> Option<SpotifyTrackMeta> {
+    let parsed = try { std.json.decode<EpisodeMetaJson>(body)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let title = trim_unicode(meta_str(parsed.name))
+    if title.is_empty() {
+        return .None
+    }
+    let artists: Vec<str> = []
+    if parsed.show is .Some(show) {
+        let name = trim_unicode(meta_str(show.name))
+        if !name.is_empty() {
+            artists.push(name)
+        }
+    }
+    .Some(SpotifyTrackMeta {
+        title,
+        artists,
+        duration_ms: parsed.duration_ms ?? 0,
+        thumbnail_url: first_image_url(parsed.images),
+    })
+}
+
+pub fn parse_spotify_oembed_meta(body: str) -> Option<(str, str)> {
+    let parsed = try { std.json.decode<OEmbedJson>(body)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let title = trim_unicode(meta_str(parsed.title))
+    if title.is_empty() {
+        return .None
+    }
+    .Some((title, trim_unicode(meta_str(parsed.thumbnail_url))))
+}
+
+pub fn parse_spotify_search_items(body: str) -> Vec<SpotifySearchTrackItem> {
+    let parsed = try { std.json.decode<SearchPayloadJson>(body)? } catch {
+        std.json.Bad { .. } => return [],
+    }
+    let out: Vec<SpotifySearchTrackItem> = []
+    let .Some(tracks) = parsed.tracks else { return out }
+    let .Some(items) = tracks.items else { return out }
+    for item in items {
+        let uri = trim_unicode(meta_str(item.uri))
+        let name = trim_unicode(meta_str(item.name))
+        if uri.is_empty() || name.is_empty() {
+            continue
+        }
+        let artists: Vec<SpotifySearchArtist> = []
+        for n in artist_names(item.artists) {
+            artists.push(SpotifySearchArtist { name: n.clone() })
+        }
+        out.push(SpotifySearchTrackItem {
+            uri,
+            name,
+            duration_ms: item.duration_ms ?? 0,
+            artists,
+        })
+    }
+    out
+}
+
+test "spotify meta and oembed urls" {
+    assert spotify_meta_url("", "track", "abc/def") == .Some("https://api.spotify.com/v1/tracks/abc%2Fdef")
+    assert spotify_meta_url("https://api.example", "episode", "a b") == .Some("https://api.example/v1/episodes/a%20b")
+    assert spotify_meta_url("", "album", "x") == .None
+    assert spotify_oembed_url("", "track", "abc") == "https://open.spotify.com/oembed?url=https%3A%2F%2Fopen.spotify.com%2Ftrack%2Fabc"
+}
+
+test "parse track episode oembed and search json" {
+    let .Some(track) = parse_spotify_track_meta("{\"name\":\" Song \",\"duration_ms\":1000,\"album\":{\"images\":[{\"url\":\" http://img \"}]},\"artists\":[{\"name\":\"A\"},{\"name\":\"\"}]}") else { assert false; return }
+    assert track.title == "Song" && track.duration_ms == 1000 && track.thumbnail_url == "http://img"
+    assert track.artists.len() == 1 && track.artists[0] == "A"
+    let .Some(episode) = parse_spotify_episode_meta("{\"name\":\"Ep\",\"duration_ms\":null,\"images\":[{\"url\":\"t\"}],\"show\":{\"name\":\" Show \"}}") else { assert false; return }
+    assert episode.title == "Ep" && episode.duration_ms == 0 && episode.artists[0] == "Show"
+    let .Some(oembed) = parse_spotify_oembed_meta("{\"title\":\" T \",\"thumbnail_url\":\" u \"}") else { assert false; return }
+    assert oembed.0 == "T" && oembed.1 == "u"
+    let items = parse_spotify_search_items("{\"tracks\":{\"items\":[{\"uri\":\"spotify:track:1\",\"name\":\"N\",\"duration_ms\":9,\"artists\":[{\"name\":\"Q\"}]},{\"uri\":\"\",\"name\":\"skip\"}]}}")
+    assert items.len() == 1 && items[0].uri == "spotify:track:1" && items[0].artists[0].name == "Q"
+    assert parse_spotify_track_meta("not-json") is .None
+}
