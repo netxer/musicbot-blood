@@ -1,0 +1,343 @@
+namespace musicbot
+
+// Port of the pure metadata-cleaning helpers from
+// `internal/media/youtube_resolve.go` (lines 233-448): CleanYouTubeMetadata
+// and its helpers. HTTP fetching, oEmbed/watch/playlist HTML parsing,
+// chapter extraction, and Resolver code are not ported here.
+
+/// Strip YouTube-specific noise (" - Topic", "(Official Video)", "[4K]",
+/// VEVO/Official channel suffixes) and extract Artist - Song pairs when
+/// present, returning normalized search queries. The tuple is
+/// (clean_title, clean_artist, primary_query, fallback_query).
+pub fn clean_youtube_metadata(raw_title: str, raw_artist: str) -> (str, str, str, str) {
+    let topic = strip_youtube_topic_suffix(collapse_whitespace(raw_artist))
+    let artist = topic.0
+    let had_topic_suffix = topic.1
+    let title = strip_noisy_youtube_title_tags(collapse_whitespace(raw_title))
+    if !had_topic_suffix {
+        if split_artist_song_title(title) is .Some(split) {
+            let clean_artist = split.0
+            let clean_title = split.1
+            return (clean_title.clone(), clean_artist.clone(), collapse_whitespace("${clean_artist} ${clean_title}"), clean_title)
+        }
+    }
+    let clean_title = title
+    let clean_artist = if had_topic_suffix { artist } else { strip_generic_channel_suffixes(artist) }
+    if clean_title.is_empty() {
+        return ("", clean_artist.clone(), clean_artist, "")
+    }
+    let primary = if clean_artist.is_empty() || std.text.lower(clean_title).contains(std.text.lower(clean_artist)) {
+        clean_title
+    } else {
+        collapse_whitespace("${clean_title} ${clean_artist}")
+    }
+    (clean_title.clone(), clean_artist, primary, clean_title)
+}
+
+priv fn collapse_whitespace(s: str) -> str {
+    std.text.join(std.text.split_whitespace(s), " ")
+}
+
+priv fn strip_noisy_youtube_title_tags(title: str) -> str {
+    let cur = title.clone()
+    for _ in 0..4 {
+        let next = collapse_whitespace(remove_noisy_tags_once(cur))
+        if next == cur {
+            break
+        }
+        cur = next
+    }
+    cur
+}
+
+priv fn remove_noisy_tags_once(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 40 || b == 91 {
+            let opener = b
+            let closer: u8 = if b == 40 { 41 } else { 93 }
+            let end: Option<u64> = .None
+            let j: u64 = i + 1
+            while j < s.len() && end is .None {
+                let cb = s.byte(j)
+                if cb == closer {
+                    end = .Some(j)
+                } else if cb == opener {
+                    break
+                } else {
+                    j += 1
+                }
+            }
+            if end is .Some(close_idx) {
+                if !is_noisy_youtube_tag(s[i + 1..close_idx]) {
+                    out.push(s[i..close_idx + 1])
+                }
+                i = close_idx + 1
+            } else {
+                let d = std.text.decode_char(s, i)
+                out.push(s[i..i + d.len])
+                i += d.len
+            }
+        } else {
+            let d = std.text.decode_char(s, i)
+            out.push(s[i..i + d.len])
+            i += d.len
+        }
+    }
+    out
+}
+
+priv fn is_noisy_youtube_tag(inner: str) -> bool {
+    let s = std.text.lower(collapse_whitespace(inner)).replace("m/v", "mv")
+    if s.is_empty() {
+        return true
+    }
+    let tokens: Vec<str> = []
+    let token_start: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let delim = b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13 || b == 47 || b == 124 || b == 44 || b == 45 || b == 38 || b == 43
+        if delim {
+            if token_start is .Some(st) {
+                tokens.push(s[st..i].clone())
+                token_start = .None
+            }
+        } else if token_start is .None {
+            token_start = .Some(i)
+        }
+        i += 1
+    }
+    if token_start is .Some(st) {
+        tokens.push(s[st..s.len()].clone())
+    }
+    if tokens.is_empty() {
+        return true
+    }
+    let has_strong_noisy = false
+    for tok in tokens {
+        if is_preserved_tag_word(tok) {
+            return false
+        }
+        if !is_noisy_tag_word(tok) {
+            return false
+        }
+        if is_strong_noisy_tag_word(tok) {
+            has_strong_noisy = true
+        }
+    }
+    has_strong_noisy
+}
+
+priv fn is_preserved_tag_word(tok: str) -> bool {
+    tok == "remix" || tok == "acoustic" || tok == "live" || tok == "feat" || tok == "feat." || tok == "ft" || tok == "ft." || tok == "featuring" || tok == "cover" || tok == "instrumental" || tok == "slowed" || tok == "reverb" || tok == "nightcore" || tok == "unplugged" || tok == "demo" || tok == "edit" || tok == "session" || tok == "version" || tok == "mix" || tok == "dub" || tok == "extended" || tok == "radio" || tok == "vip" || tok == "sped"
+}
+
+priv fn is_noisy_tag_word(tok: str) -> bool {
+    tok == "official" || tok == "music" || tok == "video" || tok == "audio" || tok == "lyric" || tok == "lyrics" || tok == "visualizer" || tok == "visualiser" || tok == "hd" || tok == "hq" || tok == "4k" || tok == "1080p" || tok == "720p" || tok == "mv" || tok == "only" || tok == "remaster" || tok == "remastered" || tok == "full" || tok == "clip" || tok == "track"
+}
+
+priv fn is_strong_noisy_tag_word(tok: str) -> bool {
+    tok == "official" || tok == "video" || tok == "audio" || tok == "lyric" || tok == "lyrics" || tok == "visualizer" || tok == "visualiser" || tok == "hd" || tok == "hq" || tok == "4k" || tok == "1080p" || tok == "720p" || tok == "mv"
+}
+
+priv fn split_artist_song_title(title: str) -> Option<(str, str)> {
+    let best_idx: i64 = -1
+    let best_sep_len: u64 = 0
+    for sep in [" - ", " – ", " — "] {
+        if find_substr(title, sep) is .Some(idx) {
+            if best_idx < 0 || (idx.to_i64()) < best_idx {
+                best_idx = idx.to_i64()
+                best_sep_len = sep.len()
+            }
+        }
+    }
+    if best_idx < 0 {
+        return .None
+    }
+    let idx = best_idx.to_u64()
+    let left = collapse_whitespace(title[0..idx])
+    let right = collapse_whitespace(title[idx + best_sep_len..title.len()])
+    if left.is_empty() || right.is_empty() {
+        return .None
+    }
+    .Some((left.clone(), right.clone()))
+}
+
+priv fn strip_youtube_topic_suffix(artist: str) -> (str, bool) {
+    let a = collapse_whitespace(artist)
+    let suffix = " - topic"
+    if a.len() >= suffix.len() && a.is_char_boundary(a.len() - suffix.len()) && std.text.eq_fold(a[a.len() - suffix.len()..a.len()], suffix) {
+        return (collapse_whitespace(a[0..a.len() - suffix.len()]), true)
+    }
+    (a, false)
+}
+
+priv fn strip_generic_channel_suffixes(artist: str) -> str {
+    let a = strip_youtube_topic_suffix(artist).0
+    while true {
+        let next = strip_generic_channel_suffix_once(a)
+        if next == a {
+            return a
+        }
+        a = next
+    }
+    a
+}
+
+priv fn strip_generic_channel_suffix_once(a: str) -> str {
+    let lower = std.text.lower(a)
+    if lower == "official" || lower == "vevo" {
+        return ""
+    }
+    let stripped = strip_ascii_suffix_fold(a, lower, " - official")
+    if stripped is .Some(v) {
+        return v
+    }
+    let stripped = strip_ascii_suffix_fold(a, lower, " official channel")
+    if stripped is .Some(v) {
+        return v
+    }
+    let stripped = strip_ascii_suffix_fold(a, lower, " official music")
+    if stripped is .Some(v) {
+        return v
+    }
+    let stripped = strip_ascii_suffix_fold(a, lower, " official")
+    if stripped is .Some(v) {
+        return v
+    }
+    let stripped = strip_ascii_suffix_fold(a, lower, " vevo")
+    if stripped is .Some(v) {
+        return v
+    }
+    let stripped = strip_ascii_suffix_fold(a, lower, "vevo")
+    if stripped is .Some(v) {
+        return v
+    }
+    collapse_whitespace(a)
+}
+
+priv fn strip_ascii_suffix_fold(a: str, lower: str, suffix: str) -> Option<str> {
+    if lower.ends_with(suffix) && a.len() >= suffix.len() && a.is_char_boundary(a.len() - suffix.len()) {
+        return .Some(collapse_whitespace(a[0..a.len() - suffix.len()]))
+    }
+    .None
+}
+
+test "clean youtube metadata: topic channel and official audio stripped" {
+    let r = clean_youtube_metadata("One More Time (Official Audio)", "Daft Punk - Topic")
+    assert r.0 == "One More Time"
+    assert r.1 == "Daft Punk"
+    assert r.2 == "One More Time Daft Punk"
+    assert r.3 == "One More Time"
+}
+
+test "clean youtube metadata: artist dash song overrides VEVO uploader" {
+    let r = clean_youtube_metadata("Rick Astley - Never Gonna Give You Up (Official Video) [4K Remaster]", "RickAstleyVEVO")
+    assert r.0 == "Never Gonna Give You Up"
+    assert r.1 == "Rick Astley"
+    assert r.2 == "Rick Astley Never Gonna Give You Up"
+    assert r.3 == "Never Gonna Give You Up"
+}
+
+test "clean youtube metadata: en-dash separator supported" {
+    let r = clean_youtube_metadata("Daft Punk – Instant Crush [Official Music Video]", "Lyrics Channel")
+    assert r.0 == "Instant Crush"
+    assert r.1 == "Daft Punk"
+    assert r.2 == "Daft Punk Instant Crush"
+    assert r.3 == "Instant Crush"
+}
+
+test "clean youtube metadata: em-dash separator supported" {
+    let r = clean_youtube_metadata("M83 — Midnight City (Official Video) [HD]", "M83Official")
+    assert r.0 == "Midnight City"
+    assert r.1 == "M83"
+    assert r.2 == "M83 Midnight City"
+    assert r.3 == "Midnight City"
+}
+
+test "clean youtube metadata: preserves remix acoustic live and feat qualifiers" {
+    let r = clean_youtube_metadata("Artist Name - Track Title (feat. Guest) (Acoustic) [Remix] (Official Lyric Video) [Lyrics] (HQ)", "Uploader")
+    assert r.0 == "Track Title (feat. Guest) (Acoustic) [Remix]"
+    assert r.1 == "Artist Name"
+    assert r.2 == "Artist Name Track Title (feat. Guest) (Acoustic) [Remix]"
+    assert r.3 == "Track Title (feat. Guest) (Acoustic) [Remix]"
+}
+
+test "clean youtube metadata: strips MV M/V visualizer and 4K tags while keeping Live" {
+    let r = clean_youtube_metadata("Artist - Song (Live) (M/V) [MV] (Official Visualizer) (4K)", "Channel")
+    assert r.0 == "Song (Live)"
+    assert r.1 == "Artist"
+    assert r.2 == "Artist Song (Live)"
+    assert r.3 == "Song (Live)"
+}
+
+test "clean youtube metadata: drops generic VEVO and Official suffixes without separator" {
+    let r = clean_youtube_metadata("  Blank   Space  (Official Music Video) ", "  Taylor Swift VEVO ")
+    assert r.0 == "Blank Space"
+    assert r.1 == "Taylor Swift"
+    assert r.2 == "Blank Space Taylor Swift"
+    assert r.3 == "Blank Space"
+}
+
+test "clean youtube metadata: topic channel keeps artist and does not split dash in title" {
+    let r = clean_youtube_metadata("Bohemian Rhapsody - Remastered 2011", "Queen - Topic")
+    assert r.0 == "Bohemian Rhapsody - Remastered 2011"
+    assert r.1 == "Queen"
+    assert r.2 == "Bohemian Rhapsody - Remastered 2011 Queen"
+    assert r.3 == "Bohemian Rhapsody - Remastered 2011"
+}
+
+test "clean youtube metadata: drops official channel suffix and avoids duplicate artist in primary query" {
+    let r = clean_youtube_metadata("Daft Punk Around the World (HD)", "Daft Punk Official")
+    assert r.0 == "Daft Punk Around the World"
+    assert r.1 == "Daft Punk"
+    assert r.2 == "Daft Punk Around the World"
+    assert r.3 == "Daft Punk Around the World"
+}
+
+test "collapse whitespace collapses runs and trims" {
+    assert collapse_whitespace("  Blank   Space  ") == "Blank Space"
+    assert collapse_whitespace("") == ""
+    assert collapse_whitespace("one") == "one"
+}
+
+test "is_noisy_youtube_tag strong versus noisy only and preserved" {
+    assert is_noisy_youtube_tag("Official Audio")
+    assert is_noisy_youtube_tag("4K Remaster")
+    assert is_noisy_youtube_tag("HQ")
+    assert is_noisy_youtube_tag("M/V")
+    assert !is_noisy_youtube_tag("Remastered")
+    assert !is_noisy_youtube_tag("Full")
+    assert !is_noisy_youtube_tag("Official Remix")
+    assert !is_noisy_youtube_tag("feat. Guest")
+    assert is_noisy_youtube_tag("")
+}
+
+test "strip generic channel suffixes bare and repeated" {
+    assert strip_generic_channel_suffixes("RickAstleyVEVO") == "RickAstley"
+    assert strip_generic_channel_suffixes("VEVO") == ""
+    assert strip_generic_channel_suffixes("Taylor Swift VEVO") == "Taylor Swift"
+    assert strip_generic_channel_suffixes("Artist Official Channel") == "Artist"
+    assert strip_generic_channel_suffixes("Artist - Official") == "Artist"
+    assert strip_generic_channel_suffixes("Artist - Topic") == "Artist"
+    assert strip_generic_channel_suffixes("Plain Artist") == "Plain Artist"
+}
+
+test "clean youtube metadata empty title falls back to artist" {
+    let r = clean_youtube_metadata("(Official Video)", "Some Artist")
+    assert r.0 == ""
+    assert r.1 == "Some Artist"
+    assert r.2 == "Some Artist"
+    assert r.3 == ""
+}
+
+test "clean youtube metadata bare VEVO artist drops to empty" {
+    let r = clean_youtube_metadata("Song", "VEVO")
+    assert r.0 == "Song"
+    assert r.1 == ""
+    assert r.2 == "Song"
+    assert r.3 == "Song"
+}
