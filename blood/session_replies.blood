@@ -74,14 +74,15 @@ pub fn link_completion_message(username: str, premium_required: bool, canceled: 
     .Some("Spotify pairing did not complete: ${err}\nRun `/link` again to get a new link.")
 }
 
-pub fn control_action_error(action: str, has_queue: bool, audio_only: bool, shuffle_count: i64) -> Option<str> {
-    if action == "prev" && !has_queue && audio_only {
+pub fn control_action_error(action: str, has_queue: bool, audio_only: bool, has_sp_session: bool, shuffle_count: i64) -> Option<str> {
+    let no_spotify = audio_only || !has_sp_session
+    if action == "prev" && !has_queue && no_spotify {
         return .Some("no previous track available")
     }
-    if action == "next" && !has_queue && audio_only {
+    if action == "next" && !has_queue && no_spotify {
         return .Some("nothing is currently playing and the queue is empty")
     }
-    if action == "toggle" && !has_queue && audio_only {
+    if action == "toggle" && !has_queue && no_spotify {
         return .Some("nothing is currently playing")
     }
     if action == "shuffle" {
@@ -124,10 +125,14 @@ test "session control and link reply helpers" {
     assert prem_opt.is_some()
     let .Some(prem) = prem_opt else { return }
     assert prem == LINK_PREMIUM_FAILED_MSG
-    let shuf_opt = control_action_error("shuffle", true, false, 1)
+    let shuf_opt = control_action_error("shuffle", true, false, true, 1)
     assert shuf_opt.is_some()
     let .Some(shuf) = shuf_opt else { return }
     assert shuf.contains("at least 2")
-    assert control_action_error("refresh", true, false, 0) is .None
+    assert control_action_error("refresh", true, false, true, 0) is .None
+    let missing_opt = control_action_error("toggle", false, false, false, 0)
+    assert missing_opt.is_some()
+    let .Some(missing) = missing_opt else { return }
+    assert missing == "nothing is currently playing"
     assert control_timeout_is_resume("next") && !control_timeout_is_resume("toggle")
 }
