@@ -17,12 +17,14 @@ yet — they are listed last as blocked decisions, not silently dropped.
 - [x] 2. PCM scaling + volume clamp — `blood/pcm.blood`
       (port of `internal/media/pcm.go`)
 
+- [x] 3. Resampler — `blood/resampler.blood`
+      (port of `internal/audio/resampler.go`)
+
 ## Next (only one active)
 
-- [ ] 3. Resampler — `internal/audio/resampler.go` (44.1 kHz -> 48 kHz Catmull-Rom)
+- [ ] 4. ffmpeg / yt-dlp arg builders + `calc_position_ms` — `internal/media/player_common.go`
 
 ## Queued (do not start early)
-- [ ] 4. ffmpeg / yt-dlp arg builders + `calc_position_ms` — `internal/media/player_common.go`
 - [ ] 5. Input classification + YouTube ID extraction / playlist detection — `internal/media/resolve.go` (pure helpers only)
 - [ ] 6. YouTube metadata cleaning — `internal/media/youtube_resolve.go` (`clean_youtube_metadata` and helpers)
 - [ ] 7. Config loading — `internal/config/config.go` (env, snowflake lists, redirect-URI validation, durations)

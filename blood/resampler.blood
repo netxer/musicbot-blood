@@ -1,0 +1,190 @@
+namespace musicbot
+
+// Port of `internal/audio/resampler.go` (44.1 kHz -> 48 kHz Catmull-Rom
+// resampler only). The pipeline that feeds it is not ported yet.
+
+pub const INPUT_SAMPLE_RATE: u64 = 44100
+pub const OUTPUT_SAMPLE_RATE: u64 = 48000
+pub const CHANNELS: u64 = 2
+pub const INPUT_FRAMES_PER_20MS: u64 = 882
+pub const OUTPUT_FRAMES_PER_20MS: u64 = 960
+pub const INPUT_SAMPLES_PER_20MS: u64 = 1764
+pub const OUTPUT_SAMPLES_PER_20MS: u64 = 1920
+pub const INPUT_BYTES_PER_20MS: u64 = 3528
+pub const OUTPUT_BYTES_PER_20MS: u64 = 3840
+pub const OUTPUT_FLOAT32_BYTES_PER_20MS: u64 = 7680
+priv const HISTORY_FRAMES: u64 = 3
+
+@derive(Copy)
+pub enum ResamplerError {
+    WrongInputLength { expected: u64, got: u64 }
+    WrongOutputLength { expected: u64, got: u64 }
+}
+
+pub struct Resampler {
+    pub primed: bool
+    pub buf: [[f64; 2]; 885]
+}
+
+pub fn new_resampler() -> Resampler {
+    let r = Resampler { primed: false, buf: [[0.0; 2]; 885] }
+    r
+}
+
+/// Clear the interpolation history after a stream pause or restart.
+pub fn resampler_reset(mut r: Resampler) {
+    r.primed = false
+    for i in 0..885 {
+        r.buf[i][0] = 0.0
+        r.buf[i][1] = 0.0
+    }
+}
+
+/// Resample exactly `INPUT_SAMPLES_PER_20MS` interleaved stereo int16
+/// samples into `OUTPUT_SAMPLES_PER_20MS` samples.
+pub fn resampler_process(mut r: Resampler, in: Vec<i16>, mut out: Vec<i16>) fails { ResamplerError } {
+    if in.len() != INPUT_SAMPLES_PER_20MS {
+        fail ResamplerError.WrongInputLength { expected: INPUT_SAMPLES_PER_20MS, got: in.len() }
+    }
+    if out.len() != OUTPUT_SAMPLES_PER_20MS {
+        fail ResamplerError.WrongOutputLength { expected: OUTPUT_SAMPLES_PER_20MS, got: out.len() }
+    }
+
+    if !r.primed {
+        let l0 = in[0].to_f64()
+        let r0 = in[1].to_f64()
+        for i in 0..HISTORY_FRAMES {
+            r.buf[i][0] = l0
+            r.buf[i][1] = r0
+        }
+        r.primed = true
+    }
+
+    for i in 0..INPUT_FRAMES_PER_20MS {
+        r.buf[HISTORY_FRAMES + i][0] = in[i * CHANNELS].to_f64()
+        r.buf[HISTORY_FRAMES + i][1] = in[i * CHANNELS + 1].to_f64()
+    }
+
+    let ratio = INPUT_FRAMES_PER_20MS.to_f64() / OUTPUT_FRAMES_PER_20MS.to_f64()
+    for i in 0..OUTPUT_FRAMES_PER_20MS {
+        let src_pos = 1.0 + i.to_f64() * ratio
+        let idx = src_pos.to_u64()
+        let frac = src_pos - idx.to_f64()
+        for ch in 0..CHANNELS {
+            let v = catmull_rom(r.buf[idx - 1][ch], r.buf[idx][ch], r.buf[idx + 1][ch], r.buf[idx + 2][ch], frac)
+            out[i * CHANNELS + ch] = clamp_i16(v)
+        }
+    }
+
+    // Preserve trailing 3 input frames so the next 20ms block starts at srcPos=1.0.
+    for j in 0..HISTORY_FRAMES {
+        r.buf[j][0] = r.buf[INPUT_FRAMES_PER_20MS + j][0]
+        r.buf[j][1] = r.buf[INPUT_FRAMES_PER_20MS + j][1]
+    }
+}
+
+priv fn catmull_rom(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let t2 = t * t
+    let t3 = t2 * t
+    0.5 * (2.0 * p1 + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+priv fn clamp_i16(v: f64) -> i16 {
+    let rounded = v.round()
+    if rounded >= 32767.0 {
+        return 32767
+    }
+    if rounded <= -32768.0 {
+        return -32768
+    }
+    rounded.to_i16()
+}
+
+priv fn vec_i16(n: u64, value: i16) -> Vec<i16> {
+    let v: Vec<i16> = []
+    for _ in 0..n {
+        v.push(value)
+    }
+    v
+}
+
+test "resampler constants" {
+    assert INPUT_SAMPLE_RATE == 44100
+    assert OUTPUT_SAMPLE_RATE == 48000
+    assert INPUT_FRAMES_PER_20MS == 882
+    assert OUTPUT_FRAMES_PER_20MS == 960
+    assert INPUT_SAMPLES_PER_20MS == 1764
+    assert OUTPUT_SAMPLES_PER_20MS == 1920
+}
+
+test "resampler rejects wrong lengths" {
+    let r = new_resampler()
+    let in_full = vec_i16(INPUT_SAMPLES_PER_20MS, 0)
+    let out_full = vec_i16(OUTPUT_SAMPLES_PER_20MS, 0)
+    let bad_in = try { resampler_process(mut r, vec_i16(10, 0), mut out_full)?; false }
+        catch { ResamplerError.WrongInputLength { .. } => true, ResamplerError.WrongOutputLength { .. } => false }
+    let bad_out = try { resampler_process(mut r, in_full, mut vec_i16(10, 0))?; false }
+        catch { ResamplerError.WrongInputLength { .. } => false, ResamplerError.WrongOutputLength { .. } => true }
+    assert bad_in
+    assert bad_out
+}
+
+test "resampler preserves DC and channel isolation" {
+    let r = new_resampler()
+    let in = vec_i16(INPUT_SAMPLES_PER_20MS, 0)
+    for i in 0..INPUT_FRAMES_PER_20MS {
+        in[i * 2] = 12345
+        in[i * 2 + 1] = -6789
+    }
+    let out = vec_i16(OUTPUT_SAMPLES_PER_20MS, 0)
+    for _ in 0..3 {
+        resampler_process(mut r, in, mut out)?
+        for i in 0..OUTPUT_FRAMES_PER_20MS {
+            assert out[i * 2] == 12345
+            assert out[i * 2 + 1] == -6789
+        }
+    }
+}
+
+test "resampler sine wave continuity" {
+    let r = new_resampler()
+    let in = vec_i16(INPUT_SAMPLES_PER_20MS, 0)
+    let out = vec_i16(OUTPUT_SAMPLES_PER_20MS, 0)
+    let all: Vec<i16> = []
+    for block in 0..5 {
+        for i in 0..INPUT_FRAMES_PER_20MS {
+            let n = (block * INPUT_FRAMES_PER_20MS + i).to_f64()
+            let sample = clamp_i16(16000.0 * std.f64.sin(2.0 * std.f64.PI * 1000.0 * n / INPUT_SAMPLE_RATE.to_f64()))
+            in[i * 2] = sample
+            in[i * 2 + 1] = -sample
+        }
+        resampler_process(mut r, in, mut out)?
+        for x in out {
+            all.push(x)
+        }
+    }
+    let max_jump: i64 = 0
+    let prev_l: i64 = all[40 * 2].to_i64()
+    for i in 40..5 * OUTPUT_FRAMES_PER_20MS {
+        let l = all[i * 2].to_i64()
+        let r_sample = all[i * 2 + 1].to_i64()
+        assert l + r_sample >= -2 && l + r_sample <= 2
+        let jump = if l - prev_l < 0 { prev_l - l } else { l - prev_l }
+        if jump > max_jump {
+            max_jump = jump
+        }
+        prev_l = l
+    }
+    assert max_jump <= 2300
+    let crossings: u64 = 0
+    for i in 41..5 * OUTPUT_FRAMES_PER_20MS {
+        let prev = all[(i - 1) * 2]
+        let cur = all[i * 2]
+        if (prev <= 0 && cur > 0) || (prev >= 0 && cur < 0) {
+            crossings += 1
+        }
+    }
+    let duration_sec = (5 * OUTPUT_FRAMES_PER_20MS - 40).to_f64() / OUTPUT_SAMPLE_RATE.to_f64()
+    let measured = crossings.to_f64() / (2.0 * duration_sec)
+    assert (measured - 1000.0).abs() <= 30.0
+}
