@@ -682,6 +682,22 @@ test "saved session and last playback snapshots" {
     assert format_spotify_link_text(.Some(LinkStatus { linked: true, username: "dj", pending: false }), false) == "Linked (`dj`)"
 }
 
+pub fn quality_status_message(current_bitrate: i64, channel_id: str, channel_bitrate: i64) -> str {
+    let cap_info = if channel_bitrate > 0 {
+        "Discord voice channel <#${channel_id}> cap: **${channel_bitrate / 1000} kbps** (sessions automatically match the channel's maximum bitrate to prevent Discord SFU packet drops)"
+    } else {
+        "Sessions start at the highest lossless Opus bitrate allowed by the voice channel"
+    }
+    "Current Discord audio quality: **${quality_label(current_bitrate)}**.\n${cap_info}. Use `/quality level:<preset>` to adjust live."
+}
+
+pub fn quality_switched_message(target_bitrate: i64, preset_label: str, preset_bitrate: i64, channel_id: str, channel_bitrate: i64) -> str {
+    if channel_bitrate > 0 && target_bitrate < preset_bitrate {
+        return "Audio quality switched live to **${quality_label(target_bitrate)}** (capped from ${preset_label} to match <#${channel_id}>'s Discord channel limit of ${channel_bitrate / 1000} kbps so Discord does not drop packets)."
+    }
+    "Audio quality switched live to **${quality_label(target_bitrate)}**."
+}
+
 test "status and queue descriptions" {
     let playing = Status { connected: true, username: "", device_name: "Kitchen", stopped: false, paused: false, buffering: false, volume: 50, volume_steps: 100, context_uri: "", last_error: "", track: .Some(TrackInfo { uri: "spotify:track:1", name: "Song", artists: ["A"], album: "LP", album_cover_url: "", position_ms: 1500, duration_ms: 90000 }) }
     let view = status_playback_view(.None, false, .Some(playing.clone()))
@@ -691,4 +707,6 @@ test "status and queue descriptions" {
     assert status_now_playing_description(.None, false, .Some(playing.clone())).contains("**Song** — A")
     let empty_q = format_queue_message_description(.None, false, .Some(playing), [], false)
     assert empty_q.0.contains("Now Playing [Spotify]") && empty_q.0.contains("queue is currently empty")
+    assert quality_status_message(510000, "123", 0).contains("Max (510 kbps)")
+    assert quality_switched_message(96000, "Max (510 kbps)", 510000, "123", 96000).contains("capped from Max")
 }

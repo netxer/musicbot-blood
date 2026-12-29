@@ -267,6 +267,24 @@ test "with_env_overrides replaces matching keys" {
     assert got[5] == "PULSE_LATENCY_MSEC=120"
 }
 
+/// Replace the player.html `{{.}}` placeholder with script-safe config JSON.
+pub fn render_player_page(tmpl: str, cfg: PlayerPageConfig) -> str {
+    tmpl.replace("{{.}}", encode_player_page_config(cfg))
+}
+
+/// Extract a session token from `/player/<token>` or `/ws/<token>`.
+/// Empty tokens or tokens containing `/` are rejected, matching Go.
+pub fn session_token_from_path(path: str, prefix: str) -> Option<str> {
+    if !path.starts_with(prefix) {
+        return .None
+    }
+    let token = path[prefix.len()..path.len()]
+    if token.is_empty() || token.contains("/") {
+        return .None
+    }
+    .Some(token.clone())
+}
+
 test "decode ready and state_changed payloads" {
     let ready = decode_ws_inbound("{\"type\":\"ready\",\"device_id\":\"dev1\"}")?
     assert ready.type == "ready" && ready.device_id == "dev1"
@@ -307,6 +325,15 @@ test "player page config escapes script-closing text" {
     })
     assert line_sep.contains("\\u2028")
     assert line_sep.contains("\\u2029")
+}
+
+test "render player page and session token paths" {
+    let html = render_player_page("const cfg = {{.}};", PlayerPageConfig { session_token: "tok", device_name: "Bot", initial_volume: 0.8 })
+    assert html.contains("sessionToken") && !html.contains("{{.}}")
+    assert session_token_from_path("/player/abc", "/player/") == .Some("abc")
+    assert session_token_from_path("/ws/abc", "/ws/") == .Some("abc")
+    assert session_token_from_path("/player/", "/player/") == .None
+    assert session_token_from_path("/player/a/b", "/player/") == .None
 }
 
 test "outbound token_response and cmd payloads" {
