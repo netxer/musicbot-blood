@@ -48,12 +48,16 @@ yet — they are listed last as blocked decisions, not silently dropped.
       (seek parse, control button IDs, status/last-playback formatting)
 - [x] Spotify Web API pure helpers — `blood/spotify_webapi_pure.blood`
       (track/episode URI parse, search ranking, API error mapping)
+- [x] Spotify OAuth pure helpers — `blood/spotify_oauth_pure.blood`
+      (token form bodies, Basic auth, token/profile JSON, error mapping)
+- [x] OAuth web pure helpers — `blood/oauth_web_pure.blood`
+      (device name, redirect path, counts, invite URL, uptime)
 
 ## Remaining
 
 - [ ] 12. Chrome / Widevine Web Playback SDK — `internal/spotify/manager.go` WS player (headless Chrome + Xvfb).
       Pure helpers landed in `blood/chrome_player.blood` (Chrome flags,
-      env overrides, WS JSON decode, script-safe player-page config).
+      env overrides, WS JSON decode/encode, script-safe player-page config).
       Chrome spawn, Xvfb/`DISPLAY`, Pulse sink wiring, and Widevine
       runtime are still unported.
 - [ ] 13. Remove Go, switch Dockerfile/CI to Blood build (only after remaining Go call sites are ported or explicitly accepted as permanent Go shims)
