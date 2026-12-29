@@ -78,6 +78,8 @@ yet — they are listed last as blocked decisions, not silently dropped.
 - [x] Slash command catalog — `blood/commands_pure.blood`
 - [x] OAuth landing page data and stats helpers — `blood/oauth_web_pure.blood`
 - [x] OAuth callback page and URL parse helpers — `blood/oauth_web_pure.blood`
+- [x] Player page rendering and quality reply helpers — `blood/chrome_player.blood`,
+      `blood/bot_pure.blood`
 
 ## Remaining
 
