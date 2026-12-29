@@ -1,0 +1,298 @@
+namespace musicbot
+
+// Pure Discord bot / queue display helpers from `internal/discordbot/{bot,queue_controller}.go`.
+// Gateway, slash-command handlers, and live session I/O stay out of scope.
+
+pub const INVITE_PERMISSIONS: i64 = 3146752
+
+pub struct QueueAddResult {
+    pub item: QueueItem
+    pub track_count: i64
+    pub skipped_count: i64
+    pub is_playlist: bool
+    pub truncated: bool
+    pub matched_from_youtube: bool
+    pub play_next: bool
+    pub started_now: bool
+    pub queue_position: i64
+}
+
+pub struct SpotifyQueueResult {
+    pub uri: str
+    pub title: str
+    pub artists: Vec<str>
+    pub duration_ms: i64
+    pub thumbnail_url: str
+    pub started_direct: bool
+}
+
+pub struct HistoryEmbedText {
+    pub title: str
+    pub description: str
+    pub footer: str
+}
+
+/// Discord OAuth2 invite URL for adding the bot with voice permissions.
+pub fn invite_url(app_id: str) -> str {
+    "https://discord.com/oauth2/authorize?client_id=${app_id}&permissions=${INVITE_PERMISSIONS}&integration_type=0&scope=bot%20applications.commands"
+}
+
+pub fn clamp_external_position(pos_ms: i64, duration_ms: i64) -> i64 {
+    let pos = if pos_ms < 0 { 0 } else { pos_ms }
+    if duration_ms > 0 && pos > duration_ms {
+        duration_ms
+    } else {
+        pos
+    }
+}
+
+pub fn format_item_title(item: Option<QueueItem>) -> str {
+    let .Some(it) = item else { return "Unknown Track" }
+    let trimmed = trim_unicode(it.title)
+    let title = if trimmed.is_empty() { it.url.clone() } else { trimmed }
+    let artist = trim_unicode(it.artist)
+    if !artist.is_empty() {
+        return "${title} — ${artist}"
+    }
+    title
+}
+
+pub fn format_queue_add_message(res: Option<QueueAddResult>) -> str {
+    let .Some(r) = res else { return "Added to the queue." }
+    let label = format_queue_item_display(r.item)
+    let src_label = source_label_str(r.item.source)
+    let src_with_match = if r.matched_from_youtube { "${src_label}, matched from YouTube" } else { src_label.clone() }
+
+    if r.is_playlist && (r.track_count > 1 || r.skipped_count > 0) {
+        let trunc_note = ""
+        if r.truncated {
+            trunc_note = " (capped at ${DEFAULT_MAX_PLAYLIST_TRACKS} tracks)"
+        }
+        if r.skipped_count > 0 {
+            trunc_note.push(" (${r.skipped_count} skipped — no match)")
+        }
+        let more_note = if r.track_count > 1 { ", with **${r.track_count - 1}** more queued" } else { "" }
+        if r.matched_from_youtube {
+            if r.started_now {
+                return "Loaded **${r.track_count}** tracks (matched from YouTube)${trunc_note}! Now playing ${label} (${src_label})${more_note}."
+            }
+            if r.play_next {
+                return "Queued **${r.track_count}** tracks (matched from YouTube)${trunc_note} to **play next** (starting with ${label} at **#1**)."
+            }
+            return "Queued **${r.track_count}** tracks (matched from YouTube)${trunc_note} starting at position **#${r.queue_position}** (first: ${label})."
+        }
+        if r.started_now {
+            return "Loaded **${r.track_count}** tracks from ${src_label} playlist${trunc_note}! Now playing ${label}${more_note}."
+        }
+        if r.play_next {
+            return "Queued **${r.track_count}** tracks from ${src_label} playlist${trunc_note} to **play next** (starting with ${label} at **#1**)."
+        }
+        return "Queued **${r.track_count}** tracks from ${src_label} playlist${trunc_note} starting at position **#${r.queue_position}** (first: ${label})."
+    }
+
+    if r.started_now {
+        return "Now playing ${label} (${src_with_match})."
+    }
+    if r.play_next {
+        return "Queued ${label} (${src_with_match}) to **play next** (**#1**)."
+    }
+    "Queued ${label} (${src_with_match}) at position **#${r.queue_position}**. It will play after the current song finishes."
+}
+
+pub fn format_queued_track(res: Option<SpotifyQueueResult>) -> str {
+    let .Some(r) = res else { return "track" }
+    if !r.title.is_empty() {
+        if r.artists.len() > 0 {
+            return "**${r.title}** — ${std.text.join(r.artists, ", ")}"
+        }
+        return "**${r.title}**"
+    }
+    "`${r.uri}`"
+}
+
+pub fn normalize_history_url(source: str, raw_url: str) -> str {
+    let u = trim_unicode(raw_url)
+    if u.is_empty() {
+        return ""
+    }
+    if u.starts_with("spotify:track:") {
+        let id = u[14..u.len()]
+        if !id.is_empty() {
+            return "https://open.spotify.com/track/${id}"
+        }
+    }
+    if u.starts_with("spotify:episode:") {
+        let id = u[16..u.len()]
+        if !id.is_empty() {
+            return "https://open.spotify.com/episode/${id}"
+        }
+    }
+    u
+}
+
+pub fn escape_markdown_link_text(s: str) -> str {
+    s.replace("[", "\\[").replace("]", "\\]")
+}
+
+pub fn format_history_embed(items: Vec<PlayHistoryItem>, query: str) -> HistoryEmbedText {
+    let q = trim_unicode(query)
+    let title = if q.is_empty() { "Recently Played" } else { "Recently Played — ${go_quote(q)}" }
+    let desc = ""
+    let shown: i64 = 0
+    for i in 0..items.len() {
+        let item = items[i]
+        let name_trim = trim_unicode(item.title)
+        let name = if !name_trim.is_empty() {
+            name_trim
+        } else {
+            let url_trim = trim_unicode(item.url)
+            if url_trim.is_empty() { "Unknown track" } else { url_trim }
+        }
+        let link_url = normalize_history_url(item.source, item.url)
+        let display_title = if link_url.starts_with("https://") || link_url.starts_with("http://") {
+            "**[${escape_markdown_link_text(name)}](${link_url})**"
+        } else {
+            "**${name}**"
+        }
+        let line = "${i + 1}. ${display_title}"
+        let artist = trim_unicode(item.artist)
+        if !artist.is_empty() {
+            line.push(" — ${artist}")
+        }
+        if item.duration_ms > 0 {
+            line.push(" (`${format_duration_ms(item.duration_ms)}`)")
+        }
+        let meta: Vec<str> = []
+        let src = trim_unicode(item.source)
+        if !src.is_empty() {
+            meta.push(source_label_str(src))
+        }
+        let req = trim_unicode(item.requested_by)
+        if !req.is_empty() {
+            meta.push("queued by <@${req}>")
+        }
+        if item.played_at_ns != 0 {
+            meta.push("<t:${item.played_at_ns / 1000000000}:R>")
+        }
+        if meta.len() > 0 {
+            line.push("\n   ${std.text.join(meta, " • ")}")
+        }
+        line.push("\n")
+        if desc.len() + line.len() > 3950 {
+            break
+        }
+        desc.push(line)
+        shown += 1
+    }
+    let footer = if shown < items.len().to_i64() {
+        "Showing ${shown} of ${items.len()} song(s) • Use /history query:<name> to search"
+    } else {
+        "Showing ${shown} song(s) • Use /history query:<name> to search"
+    }
+    HistoryEmbedText { title, description: trim_unicode(desc), footer }
+}
+
+pub fn clamp_bitrate_to_channel(bitrate: i64, channel_bitrate: i64) -> i64 {
+    let b = bitrate
+    if b < MIN_OPUS_BITRATE {
+        b = MIN_OPUS_BITRATE
+    }
+    if b > MAX_OPUS_BITRATE {
+        b = MAX_OPUS_BITRATE
+    }
+    if channel_bitrate > 0 {
+        let cap = channel_bitrate
+        if cap < MIN_OPUS_BITRATE {
+            cap = MIN_OPUS_BITRATE
+        }
+        if cap > MAX_OPUS_BITRATE {
+            cap = MAX_OPUS_BITRATE
+        }
+        if b > cap {
+            b = cap
+        }
+    }
+    b
+}
+
+/// First value whose trim is non-empty, returning the original untrimmed
+/// string like Go `nonEmpty`.
+pub fn first_non_empty_raw(values: Vec<str>) -> str {
+    for v in values {
+        if !trim_unicode(v).is_empty() {
+            return v.clone()
+        }
+    }
+    ""
+}
+
+priv fn go_quote(s: str) -> str {
+    let out = "\""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push("\\\"")
+        } else if b == 92 {
+            out.push("\\\\")
+        } else {
+            out.push(s[i..i + 1])
+        }
+    }
+    out.push("\"")
+    out
+}
+
+test "invite url matches Go permissions" {
+    assert invite_url("123456789012345678") == "https://discord.com/oauth2/authorize?client_id=123456789012345678&permissions=3146752&integration_type=0&scope=bot%20applications.commands"
+}
+
+test "clamp external position and bitrate" {
+    assert clamp_external_position(-5, 1000) == 0
+    assert clamp_external_position(1500, 1000) == 1000
+    assert clamp_external_position(500, 0) == 500
+    assert clamp_bitrate_to_channel(510000, 96000) == 96000
+    assert clamp_bitrate_to_channel(64000, 96000) == 64000
+    assert clamp_bitrate_to_channel(510000, 384000) == 384000
+    assert clamp_bitrate_to_channel(510000, 0) == 510000
+}
+
+test "format queue add messages" {
+    let item = QueueItem { id: 0, guild_id: "", source: "soundcloud", url: "", title: "LoFi", artist: "ChilledCow", duration_ms: 120000, thumbnail_url: "", requested_by: "", created_at_ns: 0 }
+    let single = format_queue_add_message(.Some(QueueAddResult { item, track_count: 1, skipped_count: 0, is_playlist: false, truncated: false, matched_from_youtube: false, play_next: true, started_now: false, queue_position: 1 }))
+    assert single.contains("play next") && single.contains("#1")
+    let pl_item = QueueItem { id: 0, guild_id: "", source: "soundcloud", url: "", title: "Track 1", artist: "", duration_ms: 180000, thumbnail_url: "", requested_by: "", created_at_ns: 0 }
+    let pl = format_queue_add_message(.Some(QueueAddResult { item: pl_item, track_count: 50, skipped_count: 0, is_playlist: true, truncated: true, matched_from_youtube: false, play_next: false, started_now: true, queue_position: 0 }))
+    assert pl.contains("50") && pl.contains("capped at 50") && pl.contains("49")
+    let yt_item = QueueItem { id: 0, guild_id: "", source: "spotify", url: "", title: "Get Lucky", artist: "Daft Punk", duration_ms: 248000, thumbnail_url: "", requested_by: "", created_at_ns: 0 }
+    let yt = format_queue_add_message(.Some(QueueAddResult { item: yt_item, track_count: 1, skipped_count: 0, is_playlist: false, truncated: false, matched_from_youtube: true, play_next: false, started_now: true, queue_position: 0 }))
+    assert yt.contains("Spotify, matched from YouTube")
+    let yt_pl_item = QueueItem { id: 0, guild_id: "", source: "spotify", url: "", title: "Track 1", artist: "", duration_ms: 180000, thumbnail_url: "", requested_by: "", created_at_ns: 0 }
+    let yt_pl = format_queue_add_message(.Some(QueueAddResult { item: yt_pl_item, track_count: 3, skipped_count: 0, is_playlist: true, truncated: false, matched_from_youtube: true, play_next: false, started_now: true, queue_position: 0 }))
+    assert yt_pl.contains("Loaded **3** tracks (matched from YouTube)")
+    assert format_queue_add_message(.None) == "Added to the queue."
+}
+
+test "history url title and markdown helpers" {
+    assert normalize_history_url("spotify", "spotify:track:abc") == "https://open.spotify.com/track/abc"
+    assert normalize_history_url("spotify", "spotify:episode:xyz") == "https://open.spotify.com/episode/xyz"
+    assert normalize_history_url("soundcloud", " https://soundcloud.com/a/b ") == "https://soundcloud.com/a/b"
+    assert escape_markdown_link_text("A [live] mix") == "A \\[live\\] mix"
+    assert format_item_title(.None) == "Unknown Track"
+    let titled = QueueItem { id: 0, guild_id: "", source: "", url: "https://x", title: " Song ", artist: " Artist ", duration_ms: 0, thumbnail_url: "", requested_by: "", created_at_ns: 0 }
+    assert format_item_title(.Some(titled)) == "Song — Artist"
+    assert format_queued_track(.None) == "track"
+    assert format_queued_track(.Some(SpotifyQueueResult { uri: "spotify:track:1", title: "Song", artists: ["A", "B"], duration_ms: 0, thumbnail_url: "", started_direct: false })) == "**Song** — A, B"
+    assert first_non_empty_raw(["  ", " keep ", ""]) == " keep "
+}
+
+test "history embed text" {
+    let items: Vec<PlayHistoryItem> = [
+        PlayHistoryItem { id: 1, guild_id: "g", source: "spotify", url: "spotify:track:abc", title: "Song [Live]", artist: "Artist", duration_ms: 90000, requested_by: "42", played_at_ns: 1700000000000000000 },
+    ]
+    let embed = format_history_embed(items, "daft")
+    assert embed.title == "Recently Played — \"daft\""
+    assert embed.description.contains("**[Song \\[Live\\]](https://open.spotify.com/track/abc)**")
+    assert embed.description.contains("Artist")
+    assert embed.description.contains("1:30")
+    assert embed.footer.contains("Showing 1 song(s)")
+}
