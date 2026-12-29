@@ -698,6 +698,37 @@ pub fn quality_switched_message(target_bitrate: i64, preset_label: str, preset_b
     "Audio quality switched live to **${quality_label(target_bitrate)}**."
 }
 
+pub fn normalize_benchmark_count(count: i64) -> i64 {
+    if count <= 0 {
+        5
+    } else if count > 10 {
+        10
+    } else {
+        count
+    }
+}
+
+priv fn signed_ms(ms: i64) -> str {
+    if ms >= 0 { "+${ms}" } else { "${ms}" }
+}
+
+pub fn format_benchmarks_description(rows: Vec<SongBenchmark>) -> str {
+    let desc = ""
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let title_raw = if r.track_name.is_empty() { r.track_uri.clone() } else { r.track_name.clone() }
+        let title = if !r.artists.is_empty() { "**${title_raw}** — ${r.artists}" } else { "**${title_raw}**" }
+        let badge = if r.anomaly.is_empty() { "OK" } else { "WARN: ${r.anomaly}" }
+        let ended_unix = r.ended_at_ns / 1000000000
+        let entry = "${i + 1}. ${title} [${badge}]\n`Wall ${format_duration_ms(r.actual_wall_ms)} / Media ${format_duration_ms(r.played_spotify_ms)} (Exp ${format_duration_ms(r.expected_duration_ms)})` • Drift `${signed_ms(r.drift_ms)}ms` (`${std.text.fmt_f64_fixed(r.speed_ratio, 3)}x`) • End `${r.end_reason}`\n`Frames ${r.frames_sent}/${r.frames_encoded}` • Underruns `${r.underruns}` • Drops `${r.frames_dropped}` • Gap `R:${r.max_read_gap_ms}ms S:${r.min_send_gap_ms}-${r.max_send_gap_ms}ms` • Q `${r.min_queue_depth}-${r.max_queue_depth}` • CPU `${std.text.fmt_f64_fixed(r.avg_cpu_pct, 1)}%/${std.text.fmt_f64_fixed(r.peak_cpu_pct, 1)}%` (<t:${ended_unix}:R>)\n\n"
+        if desc.len() + entry.len() > 3950 {
+            break
+        }
+        desc.push(entry)
+    }
+    trim_unicode(desc)
+}
+
 test "status and queue descriptions" {
     let playing = Status { connected: true, username: "", device_name: "Kitchen", stopped: false, paused: false, buffering: false, volume: 50, volume_steps: 100, context_uri: "", last_error: "", track: .Some(TrackInfo { uri: "spotify:track:1", name: "Song", artists: ["A"], album: "LP", album_cover_url: "", position_ms: 1500, duration_ms: 90000 }) }
     let view = status_playback_view(.None, false, .Some(playing.clone()))
@@ -709,4 +740,10 @@ test "status and queue descriptions" {
     assert empty_q.0.contains("Now Playing [Spotify]") && empty_q.0.contains("queue is currently empty")
     assert quality_status_message(510000, "123", 0).contains("Max (510 kbps)")
     assert quality_switched_message(96000, "Max (510 kbps)", 510000, "123", 96000).contains("capped from Max")
+    assert normalize_benchmark_count(0) == 5 && normalize_benchmark_count(99) == 10
+    let rows: Vec<SongBenchmark> = [
+        SongBenchmark { id: 1, guild_id: "g", track_uri: "spotify:track:1", track_name: "Song", artists: "A", expected_duration_ms: 90000, played_spotify_ms: 90000, actual_wall_ms: 90100, drift_ms: 100, speed_ratio: 1.001, frames_encoded: 10, frames_sent: 10, frames_dropped: 0, underruns: 0, underrun_skips: 0, max_read_gap_ms: 20, min_send_gap_ms: 18, max_send_gap_ms: 21, min_queue_depth: 1, max_queue_depth: 4, avg_cpu_pct: 12.3, peak_cpu_pct: 20.0, cpu_throttled_ms: 0, pause_count: 0, seek_count: 0, end_reason: "completed", anomaly: "", started_at_ns: 0, ended_at_ns: 1700000000000000000 },
+    ]
+    let bench = format_benchmarks_description(rows)
+    assert bench.contains("**Song** — A") && bench.contains("[OK]") && bench.contains("+100ms")
 }
