@@ -1,0 +1,626 @@
+namespace musicbot
+
+// Port of `internal/config/config.go`. The Go `slog` dependency is
+// dropped: `LogLevel` is a plain enum.
+//
+// Design decisions:
+// - Env lookup: Go takes a lookup func. The testable loader takes a
+//   `std.sys.EnvMap` (`std.sys.EnvMap.from` / `std.sys.EnvMap.get`);
+//   `load_from_env` snapshots the process environment with
+//   `std.sys.Env.snapshot()` (needs { std.sys.Env }) and delegates.
+// - Types: guild IDs are a deduped, order-preserving `Vec<u64>`;
+//   allow-lists are `Set<u64>`; `idle_leave_timeout` is `i64`
+//   nanoseconds (Go `time.Duration` is likewise an int64 count of
+//   nanoseconds); empty lists/sets are empty collections, not Go `nil`.
+// - Errors: a typed `ConfigError` enum instead of `fmt.Errorf` strings.
+//   `std.num.parse_u64` / `parse_i64` failures (`std.Malformed` /
+//   `std.Overflow`) are caught and converted, never propagated.
+// - Redirect URIs reuse the priv `parse_url_parts` from `resolve.blood`
+//   (same namespace; priv items are visible by bare name across files
+//   of the same package). Verified: `http://[::1]:8080/callback` yields
+//   host `"::1"`, path `"/callback"`, and `"not-a-url"` yields `.None`.
+// - Snowflake IDs are parsed with `std.num.parse_u64` (decimal, optional
+//   leading `+`), mirroring `strconv.ParseUint(..., 10, 64)`; the
+//   `disgoorg/snowflake` quirk `"null"` -> `0` is preserved.
+// - `IDLE_LEAVE_TIMEOUT` is a Go `time.ParseDuration` subset: optional
+//   sign, one or more `<number><unit>` segments (integer or fractional
+//   numbers; units `ns`, `us`/`µs`/`μs`, `ms`, `s`, `m`, `h`), plus the
+//   unitless `"0"`. Negative nonzero durations, unitless numbers, and
+//   unknown units are rejected. Fractions beyond 9 decimal digits are
+//   truncated (nanosecond precision; at most a few ns for `h`).
+// - Redirect-URI validation mirrors Go: `https` always ok; `http` only
+//   for `127.0.0.1` or `::1`; `http://localhost` is rejected specially;
+//   host (hostname) and path must both be present; other schemes are
+//   rejected. Go checks `u.Host`; checking the hostname instead also
+//   rejects the `:8080` authority form, which Go rejects too (as a
+//   non-loopback http host).
+
+pub const DEFAULT_DEVICE_NAME: str = "Discord Music Bot"
+pub const DEFAULT_INITIAL_VOLUME: i64 = 80
+pub const DEFAULT_DATA_DIR: str = "/data"
+pub const DEFAULT_OAUTH_LISTEN_ADDR: str = ":8080"
+pub const DEFAULT_CHROME_BIN: str = "google-chrome-stable"
+pub const DEFAULT_CHROME_DISPLAY: str = ":99"
+pub const DEFAULT_IDLE_LEAVE_TIMEOUT_NS: i64 = 2 * 60 * 1000 * 1000 * 1000
+
+@derive(Copy, Eq, Show)
+pub enum LogLevel {
+    Debug
+    Info
+    Warn
+    Error
+}
+
+@derive(Show)
+pub enum ConfigError {
+    MissingRequired { key: str }
+    InvalidRedirectUri { value: str }
+    RedirectUriLocalhost { value: str }
+    RedirectUriHttpNotLoopback { value: str }
+    InvalidSnowflake { key: str, value: str }
+    InvalidVolume { value: str }
+    VolumeOutOfRange { value: i64 }
+    InvalidLogLevel { value: str }
+    InvalidIdleLeaveTimeout { value: str }
+    IdleLeaveTimeoutNegative { value: str }
+}
+
+pub struct Config {
+    pub discord_token: str
+    pub guild_ids: Vec<u64>
+    pub allowed_user_ids: Set<u64>
+    pub allowed_role_ids: Set<u64>
+    pub spotify_client_id: str
+    pub spotify_client_secret: str
+    pub spotify_redirect_uri: str
+    pub spotify_oauth_listen_addr: str
+    pub spotify_device_name: str
+    pub spotify_initial_volume: i64
+    pub chrome_bin: str
+    pub chrome_display: str
+    pub data_dir: str
+    pub log_level: LogLevel
+    pub idle_leave_timeout: i64
+}
+
+/// Load and validate configuration from a snapshot of environment
+/// variables, mirroring Go's `LoadFromLookup`.
+pub fn load_from_env_map(env: std.sys.EnvMap) -> Config fails { ConfigError } {
+    let discord_token = required(env, "DISCORD_TOKEN")?
+    let spotify_client_id = required(env, "SPOTIFY_CLIENT_ID")?
+    let spotify_client_secret = required(env, "SPOTIFY_CLIENT_SECRET")?
+    let spotify_redirect_uri = required(env, "SPOTIFY_REDIRECT_URI")?
+    validate_redirect_uri(spotify_redirect_uri)?
+
+    let raw_guilds = std.sys.EnvMap.get(env, "GUILD_IDS") ?? ""
+    let guild_raw = if raw_guilds.trim().is_empty() { std.sys.EnvMap.get(env, "GUILD_ID") ?? "" } else { raw_guilds }
+    let guild_ids = parse_snowflake_list("GUILD_IDS/GUILD_ID", guild_raw)?
+
+    let allowed_user_ids = parse_snowflake_set("ALLOWED_USER_IDS", std.sys.EnvMap.get(env, "ALLOWED_USER_IDS") ?? "")?
+    let allowed_role_ids = parse_snowflake_set("ALLOWED_ROLE_IDS", std.sys.EnvMap.get(env, "ALLOWED_ROLE_IDS") ?? "")?
+
+    let spotify_device_name = string_or_default(env, "SPOTIFY_DEVICE_NAME", DEFAULT_DEVICE_NAME)
+    let spotify_oauth_listen_addr = string_or_default(env, "SPOTIFY_OAUTH_LISTEN_ADDR", DEFAULT_OAUTH_LISTEN_ADDR)
+    let chrome_bin = string_or_default(env, "CHROME_BIN", DEFAULT_CHROME_BIN)
+    let chrome_display = string_or_default(env, "CHROME_DISPLAY", DEFAULT_CHROME_DISPLAY)
+
+    let spotify_initial_volume = parse_initial_volume(env)?
+    let log_level = parse_log_level_value(env)?
+    let idle_leave_timeout = parse_idle_leave_timeout(env)?
+
+    Config {
+        discord_token,
+        guild_ids,
+        allowed_user_ids,
+        allowed_role_ids,
+        spotify_client_id,
+        spotify_client_secret,
+        spotify_redirect_uri,
+        spotify_oauth_listen_addr,
+        spotify_device_name,
+        spotify_initial_volume,
+        chrome_bin,
+        chrome_display,
+        data_dir: string_or_default(env, "DATA_DIR", DEFAULT_DATA_DIR),
+        log_level,
+        idle_leave_timeout,
+    }
+}
+
+/// Load and validate configuration from the process environment,
+/// mirroring Go's `LoadFromEnv`.
+pub fn load_from_env() -> Config needs { std.sys.Env } fails { ConfigError } {
+    load_from_env_map(std.sys.Env.snapshot())?
+}
+
+priv fn required(env: std.sys.EnvMap, key: str) -> str fails { ConfigError } {
+    let trimmed = (std.sys.EnvMap.get(env, key) ?? "").trim()
+    if trimmed.is_empty() {
+        fail .MissingRequired { key: key.clone() }
+    }
+    trimmed
+}
+
+priv fn string_or_default(env: std.sys.EnvMap, key: str, def: str) -> str {
+    let trimmed = (std.sys.EnvMap.get(env, key) ?? "").trim()
+    if trimmed.is_empty() { def } else { trimmed }
+}
+
+priv fn parse_initial_volume(env: std.sys.EnvMap) -> i64 fails { ConfigError } {
+    let raw = std.sys.EnvMap.get(env, "SPOTIFY_INITIAL_VOLUME") ?? ""
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return DEFAULT_INITIAL_VOLUME
+    }
+    let parsed = try { std.num.parse_i64(trimmed)? } catch { std.Malformed { .. } => fail .InvalidVolume { value: trimmed.clone() }, std.Overflow { .. } => fail .InvalidVolume { value: trimmed.clone() } }
+    if parsed < 0 || parsed > 100 {
+        fail .VolumeOutOfRange { value: parsed }
+    }
+    parsed
+}
+
+priv fn parse_log_level_value(env: std.sys.EnvMap) -> LogLevel fails { ConfigError } {
+    let raw = std.sys.EnvMap.get(env, "LOG_LEVEL") ?? ""
+    if raw.trim().is_empty() {
+        return .Info
+    }
+    parse_log_level(raw)?
+}
+
+priv fn parse_idle_leave_timeout(env: std.sys.EnvMap) -> i64 fails { ConfigError } {
+    let raw = std.sys.EnvMap.get(env, "IDLE_LEAVE_TIMEOUT") ?? ""
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return DEFAULT_IDLE_LEAVE_TIMEOUT_NS
+    }
+    parse_duration_ns(trimmed)?
+}
+
+priv fn validate_redirect_uri(raw: str) -> () fails { ConfigError } {
+    let .Some(parts) = parse_url_parts(raw) else { fail .InvalidRedirectUri { value: raw.clone() } }
+    if parts.host.is_empty() || parts.path.is_empty() {
+        fail .InvalidRedirectUri { value: raw.clone() }
+    }
+    let scheme = std.text.ascii_lower_str(parts.scheme)
+    let host = std.text.ascii_lower_str(parts.host)
+    if scheme == "https" {
+        return
+    }
+    if scheme == "http" {
+        if host == "localhost" {
+            fail .RedirectUriLocalhost { value: raw.clone() }
+        }
+        if host == "127.0.0.1" || host == "::1" {
+            return
+        }
+        fail .RedirectUriHttpNotLoopback { value: raw.clone() }
+    }
+    fail .InvalidRedirectUri { value: raw.clone() }
+}
+
+priv fn parse_snowflake_list(key: str, raw: str) -> Vec<u64> fails { ConfigError } {
+    let out: Vec<u64> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    let seen = Set.new<u64>()
+    for part in raw.split(",") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed == "null" {
+            if !seen.contains(0) {
+                seen.insert(0)
+                out.push(0)
+            }
+            continue
+        }
+        let id = try { std.num.parse_u64(trimmed)? } catch { std.Malformed { .. } => fail .InvalidSnowflake { key: key.clone(), value: trimmed.clone() }, std.Overflow { .. } => fail .InvalidSnowflake { key: key.clone(), value: trimmed.clone() } }
+        if seen.contains(id) {
+            continue
+        }
+        seen.insert(id)
+        out.push(id)
+    }
+    out
+}
+
+priv fn parse_snowflake_set(key: str, raw: str) -> Set<u64> fails { ConfigError } {
+    let list = parse_snowflake_list(key, raw)?
+    let set = Set.new<u64>()
+    for id in list {
+        set.insert(id)
+    }
+    set
+}
+
+priv fn parse_log_level(raw: str) -> LogLevel fails { ConfigError } {
+    let key = std.text.ascii_lower_str(raw.trim())
+    if key == "debug" {
+        .Debug
+    } else if key == "info" {
+        .Info
+    } else if key == "warn" || key == "warning" {
+        .Warn
+    } else if key == "error" {
+        .Error
+    } else {
+        fail .InvalidLogLevel { value: raw.clone() }
+    }
+}
+
+priv fn parse_duration_ns(raw: str) -> i64 fails { ConfigError } {
+    if raw.is_empty() {
+        fail .InvalidIdleLeaveTimeout { value: raw.clone() }
+    }
+    let negative = raw.byte(0) == 45
+    let start: u64 = if raw.byte(0) == 45 || raw.byte(0) == 43 { 1 } else { 0 }
+    if start >= raw.len() {
+        fail .InvalidIdleLeaveTimeout { value: raw.clone() }
+    }
+    if raw[start..raw.len()] == "0" {
+        return 0
+    }
+    let total: i64 = 0
+    let i: u64 = start
+    while i < raw.len() {
+        let int_part: i64 = 0
+        let int_digits: u64 = 0
+        while i < raw.len() && raw.byte(i) >= 48 && raw.byte(i) <= 57 {
+            if int_part > (std.i64.MAX - 9) / 10 {
+                fail .InvalidIdleLeaveTimeout { value: raw.clone() }
+            }
+            int_part = int_part * 10 + (raw.byte(i) - 48).to_i64()
+            int_digits += 1
+            i += 1
+        }
+        let frac_val: i64 = 0
+        let frac_len: u64 = 0
+        if i < raw.len() && raw.byte(i) == 46 {
+            i += 1
+            while i < raw.len() && raw.byte(i) >= 48 && raw.byte(i) <= 57 {
+                if frac_len < 9 {
+                    frac_val = frac_val * 10 + (raw.byte(i) - 48).to_i64()
+                    frac_len += 1
+                }
+                i += 1
+            }
+        }
+        if int_digits == 0 && frac_len == 0 {
+            fail .InvalidIdleLeaveTimeout { value: raw.clone() }
+        }
+        let .Some((unit, unit_len)) = duration_unit_at(raw, i) else { fail .InvalidIdleLeaveTimeout { value: raw.clone() } }
+        i += unit_len
+        if int_part > std.i64.MAX / unit {
+            fail .InvalidIdleLeaveTimeout { value: raw.clone() }
+        }
+        let seg: i64 = int_part * unit
+        if frac_len > 0 {
+            let scale: i64 = 1
+            for _ in 0..frac_len {
+                scale *= 10
+            }
+            seg += frac_val * (unit / scale) + frac_val * (unit % scale) / scale
+        }
+        if total > std.i64.MAX - seg {
+            fail .InvalidIdleLeaveTimeout { value: raw.clone() }
+        }
+        total += seg
+    }
+    if negative && total > 0 {
+        fail .IdleLeaveTimeoutNegative { value: raw.clone() }
+    }
+    total
+}
+
+priv fn duration_unit_at(s: str, i: u64) -> Option<(i64, u64)> {
+    if i >= s.len() {
+        return .None
+    }
+    if i + 1 < s.len() && s.byte(i) == 110 && s.byte(i + 1) == 115 {
+        return .Some((1, 2))
+    }
+    if i + 1 < s.len() && s.byte(i) == 117 && s.byte(i + 1) == 115 {
+        return .Some((1000, 2))
+    }
+    if i + 1 < s.len() && s.byte(i) == 109 && s.byte(i + 1) == 115 {
+        return .Some((1000000, 2))
+    }
+    if i + 2 < s.len() && s.byte(i) == 194 && s.byte(i + 1) == 181 && s.byte(i + 2) == 115 {
+        return .Some((1000, 3))
+    }
+    if i + 2 < s.len() && s.byte(i) == 206 && s.byte(i + 1) == 188 && s.byte(i + 2) == 115 {
+        return .Some((1000, 3))
+    }
+    if s.byte(i) == 115 {
+        return .Some((1000000000, 1))
+    }
+    if s.byte(i) == 109 {
+        return .Some((60000000000, 1))
+    }
+    if s.byte(i) == 104 {
+        return .Some((3600000000000, 1))
+    }
+    .None
+}
+
+priv fn base_env() -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("DISCORD_TOKEN", "bot-secret-token"), ("SPOTIFY_CLIENT_ID", "sp-client-id"), ("SPOTIFY_CLIENT_SECRET", "sp-client-secret"), ("SPOTIFY_REDIRECT_URI", "http://127.0.0.1:8080/callback")])?
+}
+
+priv fn env_with(move env: std.sys.EnvMap, key: str, value: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.set(move env, key, value)?
+}
+
+priv fn env_without(move env: std.sys.EnvMap, key: str) -> std.sys.EnvMap {
+    std.sys.EnvMap.unset(move env, key)
+}
+
+priv fn load_is_err(env: std.sys.EnvMap) -> bool {
+    try { load_from_env_map(env)?; false } catch {
+        ConfigError.MissingRequired { .. } => true,
+        ConfigError.InvalidRedirectUri { .. } => true,
+        ConfigError.RedirectUriLocalhost { .. } => true,
+        ConfigError.RedirectUriHttpNotLoopback { .. } => true,
+        ConfigError.InvalidSnowflake { .. } => true,
+        ConfigError.InvalidVolume { .. } => true,
+        ConfigError.VolumeOutOfRange { .. } => true,
+        ConfigError.InvalidLogLevel { .. } => true,
+        ConfigError.InvalidIdleLeaveTimeout { .. } => true,
+        ConfigError.IdleLeaveTimeoutNegative { .. } => true,
+    }
+}
+
+test "defaults from a minimal env" {
+    let cfg = load_from_env_map(base_env()?)?
+    assert cfg.discord_token == "bot-secret-token"
+    assert cfg.spotify_client_id == "sp-client-id" && cfg.spotify_client_secret == "sp-client-secret"
+    assert cfg.spotify_redirect_uri == "http://127.0.0.1:8080/callback"
+    assert cfg.spotify_oauth_listen_addr == ":8080"
+    assert cfg.chrome_bin == "google-chrome-stable"
+    assert cfg.chrome_display == ":99"
+    assert cfg.guild_ids.len() == 0
+    assert cfg.allowed_user_ids.len() == 0 && cfg.allowed_role_ids.len() == 0
+    assert cfg.spotify_device_name == "Discord Music Bot"
+    assert cfg.spotify_initial_volume == 80
+    assert cfg.data_dir == "/data"
+    assert cfg.log_level == .Info
+    assert cfg.idle_leave_timeout == 120000000000
+}
+
+test "missing required vars are rejected" {
+    let keys: Vec<str> = ["DISCORD_TOKEN", "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "SPOTIFY_REDIRECT_URI"]
+    for key in keys {
+        assert load_is_err(env_without(base_env()?, key))
+    }
+    assert load_is_err(env_with(base_env()?, "DISCORD_TOKEN", "   ")?)
+    let missing = try { load_from_env_map(env_without(base_env()?, "DISCORD_TOKEN"))?; false } catch {
+        ConfigError.MissingRequired { key } => key == "DISCORD_TOKEN",
+        ConfigError.InvalidRedirectUri { .. } => false,
+        ConfigError.RedirectUriLocalhost { .. } => false,
+        ConfigError.RedirectUriHttpNotLoopback { .. } => false,
+        ConfigError.InvalidSnowflake { .. } => false,
+        ConfigError.InvalidVolume { .. } => false,
+        ConfigError.VolumeOutOfRange { .. } => false,
+        ConfigError.InvalidLogLevel { .. } => false,
+        ConfigError.InvalidIdleLeaveTimeout { .. } => false,
+        ConfigError.IdleLeaveTimeoutNegative { .. } => false,
+        _ => ?,
+    }
+    assert missing
+}
+
+test "guild fallback and dedup" {
+    let cfg = load_from_env_map(env_with(base_env()?, "GUILD_ID", "111111111111111111")?)?
+    assert cfg.guild_ids.len() == 1 && cfg.guild_ids[0] == 111111111111111111
+    let env = env_with(env_with(base_env()?, "GUILD_ID", "333")?, "GUILD_IDS", " 111 , 222 , 111 ")?
+    let cfg = load_from_env_map(env)?
+    assert cfg.guild_ids.len() == 2 && cfg.guild_ids[0] == 111 && cfg.guild_ids[1] == 222
+    let env = env_with(env_with(base_env()?, "GUILD_ID", "333")?, "GUILD_IDS", "   ")?
+    let cfg = load_from_env_map(env)?
+    assert cfg.guild_ids.len() == 1 && cfg.guild_ids[0] == 333
+    assert parse_snowflake_list("GUILD_IDS/GUILD_ID", "1,, 2, ,3")? == [1, 2, 3]
+    assert parse_snowflake_list("GUILD_IDS/GUILD_ID", "")?.len() == 0
+    assert parse_snowflake_list("GUILD_IDS/GUILD_ID", "null")? == [0]
+}
+
+test "allow lists and settings" {
+    let env = base_env()?
+    let env = env_with(env, "ALLOWED_USER_IDS", "10, 20")?
+    let env = env_with(env, "ALLOWED_ROLE_IDS", "30, 40")?
+    let env = env_with(env, "SPOTIFY_DEVICE_NAME", "Living Room Bot")?
+    let env = env_with(env, "SPOTIFY_INITIAL_VOLUME", "45")?
+    let env = env_with(env, "SPOTIFY_OAUTH_LISTEN_ADDR", "127.0.0.1:9090")?
+    let env = env_with(env, "CHROME_BIN", "/opt/chrome/chrome")?
+    let env = env_with(env, "CHROME_DISPLAY", ":42")?
+    let env = env_with(env, "DATA_DIR", "./state")?
+    let env = env_with(env, "LOG_LEVEL", "debug")?
+    let env = env_with(env, "SPOTIFY_DEVICE_TYPE", "speaker")?
+    let env = env_with(env, "SPOTIFY_BITRATE", "160")?
+    let env = env_with(env, "AUDIO_PIPE_DIR", "/tmp")?
+    let cfg = load_from_env_map(env)?
+    assert cfg.allowed_user_ids.len() == 2 && cfg.allowed_user_ids.contains(20)
+    assert cfg.allowed_role_ids.len() == 2 && cfg.allowed_role_ids.contains(30)
+    assert cfg.spotify_device_name == "Living Room Bot" && cfg.spotify_initial_volume == 45
+    assert cfg.spotify_oauth_listen_addr == "127.0.0.1:9090" && cfg.chrome_bin == "/opt/chrome/chrome" && cfg.chrome_display == ":42"
+    assert cfg.data_dir == "./state"
+    assert cfg.log_level == .Debug
+    let users = parse_snowflake_set("ALLOWED_USER_IDS", "10, 10, 20")?
+    assert users.len() == 2 && users.contains(10) && users.contains(20)
+}
+
+test "redirect uri validation accepts loopback http and https" {
+    let accepted: Vec<str> = ["http://127.0.0.1:8080/callback", "http://[::1]:8080/callback", "https://bot.example.com/callback", "https://localhost:5000/callback", "HTTPS://BOT.EXAMPLE.COM/callback"]
+    for uri in accepted {
+        assert !load_is_err(env_with(base_env()?, "SPOTIFY_REDIRECT_URI", uri)?)
+    }
+    validate_redirect_uri("http://127.0.0.1:8080/callback")?
+    validate_redirect_uri("https://example.com/")?
+}
+
+test "redirect uri validation rejects bad schemes hosts and paths" {
+    let rejected: Vec<str> = ["http://localhost:8080/callback", "http://LOCALHOST/callback", "http://example.com/callback", "http://127.0.0.1:8080", "ftp://127.0.0.1:8080/callback", "not-a-url", "https://example.com", "http://127.0.0.1:8080?next=1"]
+    for uri in rejected {
+        assert load_is_err(env_with(base_env()?, "SPOTIFY_REDIRECT_URI", uri)?)
+    }
+    let localhost = try { validate_redirect_uri("http://localhost:8080/callback")?; false } catch {
+        ConfigError.MissingRequired { .. } => false,
+        ConfigError.InvalidRedirectUri { .. } => false,
+        ConfigError.RedirectUriLocalhost { .. } => true,
+        ConfigError.RedirectUriHttpNotLoopback { .. } => false,
+        ConfigError.InvalidSnowflake { .. } => false,
+        ConfigError.InvalidVolume { .. } => false,
+        ConfigError.VolumeOutOfRange { .. } => false,
+        ConfigError.InvalidLogLevel { .. } => false,
+        ConfigError.InvalidIdleLeaveTimeout { .. } => false,
+        ConfigError.IdleLeaveTimeoutNegative { .. } => false,
+    }
+    assert localhost
+    let not_loopback = try { validate_redirect_uri("http://example.com/callback")?; false } catch {
+        ConfigError.MissingRequired { .. } => false,
+        ConfigError.InvalidRedirectUri { .. } => false,
+        ConfigError.RedirectUriLocalhost { .. } => false,
+        ConfigError.RedirectUriHttpNotLoopback { .. } => true,
+        ConfigError.InvalidSnowflake { .. } => false,
+        ConfigError.InvalidVolume { .. } => false,
+        ConfigError.VolumeOutOfRange { .. } => false,
+        ConfigError.InvalidLogLevel { .. } => false,
+        ConfigError.InvalidIdleLeaveTimeout { .. } => false,
+        ConfigError.IdleLeaveTimeoutNegative { .. } => false,
+    }
+    assert not_loopback
+    let invalid = try { validate_redirect_uri("not-a-url")?; false } catch {
+        ConfigError.MissingRequired { .. } => false,
+        ConfigError.InvalidRedirectUri { .. } => true,
+        ConfigError.RedirectUriLocalhost { .. } => false,
+        ConfigError.RedirectUriHttpNotLoopback { .. } => false,
+        ConfigError.InvalidSnowflake { .. } => false,
+        ConfigError.InvalidVolume { .. } => false,
+        ConfigError.VolumeOutOfRange { .. } => false,
+        ConfigError.InvalidLogLevel { .. } => false,
+        ConfigError.InvalidIdleLeaveTimeout { .. } => false,
+        ConfigError.IdleLeaveTimeoutNegative { .. } => false,
+    }
+    assert invalid
+}
+
+test "validation errors for ids volume log level and timeout" {
+    let cases: Vec<(str, str)> = [("GUILD_IDS", "not-a-snowflake"), ("ALLOWED_USER_IDS", "abc"), ("ALLOWED_ROLE_IDS", "xyz"), ("SPOTIFY_INITIAL_VOLUME", "-1"), ("SPOTIFY_INITIAL_VOLUME", "101"), ("SPOTIFY_INITIAL_VOLUME", "abc"), ("LOG_LEVEL", "verbose"), ("IDLE_LEAVE_TIMEOUT", "-1m"), ("IDLE_LEAVE_TIMEOUT", "-5s"), ("IDLE_LEAVE_TIMEOUT", "not-a-duration"), ("IDLE_LEAVE_TIMEOUT", "120"), ("GUILD_IDS", "99999999999999999999999999")]
+    for (key, value) in cases {
+        assert load_is_err(env_with(base_env()?, key, value)?)
+    }
+    let out_of_range = try { load_from_env_map(env_with(base_env()?, "SPOTIFY_INITIAL_VOLUME", "101")?)?; false } catch {
+        ConfigError.MissingRequired { .. } => false,
+        ConfigError.InvalidRedirectUri { .. } => false,
+        ConfigError.RedirectUriLocalhost { .. } => false,
+        ConfigError.RedirectUriHttpNotLoopback { .. } => false,
+        ConfigError.InvalidSnowflake { .. } => false,
+        ConfigError.InvalidVolume { .. } => false,
+        ConfigError.VolumeOutOfRange { value } => value == 101,
+        ConfigError.InvalidLogLevel { .. } => false,
+        ConfigError.InvalidIdleLeaveTimeout { .. } => false,
+        ConfigError.IdleLeaveTimeoutNegative { .. } => false,
+        _ => ?,
+    }
+    assert out_of_range
+    let negative = try { parse_duration_ns("-1m")?; false } catch {
+        ConfigError.MissingRequired { .. } => false,
+        ConfigError.InvalidRedirectUri { .. } => false,
+        ConfigError.RedirectUriLocalhost { .. } => false,
+        ConfigError.RedirectUriHttpNotLoopback { .. } => false,
+        ConfigError.InvalidSnowflake { .. } => false,
+        ConfigError.InvalidVolume { .. } => false,
+        ConfigError.VolumeOutOfRange { .. } => false,
+        ConfigError.InvalidLogLevel { .. } => false,
+        ConfigError.InvalidIdleLeaveTimeout { .. } => false,
+        ConfigError.IdleLeaveTimeoutNegative { .. } => true,
+    }
+    assert negative
+    assert !load_is_err(env_with(base_env()?, "SPOTIFY_INITIAL_VOLUME", " 45 ")?)
+}
+
+test "idle leave timeout values" {
+    let cfg = load_from_env_map(env_with(base_env()?, "IDLE_LEAVE_TIMEOUT", "5m")?)?
+    assert cfg.idle_leave_timeout == 300000000000
+    let cfg = load_from_env_map(env_with(base_env()?, "IDLE_LEAVE_TIMEOUT", "90s")?)?
+    assert cfg.idle_leave_timeout == 90000000000
+    let cfg = load_from_env_map(env_with(base_env()?, "IDLE_LEAVE_TIMEOUT", "0")?)?
+    assert cfg.idle_leave_timeout == 0
+    let cfg = load_from_env_map(env_with(base_env()?, "IDLE_LEAVE_TIMEOUT", "0s")?)?
+    assert cfg.idle_leave_timeout == 0
+    let cfg = load_from_env_map(env_with(base_env()?, "IDLE_LEAVE_TIMEOUT", " 3m30s ")?)?
+    assert cfg.idle_leave_timeout == 210000000000
+    let cfg = load_from_env_map(env_with(base_env()?, "IDLE_LEAVE_TIMEOUT", "")?)?
+    assert cfg.idle_leave_timeout == 120000000000
+    assert parse_duration_ns("2h45m")? == 9900000000000
+    assert parse_duration_ns("500ms")? == 500000000
+    assert parse_duration_ns("1.5s")? == 1500000000
+    assert parse_duration_ns(".5s")? == 500000000
+    assert parse_duration_ns("1us")? == 1000
+    assert parse_duration_ns("10ns")? == 10
+    assert parse_duration_ns("+5m")? == 300000000000
+    assert parse_duration_ns("-0s")? == 0
+}
+
+test "duration parser rejects unitless unknown and overflowing values" {
+    let bad: Vec<str> = ["5", "5m30", "5x", "", "-", "+", "1.5", "9999999999999999999h", "5m ", "m", ".s"]
+    for raw in bad {
+        let err = try { parse_duration_ns(raw)?; false } catch {
+            ConfigError.MissingRequired { .. } => false,
+            ConfigError.InvalidRedirectUri { .. } => false,
+            ConfigError.RedirectUriLocalhost { .. } => false,
+            ConfigError.RedirectUriHttpNotLoopback { .. } => false,
+            ConfigError.InvalidSnowflake { .. } => false,
+            ConfigError.InvalidVolume { .. } => false,
+            ConfigError.VolumeOutOfRange { .. } => false,
+            ConfigError.InvalidLogLevel { .. } => false,
+            ConfigError.InvalidIdleLeaveTimeout { .. } => true,
+            ConfigError.IdleLeaveTimeoutNegative { .. } => false,
+        }
+        assert err
+    }
+}
+
+test "log level parsing" {
+    assert parse_log_level("debug")? == .Debug
+    assert parse_log_level(" DEBUG ")? == .Debug
+    assert parse_log_level("info")? == .Info
+    assert parse_log_level("warn")? == .Warn
+    assert parse_log_level("warning")? == .Warn
+    assert parse_log_level("ERROR")? == .Error
+    let bad = try { parse_log_level("verbose")?; false } catch {
+        ConfigError.MissingRequired { .. } => false,
+        ConfigError.InvalidRedirectUri { .. } => false,
+        ConfigError.RedirectUriLocalhost { .. } => false,
+        ConfigError.RedirectUriHttpNotLoopback { .. } => false,
+        ConfigError.InvalidSnowflake { .. } => false,
+        ConfigError.InvalidVolume { .. } => false,
+        ConfigError.VolumeOutOfRange { .. } => false,
+        ConfigError.InvalidLogLevel { value } => value == "verbose",
+        ConfigError.InvalidIdleLeaveTimeout { .. } => false,
+        ConfigError.IdleLeaveTimeoutNegative { .. } => false,
+    }
+    assert bad
+    let cfg = load_from_env_map(env_with(base_env()?, "LOG_LEVEL", "  ")?)?
+    assert cfg.log_level == .Info
+}
+
+test "removed youtube env vars are ignored" {
+    let env = env_with(env_with(env_with(base_env()?, "YOUTUBE_BACKEND", "browser")?, "YOUTUBE_CHROME_IDLE_TIMEOUT", "10m")?, "PUBLIC_BASE_URL", "http://invalid-non-https.example.com")?
+    let cfg = load_from_env_map(env)?
+    assert cfg.discord_token == "bot-secret-token"
+}
+
+test "load from env snapshot" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("DISCORD_TOKEN", "env-token")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_ID", "env-id")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_SECRET", "env-secret")
+        std.sys.Env.Test.set("SPOTIFY_REDIRECT_URI", "https://bot.example.com/callback")
+        let cfg = load_from_env()?
+        assert cfg.discord_token == "env-token"
+        assert cfg.spotify_redirect_uri == "https://bot.example.com/callback"
+        assert cfg.idle_leave_timeout == 120000000000
+    }
+}
