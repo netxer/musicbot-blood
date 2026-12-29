@@ -1,0 +1,116 @@
+namespace musicbot
+
+// Pure song-benchmark helpers from `internal/discordbot/benchmark.go`.
+// Live CPU sampling, persistence, and tracker state stay out of scope.
+
+pub const SEEK_BACK_THRESHOLD_MS: i64 = -500
+pub const SEEK_JUMP_DELTA_MS: i64 = 5000
+pub const SEEK_JUMP_WINDOW_MS: i64 = 3000
+pub const DRIFT_MIN_SAMPLE_MS: i64 = 10000
+pub const DRIFT_THRESHOLD_MS: i64 = 1500
+pub const READ_GAP_THRESHOLD_MS: i64 = 250
+pub const SEND_BURST_MIN_GAP_MS: i64 = 12
+pub const SEND_BURST_MIN_FRAMES: i64 = 5
+pub const SEND_STALL_MAX_GAP_MS: i64 = 80
+pub const CPU_SPIKE_THRESHOLD_PCT: f64 = 80.0
+pub const AUDIO_GAP_THRESHOLD_MS: i64 = 1000
+
+pub fn safe_delta_u64(cur: u64, base: u64) -> u64 {
+    if cur >= base { cur - base } else { 0 }
+}
+
+pub fn is_seek_transition(wall_delta_ms: i64, spotify_delta_ms: i64) -> bool {
+    if spotify_delta_ms < SEEK_BACK_THRESHOLD_MS {
+        return true
+    }
+    let diff = spotify_delta_ms - wall_delta_ms
+    let abs_diff = if diff < 0 { 0 - diff } else { diff }
+    wall_delta_ms < SEEK_JUMP_WINDOW_MS && abs_diff > SEEK_JUMP_DELTA_MS
+}
+
+pub fn external_benchmark_artist(item: QueueItem) -> str {
+    let artist = trim_unicode(item.artist)
+    if !artist.is_empty() {
+        return artist
+    }
+    let label = source_label_str(item.source)
+    if label.is_empty() {
+        return "External"
+    }
+    let first = std.text.upper(label[0..1])
+    let rest = if label.len() > 1 { label[1..label.len()].clone() } else { "" }
+    "${first}${rest}"
+}
+
+pub fn classify_benchmark_anomaly(b: SongBenchmark) -> str {
+    let flags: Vec<str> = []
+    let abs_drift = if b.drift_ms < 0 { 0 - b.drift_ms } else { b.drift_ms }
+    if b.actual_wall_ms >= DRIFT_MIN_SAMPLE_MS && b.played_spotify_ms >= DRIFT_MIN_SAMPLE_MS && abs_drift >= DRIFT_THRESHOLD_MS {
+        flags.push("speed_drift")
+    }
+    if b.underruns > 0 {
+        flags.push("underruns")
+    }
+    if b.frames_dropped > 0 {
+        flags.push("dropped")
+    }
+    if b.max_read_gap_ms >= READ_GAP_THRESHOLD_MS {
+        flags.push("read_gap")
+    }
+    if b.frames_sent > SEND_BURST_MIN_FRAMES && b.min_send_gap_ms > 0 && b.min_send_gap_ms < SEND_BURST_MIN_GAP_MS {
+        flags.push("send_burst")
+    }
+    if b.max_send_gap_ms >= SEND_STALL_MAX_GAP_MS {
+        flags.push("send_stall")
+    }
+    if b.actual_wall_ms >= DRIFT_MIN_SAMPLE_MS && b.pause_count == 0 && b.frames_encoded > 0 && (b.actual_wall_ms - b.frames_encoded * 20) >= AUDIO_GAP_THRESHOLD_MS {
+        flags.push("audio_gap")
+    }
+    if b.peak_cpu_pct >= CPU_SPIKE_THRESHOLD_PCT {
+        flags.push("cpu_spike")
+    }
+    if b.cpu_throttled_ms > 0 {
+        flags.push("cpu_throttled")
+    }
+    std.text.join(flags, ",")
+}
+
+test "classify benchmark anomaly audio gap" {
+    let hypno = SongBenchmark {
+        id: 0, guild_id: "", track_uri: "", track_name: "", artists: "",
+        expected_duration_ms: 0, played_spotify_ms: 187843, actual_wall_ms: 187910, drift_ms: 0, speed_ratio: 0.0,
+        frames_encoded: 9307, frames_sent: 9322, frames_dropped: 0, underruns: 0, underrun_skips: 0,
+        max_read_gap_ms: 25, min_send_gap_ms: 18, max_send_gap_ms: 21, min_queue_depth: 0, max_queue_depth: 0,
+        avg_cpu_pct: 0.0, peak_cpu_pct: 29.4, cpu_throttled_ms: 0, pause_count: 0, seek_count: 0,
+        end_reason: "", anomaly: "", started_at_ns: 0, ended_at_ns: 0,
+    }
+    assert classify_benchmark_anomaly(hypno) == "audio_gap"
+    let normal = SongBenchmark {
+        id: 0, guild_id: "", track_uri: "", track_name: "", artists: "",
+        expected_duration_ms: 0, played_spotify_ms: 187843, actual_wall_ms: 187910, drift_ms: 0, speed_ratio: 0.0,
+        frames_encoded: 9385, frames_sent: 9322, frames_dropped: 0, underruns: 0, underrun_skips: 0,
+        max_read_gap_ms: 25, min_send_gap_ms: 18, max_send_gap_ms: 21, min_queue_depth: 0, max_queue_depth: 0,
+        avg_cpu_pct: 0.0, peak_cpu_pct: 29.4, cpu_throttled_ms: 0, pause_count: 0, seek_count: 0,
+        end_reason: "", anomaly: "", started_at_ns: 0, ended_at_ns: 0,
+    }
+    assert classify_benchmark_anomaly(normal) == ""
+    let paused = SongBenchmark {
+        id: 0, guild_id: "", track_uri: "", track_name: "", artists: "",
+        expected_duration_ms: 0, played_spotify_ms: 187843, actual_wall_ms: 187910, drift_ms: 0, speed_ratio: 0.0,
+        frames_encoded: 9307, frames_sent: 9322, frames_dropped: 0, underruns: 0, underrun_skips: 0,
+        max_read_gap_ms: 25, min_send_gap_ms: 18, max_send_gap_ms: 21, min_queue_depth: 0, max_queue_depth: 0,
+        avg_cpu_pct: 0.0, peak_cpu_pct: 29.4, cpu_throttled_ms: 0, pause_count: 1, seek_count: 0,
+        end_reason: "", anomaly: "", started_at_ns: 0, ended_at_ns: 0,
+    }
+    assert classify_benchmark_anomaly(paused) == ""
+}
+
+test "seek transition and safe delta" {
+    assert is_seek_transition(100, -600)
+    assert is_seek_transition(100, 6000)
+    assert !is_seek_transition(100, 120)
+    assert safe_delta_u64(10, 3) == 7
+    assert safe_delta_u64(3, 10) == 0
+    let item = QueueItem { id: 0, guild_id: "", source: "soundcloud", url: "", title: "T", artist: "", duration_ms: 0, thumbnail_url: "", requested_by: "", created_at_ns: 0 }
+    assert external_benchmark_artist(item) == "SoundCloud"
+}
