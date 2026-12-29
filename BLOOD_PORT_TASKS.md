@@ -91,6 +91,8 @@ yet — they are listed last as blocked decisions, not silently dropped.
       `blood/restore_pure.blood`, `blood/benchmark_progress.blood`
 - [x] Queue-state, benchmark-finish, audio, and history-record helpers — `blood/queue_state.blood`,
       `blood/benchmark_finish.blood`, `blood/audio_pure.blood`, `blood/history_record.blood`
+- [x] Join decision and status field helpers — `blood/join_decision.blood`,
+      `blood/status_fields.blood`
 
 ## Remaining
 
