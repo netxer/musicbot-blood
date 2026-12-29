@@ -227,19 +227,8 @@ pub fn first_non_empty_raw(values: Vec<str>) -> str {
 }
 
 priv fn go_quote(s: str) -> str {
-    let out = "\""
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == 34 {
-            out.push("\\\"")
-        } else if b == 92 {
-            out.push("\\\\")
-        } else {
-            out.push(s[i..i + 1])
-        }
-    }
-    out.push("\"")
-    out
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"${escaped}\""
 }
 
 test "invite url matches Go permissions" {
@@ -291,6 +280,8 @@ test "history embed text" {
     ]
     let embed = format_history_embed(items, "daft")
     assert embed.title == "Recently Played — \"daft\""
+    let unicode = format_history_embed(items, "café")
+    assert unicode.title == "Recently Played — \"café\""
     assert embed.description.contains("**[Song \\[Live\\]](https://open.spotify.com/track/abc)**")
     assert embed.description.contains("Artist")
     assert embed.description.contains("1:30")
