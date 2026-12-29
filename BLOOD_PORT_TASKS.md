@@ -93,6 +93,7 @@ yet — they are listed last as blocked decisions, not silently dropped.
       `blood/benchmark_finish.blood`, `blood/audio_pure.blood`, `blood/history_record.blood`
 - [x] Join decision and status field helpers — `blood/join_decision.blood`,
       `blood/status_fields.blood`
+- [x] Session, control, and link reply helpers — `blood/session_replies.blood`
 
 ## Remaining
 
