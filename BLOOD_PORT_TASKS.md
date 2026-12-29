@@ -56,6 +56,8 @@ yet — they are listed last as blocked decisions, not silently dropped.
       (queue/seek/pause/play/search URLs, play payloads, status mapping)
 - [x] Spotify oauth.json codec — `blood/spotify_token_store.blood`
       (pretty JSON, RFC3339 expiry, Go zero-time, link-status mapping)
+- [x] Spotify metadata helpers — `blood/spotify_meta.blood`
+      (track/episode/oEmbed/search URLs and JSON parsers)
 
 ## Remaining
 
