@@ -82,6 +82,7 @@ yet — they are listed last as blocked decisions, not silently dropped.
       `blood/bot_pure.blood`
 - [x] /benchmarks description formatting — `blood/bot_pure.blood`
 - [x] Slash-command reply helpers — `blood/bot_pure.blood`
+- [x] Queue coordinator playback reply helpers — `blood/bot_pure.blood`
 
 ## Remaining
 
