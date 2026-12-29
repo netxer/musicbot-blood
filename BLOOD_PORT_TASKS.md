@@ -58,6 +58,8 @@ yet — they are listed last as blocked decisions, not silently dropped.
       (pretty JSON, RFC3339 expiry, Go zero-time, link-status mapping)
 - [x] Spotify metadata helpers — `blood/spotify_meta.blood`
       (track/episode/oEmbed/search URLs and JSON parsers)
+- [x] yt-dlp metadata parsers — `blood/ytdlp_meta.blood`
+      (track/playlist JSON, thumbnails, source detection, host-checked URLs)
 
 ## Remaining
 
