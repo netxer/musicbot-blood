@@ -156,7 +156,7 @@ pub fn escape_sql_like(s: str) -> str {
     s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 }
 
-fn blank_last_playback() -> LastPlayback {
+priv fn blank_last_playback() -> LastPlayback {
     LastPlayback {
         guild_id: "g", owner_user_id: "u", volume: 50, audio_only: false,
         context_uri: "", track_uri: "", track_title: "", track_artist: "",

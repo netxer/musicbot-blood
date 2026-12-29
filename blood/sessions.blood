@@ -9,6 +9,7 @@ namespace musicbot
 // callers serialize access). Go `snowflake.ID` is `u64`. Go's
 // `(guildSession, bool)` returns map to `Option<GuildSession>`.
 
+@derive(Copy)
 pub struct GuildSession {
     pub guild_id: u64
     pub channel_id: u64
