@@ -164,6 +164,9 @@ pub fn build_yt_dlp_stream_args(cookies_path: str, cookies_exists: bool, track_u
 
 /// Compute total playback position in milliseconds from an initial seek
 /// offset and the number of streamed 48 kHz stereo float32le PCM bytes.
+/// Unlike Go's wrapping int64 arithmetic, Blood traps on overflow
+/// instead of silently wrapping; that needs >9.2e15 streamed bytes
+/// (~760 years of audio), so in practice this never fires.
 pub fn calc_position_ms(start_pos_ms: i64, bytes_total: i64) -> i64 {
     let start = if start_pos_ms < 0 { 0 } else { start_pos_ms }
     if bytes_total <= 0 {

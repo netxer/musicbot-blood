@@ -61,7 +61,7 @@ pub fn classify_input(raw: str) -> ClassifyResult fails { ClassifyError } {
     if parse_url_parts(cleaned) is .Some(parts) {
         let scheme = std.text.ascii_lower_str(parts.scheme)
         if scheme != "http" && scheme != "https" {
-            fail .UnsupportedScheme { scheme: parts.scheme }
+            fail .UnsupportedScheme { scheme }
         }
         let host = std.text.ascii_lower_str(parts.host)
         if is_spotify_host(host) {
@@ -231,16 +231,21 @@ priv fn trim_angle_brackets(s: str) -> str {
     s.clone()
 }
 
-// A URL counts only in `scheme://host` form: scheme and host must be
-// non-empty. Path and query are kept raw (undecoded), as Go's
-// `url.Parse` keeps `u.Path` decoded only for the pieces callers
-// inspect here; IDs are charset-checked, so decoding them would
-// only matter for percent-encoded forms, which callers reject or
-// decode via `query_param` instead.
+// A URL counts only in `scheme://host` form with a valid scheme
+// (letter, then letters/digits/`+`/`-`/`.`) and a valid authority,
+// matching `net/url` parse failures: invalid schemes, ports, or
+// host characters make this return `.None`, so callers fall back to
+// search / false / `.None` just like Go's `url.Parse` error paths.
+// The authority may be non-empty while the hostname is empty
+// (e.g. `:8080`, `[]`); that parses with host "" and callers
+// report it, as Go does. The path is percent-decoded like Go's
+// `u.Path` (invalid escapes make the parse fail); query values are
+// decoded by `query_param`, lossily for invalid UTF-8, which a
+// Blood `str` cannot hold raw the way Go's string can.
 priv fn parse_url_parts(raw: str) -> Option<UrlParts> {
     let .Some(sep) = find_substr(raw, "://") else { return .None }
     let scheme = raw[0..sep].clone()
-    if scheme.is_empty() {
+    if !is_valid_scheme(scheme) {
         return .None
     }
     let rest_start = sep + 3
@@ -249,15 +254,13 @@ priv fn parse_url_parts(raw: str) -> Option<UrlParts> {
     if authority.is_empty() {
         return .None
     }
-    let host = hostname_of(authority)
-    if host.is_empty() {
-        return .None
-    }
+    let .Some(host) = hostname_of(authority) else { return .None }
     let path = ""
     let query = ""
     if authority_end < raw.len() && raw.byte(authority_end) == 47 {
         let pq_end = first_query_or_frag_index(raw, authority_end) ?? raw.len()
-        path = raw[authority_end..pq_end].clone()
+        let .Some(decoded) = percent_decode_path(raw[authority_end..pq_end]) else { return .None }
+        path = decoded
         if pq_end < raw.len() && raw.byte(pq_end) == 63 {
             let q_end = first_query_or_frag_index(raw, pq_end + 1) ?? raw.len()
             query = raw[pq_end + 1..q_end].clone()
@@ -269,7 +272,41 @@ priv fn parse_url_parts(raw: str) -> Option<UrlParts> {
     .Some(UrlParts { scheme, host, path, query })
 }
 
-priv fn hostname_of(authority: str) -> str {
+priv fn is_valid_scheme(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let first = s.byte(0)
+    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122)) {
+        return false
+    }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_port(p: str) -> bool {
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_host_char(b: u8) -> bool {
+    if b <= 32 || b == 37 || b == 92 || b == 60 || b == 62 || b == 34 || b == 123 || b == 125 || b == 124 || b == 94 || b == 96 || b == 91 || b == 93 {
+        return false
+    }
+    true
+}
+
+priv fn hostname_of(authority: str) -> Option<str> {
     let start: u64 = 0
     let i: u64 = 0
     while i < authority.len() {
@@ -280,13 +317,71 @@ priv fn hostname_of(authority: str) -> str {
     }
     let host_part = authority[start..authority.len()]
     if host_part.starts_with("[") {
-        let .Some(end) = find_substr(host_part, "]") else { return host_part.clone() }
-        return host_part[1..end].clone()
+        let .Some(end) = find_substr(host_part, "]") else { return .None }
+        let inside = host_part[1..end]
+        if inside.is_empty() {
+            return .Some("")
+        }
+        for j in 0..inside.len() {
+            let b = inside.byte(j)
+            let hex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+            if !hex && b != 58 && b != 46 {
+                return .None
+            }
+        }
+        let rest = host_part[end + 1..host_part.len()]
+        if rest.is_empty() {
+            return .Some(inside.clone())
+        }
+        if rest.starts_with(":") && is_valid_port(rest[1..rest.len()]) {
+            return .Some(inside.clone())
+        }
+        return .None
     }
     if find_substr(host_part, ":") is .Some(colon) {
-        return host_part[0..colon].clone()
+        if !is_valid_port(host_part[colon + 1..host_part.len()]) {
+            return .None
+        }
+        let host = host_part[0..colon]
+        for j in 0..host.len() {
+            if !is_valid_host_char(host.byte(j)) {
+                return .None
+            }
+        }
+        return .Some(host.clone())
     }
-    host_part.clone()
+    for j in 0..host_part.len() {
+        if !is_valid_host_char(host_part.byte(j)) {
+            return .None
+        }
+    }
+    .Some(host_part.clone())
+}
+
+/// Percent-decode a path, like Go's `u.Path`. `+` stays literal.
+/// An invalid `%` escape fails the parse (`.None`).
+priv fn percent_decode_path(s: str) -> Option<str> {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37 {
+            if i + 2 >= s.len() {
+                return .None
+            }
+            let hi = hex_value(s.byte(i + 1))
+            let lo = hex_value(s.byte(i + 2))
+            if hi is .None || lo is .None {
+                return .None
+            }
+            bytes.push(((hi ?? 0) * 16 + (lo ?? 0)).to_u8())
+            i += 3
+        } else {
+            bytes.push(b)
+            i += 1
+        }
+    }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
 }
 
 priv fn find_substr(s: str, needle: str) -> Option<u64> {
@@ -354,7 +449,31 @@ priv fn trim_trailing_slashes(s: str) -> str {
     s[0..end]
 }
 
+/// Like Go's `u.Query()`: a `;` anywhere, or any malformed `%`
+/// escape, discards the whole query instead of just that pair.
+priv fn query_is_valid(query: str) -> bool {
+    let i: u64 = 0
+    while i < query.len() {
+        let b = query.byte(i)
+        if b == 59 {
+            return false
+        }
+        if b == 37 {
+            if i + 2 >= query.len() || hex_value(query.byte(i + 1)) is .None || hex_value(query.byte(i + 2)) is .None {
+                return false
+            }
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
 priv fn query_param(query: str, key: str) -> str {
+    if !query_is_valid(query) {
+        return ""
+    }
     for pair in query.split("&") {
         if pair.is_empty() {
             continue
@@ -462,17 +581,17 @@ test "classify known links" {
     let r = classify_input("<https://spotify.link/abc123>")?
     assert r.source == .Spotify && r.normalized == "https://spotify.link/abc123" && !r.is_search
     let r = classify_input("https://www.youtube.com/watch?v=dQw4w9WgXcQ")?
-    assert r.source == .YouTube && !r.is_search
+    assert r.source == .YouTube && r.normalized == "https://www.youtube.com/watch?v=dQw4w9WgXcQ" && !r.is_search
     let r = classify_input("https://youtu.be/dQw4w9WgXcQ")?
-    assert r.source == .YouTube && !r.is_search
+    assert r.source == .YouTube && r.normalized == "https://youtu.be/dQw4w9WgXcQ" && !r.is_search
     let r = classify_input("https://music.youtube.com/watch?v=dQw4w9WgXcQ")?
-    assert r.source == .YouTube && !r.is_search
+    assert r.source == .YouTube && r.normalized == "https://music.youtube.com/watch?v=dQw4w9WgXcQ" && !r.is_search
     let r = classify_input("https://soundcloud.com/artist/track-name")?
-    assert r.source == .SoundCloud && !r.is_search
+    assert r.source == .SoundCloud && r.normalized == "https://soundcloud.com/artist/track-name" && !r.is_search
     let r = classify_input("https://on.soundcloud.com/xyz999")?
-    assert r.source == .SoundCloud && !r.is_search
+    assert r.source == .SoundCloud && r.normalized == "https://on.soundcloud.com/xyz999" && !r.is_search
     let r = classify_input("https://WWW.YOUTUBE.COM/watch?v=dQw4w9WgXcQ")?
-    assert r.source == .YouTube && !r.is_search
+    assert r.source == .YouTube && r.normalized == "https://WWW.YOUTUBE.COM/watch?v=dQw4w9WgXcQ" && !r.is_search
 }
 
 test "classify plain text as search" {
@@ -546,6 +665,38 @@ test "extract youtube playlist ids" {
     assert extract_youtube_playlist_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == .None
     assert extract_youtube_playlist_id("https://soundcloud.com/djtest/sets/late-night-mix") == .None
     assert extract_youtube_playlist_id("   ") == .None
+}
+
+test "audit regressions: decoded paths, invalid ports, malformed queries" {
+    // Percent-encoded path segments decode like Go's u.Path.
+    assert extract_youtube_video_id("https://youtu.be/%64Qw4w9WgXcQ") == .Some("dQw4w9WgXcQ")
+    assert extract_youtube_video_id("https://www.youtube.com/%73horts/abcDEF12345") == .Some("abcDEF12345")
+    assert extract_youtube_video_id("https://www.youtube.com/shorts/%61bcDEF12345") == .Some("abcDEF12345")
+    assert is_playlist_url("https://www.youtube.com/%70laylist?list=PL123")
+    assert is_playlist_url("https://soundcloud.com/dj/%73ets/foo")
+    assert !is_playlist_url("https://soundcloud.com/dj/sets/%2F")
+    assert extract_youtube_video_id("https://youtu.be/%zzQw4w9WgXcQ") == .None
+    // Invalid ports fail the parse, like net/url.
+    assert classify_input("https://youtube.com:abc/watch?v=dQw4w9WgXcQ")?.source == .Search
+    assert !is_playlist_url("https://youtube.com:abc/playlist?list=PL1")
+    assert extract_youtube_video_id("https://youtube.com:abc/watch?v=dQw4w9WgXcQ") == .None
+    assert !is_youtube_url("https://youtube.com:abc/watch?v=dQw4w9WgXcQ")
+    assert classify_input("https://youtube.com:8080/watch")?.source == .YouTube
+    // Malformed queries discard the whole query, like u.Query().
+    assert !is_playlist_url("https://www.youtube.com/playlist?list=PL123;foo=bar")
+    assert extract_youtube_playlist_id("https://www.youtube.com/playlist?list=PL1;x=2") == .None
+    assert !is_playlist_url("https://www.youtube.com/playlist?list=%zz")
+    // Invalid schemes are not URLs (search), and scheme errors are lowercased.
+    assert classify_input("1http://youtube.com")?.source == .Search
+    assert classify_input("ht tp://youtube.com")?.source == .Search
+    let bad_scheme = try { classify_input("FTP://www.youtube.com/watch")?; false }
+        catch { ClassifyError.Empty => false, ClassifyError.UnsupportedScheme { scheme } => scheme == "ftp", ClassifyError.UnsupportedHost { .. } => false }
+    assert bad_scheme
+    // Non-empty authority with empty hostname reports the empty host.
+    let empty_host = try { classify_input("https://:8080/watch")?; false }
+        catch { ClassifyError.Empty => false, ClassifyError.UnsupportedScheme { .. } => false, ClassifyError.UnsupportedHost { host } => host.is_empty() }
+    assert empty_host
+    assert classify_input("https://you%74ube.com/watch")?.source == .Search
 }
 
 test "canonical youtube url" {
