@@ -89,6 +89,8 @@ yet — they are listed last as blocked decisions, not silently dropped.
 - [x] Session, pipeline, WebSDK, restore, and benchmark helpers — `blood/session_pure.blood`,
       `blood/control_buttons.blood`, `blood/pipeline_pure.blood`, `blood/websdk_pure.blood`,
       `blood/restore_pure.blood`, `blood/benchmark_progress.blood`
+- [x] Queue-state, benchmark-finish, audio, and history-record helpers — `blood/queue_state.blood`,
+      `blood/benchmark_finish.blood`, `blood/audio_pure.blood`, `blood/history_record.blood`
 
 ## Remaining
 
