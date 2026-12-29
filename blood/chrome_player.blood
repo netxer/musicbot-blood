@@ -153,8 +153,16 @@ pub fn decode_ws_inbound(raw: str) -> WsInboundMsg fails { std.json.Bad } {
     std.json.decode<WsInboundMsg>(raw)?
 }
 
+/// Encode player-page config for embedding in `<script>const cfg = ...`.
+/// Matches Go `html/template` JS context: `<`, `>`, `&`, U+2028, and U+2029
+/// become `\uXXXX` so a `deviceName` cannot close the script tag.
 pub fn encode_player_page_config(cfg: PlayerPageConfig) -> str {
-    std.json.encode(cfg)
+    let raw = std.json.encode(cfg)
+    raw.replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace(std.text.from_scalar(8232), "\\u2028")
+        .replace(std.text.from_scalar(8233), "\\u2029")
 }
 
 /// Fatal SDK error kinds from `handleWSMessage`. Other kinds stay non-fatal.
@@ -227,6 +235,25 @@ test "player page config encodes camelCase" {
     assert raw.contains("sessionToken")
     assert raw.contains("deviceName")
     assert raw.contains("initialVolume")
+}
+
+test "player page config escapes script-closing text" {
+    let raw = encode_player_page_config(PlayerPageConfig {
+        session_token: "a&b",
+        device_name: "</script><script>alert(1)</script>",
+        initial_volume: 0.8,
+    })
+    assert !raw.contains("</script>")
+    assert !raw.contains("<script>")
+    assert raw.contains("\\u003c/script\\u003e")
+    assert raw.contains("a\\u0026b")
+    let line_sep = encode_player_page_config(PlayerPageConfig {
+        session_token: "tok",
+        device_name: "a${std.text.from_scalar(8232)}b${std.text.from_scalar(8233)}c",
+        initial_volume: 0.8,
+    })
+    assert line_sep.contains("\\u2028")
+    assert line_sep.contains("\\u2029")
 }
 
 test "fatal sdk error kinds" {
