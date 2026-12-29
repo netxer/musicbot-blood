@@ -1,0 +1,255 @@
+namespace musicbot
+
+// Pure helpers from `internal/spotify/oauth.go`: token form bodies,
+// Basic auth, token/profile JSON, and error mapping. Live HTTP,
+// TokenProvider cache, and file persistence stay out of scope.
+//
+// Probe: derived JSON decode accepts omitted fields when they have
+// defaults; `std.enc.base64_str(..., .Standard)` matches Go
+// `base64.StdEncoding` (`cid:csec` -> `Y2lkOmNzZWM=`).
+
+@derive(std.Json)
+pub struct OauthTokenResponse {
+    pub access_token: str = ""
+    pub token_type: str = ""
+    pub scope: str = ""
+    pub expires_in: i64 = 0
+    pub refresh_token: str = ""
+    pub error: str = ""
+    pub error_description: str = ""
+}
+
+@derive(std.Json)
+pub struct SpotifyProfile {
+    pub id: str = ""
+    pub display_name: str = ""
+}
+
+@derive(Show)
+pub enum SpotifyOAuthError {
+    AuthExpired { desc: str }
+    TokenOAuth { error: str, desc: str, status: i64 }
+    TokenHTTP { status: i64 }
+    MissingAccessToken
+    MissingRefreshToken
+    ProfileUnauthorized
+    ProfileHTTP { status: i64, body: str }
+    ProfileParse
+}
+
+pub fn oauth_code_form(code: str, redirect_uri: str) -> str {
+    let out = "code="
+    out.push(query_escape(code))
+    out.push("&grant_type=authorization_code&redirect_uri=")
+    out.push(query_escape(redirect_uri))
+    out
+}
+
+pub fn oauth_refresh_form(refresh_token: str) -> str {
+    let out = "grant_type=refresh_token&refresh_token="
+    out.push(query_escape(refresh_token))
+    out
+}
+
+pub fn oauth_basic_auth(client_id: str, client_secret: str) -> str {
+    let raw = "$client_id:$client_secret"
+    let bytes = std.bytes.of_str(raw)
+    let out = "Basic "
+    out.push(std.enc.base64_str(bytes.view_of(), .Standard))
+    out
+}
+
+/// Go ignores token JSON unmarshal errors and treats the payload as empty.
+priv fn parse_oauth_token_or_empty(body: str) -> OauthTokenResponse {
+    try { std.json.decode<OauthTokenResponse>(body)? } catch {
+        std.json.Bad { .. } => OauthTokenResponse {},
+    }
+}
+
+pub fn parse_oauth_token_http(status: i64, body: str) -> OauthTokenResponse fails { SpotifyOAuthError } {
+    let parsed = parse_oauth_token_or_empty(body)
+    if status != 200 {
+        if parsed.error == "invalid_grant" {
+            let desc = if parsed.error_description.is_empty() {
+                "refresh token expired or revoked"
+            } else {
+                parsed.error_description.clone()
+            }
+            fail .AuthExpired { desc }
+        }
+        if !parsed.error.is_empty() {
+            fail .TokenOAuth { error: parsed.error.clone(), desc: parsed.error_description.clone(), status }
+        }
+        fail .TokenHTTP { status }
+    }
+    if parsed.access_token.is_empty() {
+        fail .MissingAccessToken
+    }
+    parsed
+}
+
+pub fn parse_spotify_profile_http(status: i64, body: str) -> SpotifyProfile fails { SpotifyOAuthError } {
+    if status == 401 {
+        fail .ProfileUnauthorized
+    }
+    if status != 200 {
+        fail .ProfileHTTP { status, body: trim_unicode(body) }
+    }
+    try { std.json.decode<SpotifyProfile>(body)? } catch {
+        std.json.Bad { .. } => fail .ProfileParse,
+    }
+}
+
+pub fn profile_display_name(profile: SpotifyProfile) -> str {
+    let name = trim_unicode(profile.display_name)
+    if name.is_empty() { profile.id.clone() } else { name }
+}
+
+pub fn tokens_from_code_exchange(tok: OauthTokenResponse, profile: SpotifyProfile, now_ns: i64) -> UserTokens fails { SpotifyOAuthError } {
+    if tok.refresh_token.is_empty() {
+        fail .MissingRefreshToken
+    }
+    UserTokens {
+        access_token: tok.access_token.clone(),
+        refresh_token: tok.refresh_token.clone(),
+        expires_at_ns: now_ns + token_expiry_offset_ns(tok.expires_in),
+        spotify_user_id: profile.id.clone(),
+        display_name: profile_display_name(profile),
+    }
+}
+
+pub fn tokens_from_refresh(tok: OauthTokenResponse, current: UserTokens, now_ns: i64) -> UserTokens {
+    let next_refresh = if tok.refresh_token.is_empty() {
+        current.refresh_token.clone()
+    } else {
+        tok.refresh_token.clone()
+    }
+    UserTokens {
+        access_token: tok.access_token.clone(),
+        refresh_token: next_refresh,
+        expires_at_ns: now_ns + token_expiry_offset_ns(tok.expires_in),
+        spotify_user_id: current.spotify_user_id.clone(),
+        display_name: current.display_name.clone(),
+    }
+}
+
+pub fn refresh_requires_token(current: Option<UserTokens>) -> UserTokens fails { SpotifyError } {
+    let .Some(tok) = current else { fail .AuthExpired }
+    if tok.refresh_token.is_empty() {
+        fail .AuthExpired
+    }
+    tok.clone()
+}
+
+test "oauth form bodies use sorted escaped keys" {
+    assert oauth_code_form("auth-code", "http://127.0.0.1:8080/callback") == "code=auth-code&grant_type=authorization_code&redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcallback"
+    assert oauth_code_form("a b", "http://x/cb") == "code=a+b&grant_type=authorization_code&redirect_uri=http%3A%2F%2Fx%2Fcb"
+    assert oauth_refresh_form("refresh-1") == "grant_type=refresh_token&refresh_token=refresh-1"
+}
+
+test "oauth basic auth matches Go StdEncoding" {
+    assert oauth_basic_auth("cid", "csec") == "Basic Y2lkOmNzZWM="
+}
+
+test "token http parse success omitted fields and errors" {
+    let tok = parse_oauth_token_http(200, "{\"access_token\":\"access-1\",\"refresh_token\":\"refresh-1\",\"expires_in\":3600}")?
+    assert tok.access_token == "access-1" && tok.refresh_token == "refresh-1" && tok.expires_in == 3600
+    let omitted = parse_oauth_token_http(200, "{\"access_token\":\"access-2\"}")?
+    assert omitted.refresh_token == "" && omitted.expires_in == 0
+    let grant = try { parse_oauth_token_http(400, "{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token revoked\"}")?; false } catch {
+        SpotifyOAuthError.AuthExpired { desc } => desc == "Refresh token revoked",
+        SpotifyOAuthError.TokenOAuth { .. } => false,
+        SpotifyOAuthError.TokenHTTP { .. } => false,
+        SpotifyOAuthError.MissingAccessToken => false,
+        SpotifyOAuthError.MissingRefreshToken => false,
+        SpotifyOAuthError.ProfileUnauthorized => false,
+        SpotifyOAuthError.ProfileHTTP { .. } => false,
+        SpotifyOAuthError.ProfileParse => false,
+    }
+    assert grant
+    let grant_default = try { parse_oauth_token_http(400, "{\"error\":\"invalid_grant\"}")?; false } catch {
+        SpotifyOAuthError.AuthExpired { desc } => desc == "refresh token expired or revoked",
+        SpotifyOAuthError.TokenOAuth { .. } => false,
+        SpotifyOAuthError.TokenHTTP { .. } => false,
+        SpotifyOAuthError.MissingAccessToken => false,
+        SpotifyOAuthError.MissingRefreshToken => false,
+        SpotifyOAuthError.ProfileUnauthorized => false,
+        SpotifyOAuthError.ProfileHTTP { .. } => false,
+        SpotifyOAuthError.ProfileParse => false,
+    }
+    assert grant_default
+    let missing = try { parse_oauth_token_http(200, "{}")?; false } catch {
+        SpotifyOAuthError.MissingAccessToken => true,
+        SpotifyOAuthError.AuthExpired { .. } => false,
+        SpotifyOAuthError.TokenOAuth { .. } => false,
+        SpotifyOAuthError.TokenHTTP { .. } => false,
+        SpotifyOAuthError.MissingRefreshToken => false,
+        SpotifyOAuthError.ProfileUnauthorized => false,
+        SpotifyOAuthError.ProfileHTTP { .. } => false,
+        SpotifyOAuthError.ProfileParse => false,
+    }
+    assert missing
+    let bad_json = try { parse_oauth_token_http(500, "not-json")?; false } catch {
+        SpotifyOAuthError.TokenHTTP { status } => status == 500,
+        SpotifyOAuthError.AuthExpired { .. } => false,
+        SpotifyOAuthError.TokenOAuth { .. } => false,
+        SpotifyOAuthError.MissingAccessToken => false,
+        SpotifyOAuthError.MissingRefreshToken => false,
+        SpotifyOAuthError.ProfileUnauthorized => false,
+        SpotifyOAuthError.ProfileHTTP { .. } => false,
+        SpotifyOAuthError.ProfileParse => false,
+    }
+    assert bad_json
+}
+
+test "profile parse and display name fallback" {
+    let profile = parse_spotify_profile_http(200, "{\"id\":\"sp-user-1\",\"display_name\":\"Alice\"}")?
+    assert profile.id == "sp-user-1" && profile_display_name(profile) == "Alice"
+    let blank = parse_spotify_profile_http(200, "{\"id\":\"sp-user-1\",\"display_name\":\"  \"}")?
+    assert profile_display_name(blank) == "sp-user-1"
+    let unauth = try { parse_spotify_profile_http(401, "")?; false } catch {
+        SpotifyOAuthError.ProfileUnauthorized => true,
+        SpotifyOAuthError.AuthExpired { .. } => false,
+        SpotifyOAuthError.TokenOAuth { .. } => false,
+        SpotifyOAuthError.TokenHTTP { .. } => false,
+        SpotifyOAuthError.MissingAccessToken => false,
+        SpotifyOAuthError.MissingRefreshToken => false,
+        SpotifyOAuthError.ProfileHTTP { .. } => false,
+        SpotifyOAuthError.ProfileParse => false,
+    }
+    assert unauth
+}
+
+test "code exchange and refresh token assembly" {
+    let tok = OauthTokenResponse { access_token: "access-1", refresh_token: "refresh-1", expires_in: 3600 }
+    let profile = SpotifyProfile { id: "sp-user-1", display_name: "Alice" }
+    let user = tokens_from_code_exchange(tok, profile, 0)?
+    assert user.access_token == "access-1" && user.refresh_token == "refresh-1"
+    assert user.spotify_user_id == "sp-user-1" && user.display_name == "Alice"
+    assert user.expires_at_ns == 3600000000000
+    let no_refresh = try { tokens_from_code_exchange(OauthTokenResponse { access_token: "a" }, profile, 0)?; false } catch {
+        SpotifyOAuthError.MissingRefreshToken => true,
+        SpotifyOAuthError.AuthExpired { .. } => false,
+        SpotifyOAuthError.TokenOAuth { .. } => false,
+        SpotifyOAuthError.TokenHTTP { .. } => false,
+        SpotifyOAuthError.MissingAccessToken => false,
+        SpotifyOAuthError.ProfileUnauthorized => false,
+        SpotifyOAuthError.ProfileHTTP { .. } => false,
+        SpotifyOAuthError.ProfileParse => false,
+    }
+    assert no_refresh
+    let refreshed = tokens_from_refresh(OauthTokenResponse { access_token: "access-2", expires_in: 3600 }, user, 0)
+    assert refreshed.access_token == "access-2" && refreshed.refresh_token == "refresh-1"
+    assert refreshed.display_name == "Alice"
+    let rotated = tokens_from_refresh(OauthTokenResponse { access_token: "access-3", refresh_token: "refresh-2", expires_in: 10 }, refreshed, 0)
+    assert rotated.refresh_token == "refresh-2"
+    let missing_current = try { refresh_requires_token(.None)?; false } catch {
+        SpotifyError.AuthExpired => true,
+        SpotifyError.AlreadyLinked => false,
+        SpotifyError.NotLinked => false,
+        SpotifyError.PremiumRequired => false,
+        SpotifyError.NoMatch => false,
+        SpotifyError.InvalidUserId { .. } => false,
+    }
+    assert missing_current
+}
