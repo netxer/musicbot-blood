@@ -792,11 +792,7 @@ priv fn handle_join(cmd: bloodcord.SlashCommand<JoinOpts>, state: std.sync.Share
     // startup would otherwise sit idle until the next /que.
     let head = std.sync.Shared.with_mutex(state) { runtime => mem_queue(runtime, "${guild_id}").get_cloned(0) }
     if head is .Some(item) {
-        if queue_item_spotify_uri(item) is .Some(uri) {
-            let _ = playback_control(state, guild_id, "play", 0, uri)
-        } else if item.source == "soundcloud" {
-            let _ = start_external_media(state, guild_id, item)
-        }
+        let _ = start_queue_item(state, guild_id, mode.audio_only, item)
     }
     let device = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.spotify_device_name.clone() }
     edit_text(cmd.interaction, join_spotify_message("${channel_id}", "${user_id}", device))?
@@ -960,6 +956,23 @@ priv fn fetch_youtube_track(url: str) -> Option<ResolvedTrack> needs { http.Clie
     }
 }
 
+/// Match one fetched YouTube track to a Spotify item via cleaned
+/// metadata + Spotify search. Returns .None when the metadata is
+/// unusable, no account is linked, or no Spotify match exists.
+priv fn match_youtube_track_to_spotify(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, user_id: u64, track: ResolvedTrack) -> Option<QueueItem> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let cleaned = search_queries_for_track(track.title, track.artist, true)
+    if cleaned.0.is_empty() {
+        return .None
+    }
+    let (cfg, owner, _device) = session_owner_token(state, guild_id)
+    if owner == 0 {
+        return .None
+    }
+    let token = try { access_token_for_user(cfg, "${owner}")? } catch { err => return .None }
+    let result = try { player_search_track(token, cleaned.0, cleaned.1, track.duration_ms)? } catch { err => return .None }
+    .Some(queue_item_from_spotify("${guild_id}", result.uri.clone(), result.title.clone(), result.artists.clone(), result.duration_ms, result.thumbnail_url.clone(), "${user_id}"))
+}
+
 /// Resolve a YouTube `/que` input like Go's `resolveYouTubeTrackToNonYouTube`:
 /// clean the fetched metadata and resolve through Spotify search.
 /// Falls back to a queue-only YouTube item only when the metadata
@@ -968,17 +981,40 @@ priv fn fetch_youtube_track(url: str) -> Option<ResolvedTrack> needs { http.Clie
 priv fn resolve_youtube_que_item(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, user_id: u64, url: str) -> (Option<QueueItem>, str) needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let queue_only = QueueItem { id: 0, guild_id: "${guild_id}", source: "youtube", url: url.clone(), title: url.clone(), artist: "", duration_ms: 0, thumbnail_url: "", requested_by: "${user_id}", created_at_ns: 0 }
     let .Some(track) = fetch_youtube_track(url) else { return (.Some(queue_only), "") }
-    let cleaned = search_queries_for_track(track.title, track.artist, true)
-    if cleaned.0.is_empty() {
-        return (.Some(queue_only), "")
+    if match_youtube_track_to_spotify(state, guild_id, user_id, track) is .Some(item) {
+        return (.Some(item), "")
     }
-    let (cfg, owner, _device) = session_owner_token(state, guild_id)
-    if owner == 0 {
-        return (.Some(queue_only), "")
+    (.Some(queue_only), "")
+}
+
+/// Fetch a YouTube playlist page and parse its tracks (capped at
+/// DEFAULT_MAX_PLAYLIST_TRACKS), mirroring Go's `ResolvePlaylist`.
+/// Returns .None on fetch or parse failure.
+priv fn fetch_youtube_playlist(list_id: str) -> Option<Vec<ResolvedTrack>> needs { http.Client } {
+    let resp = try { http.Client.get("https://www.youtube.com/playlist?list=${query_escape(list_id)}", http.RequestOptions { max_response_bytes: .Some(8388608) })? } catch { err => return .None }
+    if resp.status.to_i64() < 200 || resp.status.to_i64() >= 400 {
+        return .None
     }
-    let token = try { access_token_for_user(cfg, "${owner}")? } catch { err => return (.Some(queue_only), "") }
-    let result = try { player_search_track(token, cleaned.0, cleaned.1, track.duration_ms)? } catch { err => return (.Some(queue_only), "") }
-    (.Some(queue_item_from_spotify("${guild_id}", result.uri.clone(), result.title.clone(), result.artists.clone(), result.duration_ms, result.thumbnail_url.clone(), "${user_id}")), "")
+    try { .Some(parse_youtube_playlist_html(client_body_text(resp), DEFAULT_MAX_PLAYLIST_TRACKS)?) } catch { err => .None }
+}
+
+/// Resolve a YouTube playlist `/que` input into per-track Spotify
+/// matches, preserving playlist order and skipping tracks with no
+/// match. Returns (items, skipped_count, truncated, err); items is
+/// empty when err is non-empty.
+priv fn resolve_youtube_playlist(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, user_id: u64, url: str) -> (Vec<QueueItem>, i64, bool, str) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let .Some(list_id) = extract_youtube_playlist_id(url) else { return ([], 0, false, "could not extract YouTube playlist id") }
+    let .Some(tracks) = fetch_youtube_playlist(list_id) else { return ([], 0, false, "could not fetch YouTube playlist") }
+    let results: Vec<Option<QueueItem>> = []
+    for track in tracks {
+        results.push(match_youtube_track_to_spotify(state, guild_id, user_id, track))
+    }
+    let (items, skipped) = collect_matched_playlist(results)
+    let truncated = playlist_truncated(true, tracks.len().to_i64())
+    if items.is_empty() {
+        return ([], skipped, truncated, "no Spotify matches for playlist tracks")
+    }
+    (items, skipped, truncated, "")
 }
 
 /// Build the QueueItem for a `/que` input. Spotify links must parse
@@ -1044,6 +1080,66 @@ priv fn start_external_media_at(state: std.sync.Shared<std.sync.Mutex<BotRuntime
     true
 }
 
+/// Start a queued item's playback (Spotify via the Web SDK, SoundCloud
+/// via the external pipeline). Returns whether playback started.
+priv fn start_queue_item(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, audio_only: bool, item: QueueItem) -> bool needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if !audio_only && queue_item_spotify_uri(item) is .Some(uri) {
+        return playback_control(state, guild_id, "play", 0, uri).is_empty()
+    }
+    if item.source == "soundcloud" {
+        return start_external_media(state, guild_id, item)
+    }
+    false
+}
+
+/// Assign runtime ids and insert resolved items into the in-memory
+/// queue, preserving order (prepended as a block for play_next,
+/// appended otherwise), and record one PersistOp per item. For
+/// play_next, ops are pushed in reverse order so the pump's
+/// front-enqueues land in playlist order. Returns the stored items
+/// (with ids), the new queue length, and the first item's 1-based
+/// position.
+priv fn enqueue_items(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, play_next: bool, items: Vec<QueueItem>) -> (Vec<QueueItem>, i64, i64) {
+    let (stored, count, first_pos): (Vec<QueueItem>, i64, i64) = std.sync.Shared.with_mutex(state) { mut runtime =>
+        let stored: Vec<QueueItem> = []
+        for item in items {
+            runtime.next_queue_id += 1
+            let with_id = QueueItem { id: runtime.next_queue_id, ..item.clone() }
+            stored.push(with_id)
+        }
+        if play_next {
+            let i: i64 = stored.len().to_i64() - 1
+            while i >= 0 {
+                if stored.get_cloned(i.to_u64()) is .Some(item) {
+                    runtime.pending_persists.push(.Enqueue { guild_id: "${guild_id}", item, play_next })
+                }
+                i -= 1
+            }
+            let next: Vec<QueueItem> = []
+            for item in stored {
+                next.push(item.clone())
+            }
+            for existing in mem_queue(runtime, "${guild_id}") {
+                next.push(existing.clone())
+            }
+            mem_set_queue(mut runtime, "${guild_id}", move next)
+            (stored, mem_queue(runtime, "${guild_id}").len().to_i64(), 1)
+        } else {
+            for item in stored {
+                runtime.pending_persists.push(.Enqueue { guild_id: "${guild_id}", item: item.clone(), play_next })
+            }
+            let q = mem_queue(runtime, "${guild_id}")
+            let first_pos = q.len().to_i64() + 1
+            for item in stored {
+                q.push(item.clone())
+            }
+            mem_set_queue(mut runtime, "${guild_id}", move q)
+            (stored, mem_queue(runtime, "${guild_id}").len().to_i64(), first_pos)
+        }
+    }
+    (stored, count, first_pos)
+}
+
 priv fn handle_que(cmd: bloodcord.SlashCommand<QueOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Clock, std.sys.Fs, http.Client, std.sys.Process} fails { bloodcord.ApiError } {
     let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
     let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
@@ -1063,45 +1159,29 @@ priv fn handle_que(cmd: bloodcord.SlashCommand<QueOpts>, state: std.sync.Shared<
         edit_text(cmd.interaction, SPOTIFY_AUDIO_ONLY_MSG)?
         return
     }
+    let play_next = cmd.options.play_next ?? false
+    if classified.source == .YouTube && is_playlist_url(classified.normalized.clone()) {
+        let (items, skipped, truncated, playlist_err) = resolve_youtube_playlist(state, guild_id, user_id, classified.normalized.clone())
+        if !playlist_err.is_empty() || items.is_empty() {
+            edit_text(cmd.interaction, "Could not queue playlist: ${playlist_err}")?
+            return
+        }
+        let (stored, count, first_pos) = enqueue_items(state, guild_id, play_next, items)
+        let .Some(first) = stored.get_cloned(0) else { return }
+        let started_now = if count == stored.len().to_i64() { start_queue_item(state, guild_id, sess.audio_only, first.clone()) } else { false }
+        let result = QueueAddResult { item: first, track_count: stored.len().to_i64(), skipped_count: skipped, is_playlist: true, truncated, matched_from_youtube: true, play_next, started_now, queue_position: first_pos }
+        edit_text(cmd.interaction, format_queue_add_message(.Some(result)))?
+        return
+    }
     let (resolved, resolve_err) = resolve_que_item(state, guild_id, user_id, classified)
     let .Some(item) = resolved else {
         edit_text(cmd.interaction, "Could not queue song: ${resolve_err}")?
         return
     }
-    let play_next = cmd.options.play_next ?? false
-    item.id = std.sync.Shared.with_mutex(state) { mut runtime =>
-        runtime.next_queue_id += 1
-        runtime.next_queue_id
-    }
-    let stored = item.clone()
-    let count = std.sync.Shared.with_mutex(state) { mut runtime =>
-        runtime.pending_persists.push(.Enqueue { guild_id: "${guild_id}", item: stored.clone(), play_next })
-        let q = mem_queue(runtime, "${guild_id}")
-        if play_next {
-            let next: Vec<QueueItem> = [stored.clone()]
-            for existing in q {
-                next.push(existing.clone())
-            }
-            mem_set_queue(mut runtime, "${guild_id}", move next)
-        } else {
-            let q2 = q.clone()
-            q2.push(stored.clone())
-            mem_set_queue(mut runtime, "${guild_id}", move q2)
-        }
-        mem_queue(runtime, "${guild_id}").len().to_i64()
-    }
-    let started_now = if count == 1 {
-        if !sess.audio_only && queue_item_spotify_uri(stored) is .Some(uri) {
-            playback_control(state, guild_id, "play", 0, uri).is_empty()
-        } else if stored.source == "soundcloud" {
-            start_external_media(state, guild_id, stored)
-        } else {
-            false
-        }
-    } else {
-        false
-    }
-    let result = QueueAddResult { item: stored, track_count: 1, skipped_count: 0, is_playlist: false, truncated: false, matched_from_youtube: item.source == "youtube", play_next, started_now, queue_position: count }
+    let (stored, count, first_pos) = enqueue_items(state, guild_id, play_next, [item.clone()])
+    let .Some(first) = stored.get_cloned(0) else { return }
+    let started_now = if count == 1 { start_queue_item(state, guild_id, sess.audio_only, first.clone()) } else { false }
+    let result = QueueAddResult { item: first, track_count: 1, skipped_count: 0, is_playlist: false, truncated: false, matched_from_youtube: item.source == "youtube", play_next, started_now, queue_position: first_pos }
     edit_text(cmd.interaction, format_queue_add_message(.Some(result)))?
 }
 
