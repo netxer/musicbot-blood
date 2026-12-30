@@ -45,10 +45,11 @@ pub struct MediaResult {
     pub position_ms: i64
     pub natural_eof: bool
     pub error_text: str
+    pub track_url: str
 }
 
 priv fn error_result(opts: MediaStartOptions, error_text: str) -> MediaResult {
-    MediaResult { bytes_total: 0, position_ms: calc_position_ms(opts.start_pos_ms, 0), natural_eof: false, error_text: error_text.clone() }
+    MediaResult { bytes_total: 0, position_ms: calc_position_ms(opts.start_pos_ms, 0), natural_eof: false, error_text: error_text.clone(), track_url: opts.track_url.clone() }
 }
 
 /// pacat playback arguments, matching Go's `StartWithOptions`.
@@ -136,21 +137,37 @@ priv fn take_bytes(mut buf: std.bytes.Bytes, n: u64) -> (Vec<u8>, std.bytes.Byte
     (out, rest)
 }
 
+/// Write `bytes` with `write_some`, never blocking: a consumer
+/// that stops draining returns 0 (or errors) and the caller aborts
+/// the pipeline instead of stalling the pump loop's mutex.
+priv fn write_bounded(mut child: std.sys.IoChild, bytes: [u8]) -> bool needs { std.sys.Process } {
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let n = try { child.write_some(bytes[offset..bytes.len()])? } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if n == 0 {
+            return false
+        }
+        offset += n
+    }
+    true
+}
+
 /// Scale one complete PCM chunk and write it to pacat. Returns the
 /// new byte total and whether the write failed.
-priv fn write_pcm_chunk(mut pacat: std.sys.IoChild, mut chunk: Vec<u8>, gain: f32, bytes_total: i64) -> (i64, bool) {
+priv fn write_pcm_chunk(mut pacat: std.sys.IoChild, mut chunk: Vec<u8>, gain: f32, bytes_total: i64) -> (i64, bool) needs { std.sys.Process } {
     scale_float32_pcm(mut chunk, gain)
-    try {
-        pacat.write_all(chunk.view_of())?
-    } catch {
-        std.sys.IoError { .. } => return (bytes_total, true),
+    if write_bounded(mut pacat, chunk.view_of()) {
+        (bytes_total + chunk.len().to_i64(), false)
+    } else {
+        (bytes_total, true)
     }
-    (bytes_total + chunk.len().to_i64(), false)
 }
 
 /// Flush the leftover partial chunk, trimmed to a stereo float32
 /// sample boundary (8 bytes), like Go's `aligned` handling.
-priv fn flush_remainder(mut pending: std.bytes.Bytes, mut pacat: std.sys.IoChild, gain: f32, bytes_total: i64) -> (i64, bool) {
+priv fn flush_remainder(mut pending: std.bytes.Bytes, mut pacat: std.sys.IoChild, gain: f32, bytes_total: i64) -> (i64, bool) needs { std.sys.Process } {
     let aligned = pending.len() - (pending.len() % 8)
     if aligned == 0 {
         return (bytes_total, false)
@@ -168,12 +185,16 @@ priv fn close_quiet(move child: std.sys.IoChild) -> () needs { std.sys.Process }
 
 priv fn finish_result(opts: MediaStartOptions, bytes_total: i64, error_text: str) -> MediaResult {
     if !error_text.is_empty() {
-        return MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, bytes_total), natural_eof: false, error_text: error_text.clone() }
+        return MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, bytes_total), natural_eof: false, error_text: error_text.clone(), track_url: opts.track_url.clone() }
     }
     if bytes_total == 0 {
-        return MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, 0), natural_eof: false, error_text: "stream produced no audio data" }
+        return MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, 0), natural_eof: false, error_text: "stream produced no audio data", track_url: opts.track_url.clone() }
     }
-    MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, bytes_total), natural_eof: true, error_text: "" }
+    MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, bytes_total), natural_eof: true, error_text: "", track_url: opts.track_url.clone() }
+}
+
+priv fn failed_result(total: i64, start_pos: i64, track_url: str, error_text: str) -> MediaResult {
+    MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: error_text.clone(), track_url: track_url.clone() }
 }
 
 pub struct MediaPipeline {
@@ -255,7 +276,7 @@ priv fn close_pipe(move pipe: MediaPipeline) -> () needs { std.sys.Process } {
 
 /// Drain complete 20 ms frames from `pipe.pending` into pacat.
 /// Returns an error string, or "" when the slice is clean.
-priv fn drain_pending(mut pipe: MediaPipeline) -> str {
+priv fn drain_pending(mut pipe: MediaPipeline) -> str needs { std.sys.Process } {
     while pipe.pending.len() >= PCM_FRAME_BYTES_48K_FLOAT32 {
         let (chunk, rest) = take_bytes(mut pipe.pending, PCM_FRAME_BYTES_48K_FLOAT32)
         pipe.pending = rest
@@ -268,7 +289,7 @@ priv fn drain_pending(mut pipe: MediaPipeline) -> str {
     ""
 }
 
-priv fn flush_and_finish(mut pipe: MediaPipeline, error_text: str) -> MediaResult {
+priv fn flush_and_finish(mut pipe: MediaPipeline, error_text: str) -> MediaResult needs { std.sys.Process } {
     let (total, failed) = flush_remainder(mut pipe.pending, mut pipe.pacat, pipe.gain, pipe.bytes_total)
     if failed && error_text.is_empty() {
         finish_result(pipe.opts, total, "failed writing PCM to pacat")
@@ -291,8 +312,9 @@ priv fn pump_direct_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { 
         std.sys.IoError { .. } => {
             let total = pipe.bytes_total
             let start_pos = pipe.opts.start_pos_ms
+            let track_url = pipe.opts.track_url.clone()
             abort_pipe(move pipe)
-            return .Finished(MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: "ffmpeg read failed" })
+            return .Finished(failed_result(total, start_pos, track_url, "ffmpeg read failed"))
         },
     }
     if timed_out {
@@ -305,11 +327,12 @@ priv fn pump_direct_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { 
         let result = flush_and_finish(mut pipe, "")
         let guild_id = pipe.guild_id
         let start_pos = pipe.opts.start_pos_ms
+        let track_url = pipe.opts.track_url.clone()
         let fallback = MediaStartOptions { source: pipe.opts.source, sink_name: pipe.opts.sink_name.clone(), track_url: pipe.opts.track_url.clone(), stream_url: pipe.opts.stream_url.clone(), http_headers: pipe.opts.http_headers.clone(), start_pos_ms: pipe.opts.start_pos_ms, initial_volume: pipe.opts.initial_volume, normalize_loudness: pipe.opts.normalize_loudness, cookies_path: pipe.opts.cookies_path.clone(), cookies_exists: pipe.opts.cookies_exists }
         close_pipe(move pipe)
         if result.bytes_total == 0 && !fallback.track_url.trim().is_empty() {
             let fresh = try { start_media_pipeline_stage(guild_id, fallback, true)? } catch {
-                err => return .Finished(MediaResult { bytes_total: 0, position_ms: calc_position_ms(start_pos, 0), natural_eof: false, error_text: "$err" }),
+                err => return .Finished(failed_result(0, start_pos, track_url, "$err")),
             }
             return .Replace(fresh)
         }
@@ -320,8 +343,9 @@ priv fn pump_direct_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { 
     if !err.is_empty() {
         let total = pipe.bytes_total
         let start_pos = pipe.opts.start_pos_ms
+        let track_url = pipe.opts.track_url.clone()
         abort_pipe(move pipe)
-        return .Finished(MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: err })
+        return .Finished(failed_result(total, start_pos, track_url, err))
     }
     .Running(move pipe)
 }
@@ -353,21 +377,18 @@ priv fn pump_pipe_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { st
             pipe.ff.close_stdin()
         }
         if n > 0 {
-            try {
-                pipe.ff.write_all(scratch.view_of())?
-            } catch {
-                std.sys.IoError { .. } => {
-                    let total = pipe.bytes_total
-                    let start_pos = pipe.opts.start_pos_ms
-                    let _old = move pipe.yt
-                    match move _old {
-                        .Some(c) => (move c).abort(),
-                        .None => (),
-                    }
-                    pipe.yt = .Some(yt)
-                    abort_pipe(move pipe)
-                    return .Finished(MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: "failed writing to ffmpeg" })
-                },
+            if !write_bounded(mut pipe.ff, scratch.view_of()) {
+                let total = pipe.bytes_total
+                let start_pos = pipe.opts.start_pos_ms
+                let track_url = pipe.opts.track_url.clone()
+                let _old = move pipe.yt
+                match move _old {
+                    .Some(c) => (move c).abort(),
+                    .None => (),
+                }
+                pipe.yt = .Some(yt)
+                abort_pipe(move pipe)
+                return .Finished(failed_result(total, start_pos, track_url, "failed writing to ffmpeg"))
             }
         }
         let _old = move pipe.yt
@@ -387,8 +408,9 @@ priv fn pump_pipe_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { st
         std.sys.IoError { .. } => {
             let total = pipe.bytes_total
             let start_pos = pipe.opts.start_pos_ms
+            let track_url = pipe.opts.track_url.clone()
             abort_pipe(move pipe)
-            return .Finished(MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: "ffmpeg read failed" })
+            return .Finished(failed_result(total, start_pos, track_url, "ffmpeg read failed"))
         },
     }
     if timed_out {
@@ -404,8 +426,9 @@ priv fn pump_pipe_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { st
     if !err.is_empty() {
         let total = pipe.bytes_total
         let start_pos = pipe.opts.start_pos_ms
+        let track_url = pipe.opts.track_url.clone()
         abort_pipe(move pipe)
-        return .Finished(MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: err })
+        return .Finished(failed_result(total, start_pos, track_url, err))
     }
     .Running(move pipe)
 }
@@ -416,8 +439,9 @@ pub fn pump_media_pipeline(stopped: bool, move pipe: MediaPipeline) -> MediaPump
     if stopped {
         let total = pipe.bytes_total
         let start_pos = pipe.opts.start_pos_ms
+        let track_url = pipe.opts.track_url.clone()
         abort_pipe(move pipe)
-        return .Finished(MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: "stopped" })
+        return .Finished(failed_result(total, start_pos, track_url, "stopped"))
     }
     if pipe.use_direct {
         pump_direct_slice(move pipe)

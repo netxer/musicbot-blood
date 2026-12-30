@@ -119,6 +119,5 @@ yet — they are listed last as blocked decisions, not silently dropped.
       stage now installs Blood 0.0.26 and runs `blood build`, CI runs
       `blood check` + `blood test` (+ non-blocking lint). The Blood
       replacement is verified by `blood check`/`test`/`build`; live
-      runtime behavior is still unverified on this Windows host, and
-      Task 12's queue/session wiring of `media_player.blood` remains
-      open. No permanent Go shims remain.
+      runtime behavior is still unverified on this Windows host.
+      No permanent Go shims remain.
