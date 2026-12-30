@@ -1,20 +1,19 @@
 # Discord Music Bot (Blood)
 
-A Discord music bot written in Blood supporting **Spotify Connect** (via the official **Spotify Web Playback SDK** with headless `google-chrome-stable` + Widevine CDM on `Xvfb`), **SoundCloud** playback, and automatic **YouTube link metadata matching** (bridging YouTube tracks/playlists and search queries to Spotify first, with SoundCloud fallback) over isolated per-server `PulseAudio` sinks, streaming real-time **Opus** audio with Discord **DAVE** end-to-end voice encryption (Bloodcord).
+A Discord music bot written in Blood supporting **Spotify Connect** (via the official **Spotify Web Playback SDK** with headless `google-chrome-stable` + Widevine CDM on `Xvfb`), **SoundCloud** playback, and **YouTube single-video metadata matching** (cleaned metadata resolved through Spotify search when a Spotify account is linked; queue-only when unresolvable) over isolated per-server `PulseAudio` sinks, streaming real-time **Opus** audio with Discord **DAVE** end-to-end voice encryption (Bloodcord).
 
 ## Features
 
 - **Spotify Connect (Web Playback SDK + Widevine DRM)**: Each Discord user can link their own Spotify Premium account via `/link` (OAuth2 tokens are stored per user under `/data/users/<discord_user_id>/oauth.json` and automatically refreshed). Uses Google Chrome's bundled Widevine CDM rather than legacy raw AES keys, so newly created and non-grandfathered Spotify Premium accounts work normally.
-- **SoundCloud playback & YouTube link auto-matching (`yt-dlp` + `ffmpeg`)**: Queue SoundCloud tracks/sets, plain-text search queries, or YouTube links/playlists (expanded up to **50 tracks**, including multi-song YouTube album/mix videos with chapters or timestamped tracklists). YouTube audio is never streamed directly — YouTube video and playlist metadata is extracted over HTTP, cleaned, and automatically matched to **Spotify** first (when linked) with automatic **SoundCloud** fallback (or directly to SoundCloud in Spotify-free mode). SoundCloud streams include **`-14 LUFS`** loudness normalization (`loudnorm`) and cached direct stream URL fast-start with background pre-warming.
+- **SoundCloud playback (`yt-dlp` + `ffmpeg`)**: Queue SoundCloud tracks into a per-server PulseAudio sink via a direct `ffmpeg` stream, falling back to the `yt-dlp` | `ffmpeg` pipe stage when the direct stream produces no audio. Volume and position are tracked live during playback.
+- **YouTube single-video matching**: A YouTube video link is resolved via oEmbed (watch-page HTML fallback), its metadata is cleaned, and it is matched through Spotify search when a Spotify account is linked. Unresolvable inputs — including YouTube playlists and unlinked sessions — stay queue-only; YouTube audio is never streamed directly.
 - **Spotify-free `/join`**: `/join` works even if you have not linked a Spotify account — the bot joins in lightweight SoundCloud-only mode (isolated PulseAudio sink + Opus pipeline, no Chrome process or Spotify OAuth token required).
-- **Unified SQLite queue & Spotify handoff**: Active sessions and the per-server FIFO playback queue are persisted in `/data/musicbot.db`. Queued SoundCloud tracks automatically pause Spotify and mute Chrome's PulseAudio input during playback, then cleanly resume Spotify once the queue finishes. Supports play-next insertion (`play_next:true`), `/move`, `/remove`, `/shuffle`, and `/clear`.
-- **Restart & update position resume**: Active voice channels, host users, volume, queue state, and live playback positions for **both** Spotify (`context_uri`, `track_uri`, `position_ms`) and SoundCloud tracks are saved to SQLite. After a container restart or update, the bot automatically rejoins occupied voice channels and resumes right where playback left off.
+- **SQLite queue persistence**: The per-server FIFO playback queue is persisted in `/data/musicbot.db`. Supports play-next insertion (`play_next:true`), `/move`, `/remove`, `/shuffle`, and `/clear`. Restart / `/rejoin` position resume is not yet wired: startup does not load `last_playback` from SQLite, so `/rejoin` currently reports no track after a restart.
 - **Audio quality & jitter resilience**:
   - End-to-end `48 kHz` stereo `float32le` PulseAudio (`soxr-hq` resampling) into `libopus` (fullband, complexity 10, music signal tuning).
   - **1-second audio prebuffer** (`50 × 20 ms` frames) with phase-locked RTP pacing to absorb network/decode jitter.
   - **Automatic Discord voice channel bitrate syncing** (dynamically tracks the channel's bitrate limit and updates on channel edits) plus `/quality` live bitrate switching mid-song (`64–510 kbps`).
   - **Constrained VBR (CVBR)** and **Opus In-Band FEC** for resilient packet-loss recovery.
-  - **Linux kernel BPF voice UDP filter** (`SO_ATTACH_FILTER`) that passes Discord IP discovery packets while discarding unneeded incoming voice RTP/RTCP traffic in the kernel, paired with `512 KiB` socket buffers and DSCP EF QoS marking.
   - Automatic silence gating and per-song playback telemetry via `/benchmarks`.
 - **Simultaneous multi-server playback**: Each server gets its own isolated PulseAudio null sink and playback session — Server A and Server B can stream independently at the same time.
 - **Access control & auto-leave**:
@@ -39,7 +38,7 @@ A Discord music bot written in Blood supporting **Spotify Connect** (via the off
 3. Under **User Management**, add up to **5 Spotify Premium accounts** allowed to link (Spotify Development Mode cap).
 4. Copy the **Client ID** and **Client Secret**.
 
-> Note: Individual Discord users do **not** need to run `/link` if they only want SoundCloud playback (including YouTube links and search queries auto-matched to SoundCloud) — `/join` automatically starts in SoundCloud-only mode when no Spotify account is linked.
+> Note: Individual Discord users do **not** need to run `/link` for SoundCloud playback — `/join` automatically starts in SoundCloud-only mode when no Spotify account is linked. YouTube and search queries need a linked Spotify account to resolve; without one they stay queue-only.
 
 ### 3. Configure `.env`
 
@@ -71,15 +70,37 @@ Images are published with `latest`, `main`, semver (`v*`), and `sha-*` tags.
 
 ### 5. Join a Voice Channel and Play
 
-- **SoundCloud & YouTube Auto-Matching (no Spotify link required)**:
+- **SoundCloud-only (no Spotify link required)**:
   1. Join a voice channel and run **`/join`**.
-  2. Queue songs, playlists, or search queries with **`/que <song>`** (e.g., a SoundCloud track/set, a YouTube link/playlist auto-matched to SoundCloud, or search terms).
+  2. Queue SoundCloud tracks with **`/que <song>`** (e.g., a SoundCloud track URL).
 - **Spotify Connect (optional — enables Spotify links + Spotify priority matching)**:
   1. In Discord, run **`/link`** — the bot sends a private (ephemeral) Spotify authorization link visible only to you.
   2. Open the link and approve with your Spotify Premium account.
      - If you are running on the same host with `http://127.0.0.1:8080/callback`, linking completes automatically in the browser.
      - If you open the link from another device on `127.0.0.1`, copy the redirected URL (`http://127.0.0.1:8080/callback?code=...&state=...`) from the browser's address bar and run **`/link callback_url:<url>`**.
-  3. Join a voice channel and run **`/join`**, then pick **Discord Music Bot** (or your `SPOTIFY_DEVICE_NAME`) in Spotify's **Devices Available**, or queue Spotify links, YouTube links (auto-matched to Spotify first, SoundCloud fallback), SoundCloud links, or search queries via **`/que`**.
+  3. Join a voice channel and run **`/join`**, then pick **Discord Music Bot** (or your `SPOTIFY_DEVICE_NAME`) in Spotify's **Devices Available**, or queue Spotify links, YouTube video links (auto-matched to Spotify, queue-only if unresolvable), SoundCloud links, or search queries via **`/que`**.
+
+## Status & Verification
+
+This is the Blood rewrite (Blood 0.0.26); the Go implementation has
+been removed. The gate for every change is, from `blood/`:
+
+```bash
+blood check
+blood test
+blood build
+```
+
+CI (`.github/workflows/ci-cd.yml`) runs `blood check` + `blood test`
+on pushes and pull requests, then builds and pushes a multi-arch
+image to GHCR on pushes to `main`.
+
+Live Discord playback is not yet verified end-to-end (it needs a
+Discord token and, for Spotify matching, a Spotify Premium account).
+The repeatable checklist — build, no-token startup, and
+`/join` / `/que` / `/next` / `/leave` — is in [`SMOKE_TEST.md`](SMOKE_TEST.md);
+port status and known gaps are tracked in
+[`BLOOD_PORT_TASKS.md`](BLOOD_PORT_TASKS.md).
 
 ## Slash Commands
 
@@ -90,9 +111,9 @@ Images are published with `latest`, `main`, semver (`v*`), and `sha-*` tags.
 | `/link [callback_url]` | Generate a private Spotify OAuth link (or finish linking with a pasted `callback_url`) |
 | `/unlink` | Disconnect and delete your saved Spotify credentials |
 | `/join [force]` | Join your voice channel (uses your linked Spotify account if connected, or starts in SoundCloud-only mode; `force:true` switches host or moves your stream from another server) |
-| `/rejoin` | Rejoin your voice channel and resume the last song played before the bot left (remembered in SQLite for 24 hours, then automatically deleted) |
+| `/rejoin` | Resume the last song played before the bot left (not yet wired: startup does not load `last_playback`, so this currently reports no track) |
 | `/leave` | Leave this server's voice channel and tear down the active playback session |
-| `/que <song> [play_next]` | Add a Spotify link/URI, SoundCloud track/set, YouTube link/playlist (auto-matched to Spotify first, SoundCloud fallback), or search query (playlists expanded up to 50 tracks); set `play_next:true` to insert at the front |
+| `/que <song> [play_next]` | Add a Spotify link/URI, SoundCloud track, YouTube video link (cleaned metadata resolved through Spotify search when linked, queue-only otherwise), or search query; set `play_next:true` to insert at the front |
 | `/queue` | View the currently playing song and upcoming queue (with interactive control buttons) |
 | `/history [query] [limit]` | Show recently played songs in this server (with optional search filter) |
 | `/remove <position>` | Remove a song from the queue by its 1-based position number from `/queue` |
