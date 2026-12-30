@@ -1,13 +1,12 @@
 namespace musicbot
 
-// Host probe: opus.dll exists under Moonlight, but opus.h and opus.lib are
-// absent. Blood requires each imported C symbol in package.blood's ffi list;
-// that existing manifest is outside this task's allowed files. Intended ABI:
-// opus_encoder_create(i32, i32, i32, i32*) -> OpusEncoder*
-// opus_encode(OpusEncoder*, i16*, i32, u8*, i32) -> i32
-// opus_encode_float(OpusEncoder*, f32*, i32, u8*, i32) -> i32
-// opus_encoder_destroy(OpusEncoder*) -> void
-// None of these calls is linked or runtime-verified by this slice.
+// libopus FFI, linked via the import library generated from the
+// Moonlight-shipped opus.dll (`blood/vendor/lib/opus.lib`, built with
+// llvm-dlltool from `blood/vendor/lib/opus.def`; the DLL itself is a
+// third-party binary and is not committed). At runtime the process
+// must find opus.dll on the Windows DLL search path (e.g. beside the
+// binary or on PATH). If encoder creation or encoding fails, callers
+// fall back to a silence keepalive frame.
 
 pub const OPUS_SAMPLE_RATE: i64 = 48000
 pub const OPUS_CHANNELS: i64 = 2
@@ -29,25 +28,62 @@ pub fn opus_bitrate_for_preset(key: str) -> Option<i64> {
     .Some(preset.bitrate)
 }
 
-/// Encode one 20 ms stereo float32 frame (960 samples per channel)
-/// to an Opus packet. Returns .None when no Opus encoder is linked
-/// on this host: opus.h/opus.lib are absent and package.blood has no
-/// ffi symbol list for libopus, so no C encode call exists yet.
-/// Callers must treat .None as "no encoder available" (keepalive
-/// silence), never as encoded audio.
-pub fn encode_pcm_frame(frame: Vec<u8>) -> Option<Vec<u8>> {
-    if frame.len() != PCM_FRAME_BYTES {
-        return .None
-    }
-    if !opus_encode_args_valid(960 * 2, 4000, 2) {
-        return .None
-    }
-    .None
+@repr(transparent)
+@derive(Copy)
+pub struct OpusEncoder { priv raw: u64 }
+
+shareable extern service OpusLib {
+    fn create(fs: i32, channels: i32, application: i32, mut error: i32) -> Option<OpusEncoder> = "opus_encoder_create"
+    fn encode(enc: OpusEncoder, @ptr pcm: [f32], frame_size: i32, @ptr mut out: [u8], max_len: i32) -> i32 = "opus_encode_float"
+    fn ctl(enc: OpusEncoder, request: i32, value: i32) -> i32 = "opus_encoder_ctl"
+    fn destroy(enc: OpusEncoder) -> () = "opus_encoder_destroy"
 }
 
-test "encode pcm frame without linked encoder" {
-    assert encode_pcm_frame(Vec.filled(PCM_FRAME_BYTES, 0)).is_none()
-    assert encode_pcm_frame(Vec.filled(10, 0)).is_none()
+pub const OPUS_APPLICATION_AUDIO: i32 = 2049
+pub const OPUS_SET_BITRATE_REQUEST: i32 = 4002
+pub const OPUS_DEFAULT_BITRATE: i64 = 510000
+
+/// Create a 48 kHz stereo Opus encoder at `bitrate` bits/second.
+pub fn new_opus_encoder(bitrate: i64) -> Option<OpusEncoder> needs { OpusLib } {
+    let error: i32 = 0
+    let enc = OpusLib.create(48000, 2, OPUS_APPLICATION_AUDIO, mut error)
+    if error != 0 {
+        return .None
+    }
+    let .Some(enc) = enc else { return .None }
+    let _ = OpusLib.ctl(enc, OPUS_SET_BITRATE_REQUEST, bitrate.to_i32())
+    .Some(enc)
+}
+
+/// Encode one 20 ms stereo float32 frame (960 samples per channel)
+/// to an Opus packet. Returns .None on a bad frame or an encoder
+/// error; callers fall back to a silence keepalive.
+pub fn encode_pcm_frame(enc: OpusEncoder, frame: Vec<u8>) -> Option<Vec<u8>> needs { OpusLib } {
+    if frame.len() != PCM_FRAME_BYTES || !opus_encode_args_valid(960 * 2, 4000, 2) {
+        return .None
+    }
+    let pcm: Vec<f32> = []
+    let i: u64 = 0
+    while i + 4 <= frame.len() {
+        pcm.push(read_f32_le(frame.view_of(), i))
+        i += 4
+    }
+    let out: Vec<u8> = Vec.filled(4000, 0)
+    let n = OpusLib.encode(enc, pcm, 960, mut out, 4000)
+    if n <= 0 {
+        return .None
+    }
+    .Some(out.slice(0, n.to_u64()))
+}
+
+test "opus ffi encode silence frame" {
+    provide { OpusLib } {
+        let .Some(enc) = new_opus_encoder(OPUS_DEFAULT_BITRATE) else { return }
+        let packet = encode_pcm_frame(enc, Vec.filled(PCM_FRAME_BYTES, 0))
+        assert packet.is_some()
+        assert encode_pcm_frame(enc, Vec.filled(10, 0)).is_none()
+        OpusLib.destroy(enc)
+    }
 }
 
 /// Validate interleaved stereo PCM and an output buffer before opus_encode.

@@ -510,7 +510,7 @@ pub fn serve_oauth_and_player(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>
             } else if ev.token.raw == 2 {
                 accept_ready(player_ln, state, true)
             } else {
-                pump_ws_by_token(state, ev.token.raw)
+                pump_ws_by_token(mut poller, state, ev.token.raw)
             }
         }
         if events.is_empty() {
@@ -525,6 +525,9 @@ pub fn serve_oauth_and_player(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>
 }
 
 /// Register upgraded WebSocket fds with the poller exactly once.
+/// A token is recorded only when registration succeeds; a failed
+/// registration closes the connection instead of leaving it open
+/// but never pumped.
 priv fn register_new_ws_conns(mut poller: std.sys.Poller, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, mut registered: Vec<u64>) -> () needs { std.sys.Poll, std.sys.Net } {
     std.sync.Shared.with_mutex(state) { mut runtime =>
         let old = move runtime.ws_conns
@@ -533,8 +536,14 @@ priv fn register_new_ws_conns(mut poller: std.sys.Poller, state: std.sync.Shared
         while old.len() > 0 {
             let conn = try { old.pop()? } catch { NotFound => break }
             if !registered.contains(conn.poll_token) {
+                let ok = try { std.sys.Poll.register_fd(mut poller, conn.fd.borrow(), std.sys.Token { raw: conn.poll_token }, std.sys.Interest.of(.Readable))?; true } catch {
+                    err => false,
+                }
+                if !ok {
+                    std.sys.Net.close_quiet(move conn.fd)
+                    continue
+                }
                 registered.push(conn.poll_token)
-                let _ = try { std.sys.Poll.register_fd(mut poller, conn.fd.borrow(), std.sys.Token { raw: conn.poll_token }, std.sys.Interest.of(.Readable))? } catch { err => () }
             }
             done.push(conn)
         }
@@ -551,7 +560,7 @@ priv fn register_new_ws_conns(mut poller: std.sys.Poller, state: std.sync.Shared
 /// Pump one readable WebSocket connection; drop it when dead.
 /// Pumping happens outside the mutex because message handlers
 /// take the lock themselves.
-priv fn pump_ws_by_token(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, poll_token: u64) -> () needs { std.sys.Net, std.sys.Poll, http.Client, std.sys.Fs, std.sys.Clock } {
+priv fn pump_ws_by_token(mut poller: std.sys.Poller, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, poll_token: u64) -> () needs { std.sys.Net, std.sys.Poll, http.Client, std.sys.Fs, std.sys.Clock } {
     let old = std.sync.Shared.with_mutex(state) { mut runtime =>
         let old = move runtime.ws_conns
         runtime.ws_conns = []
@@ -563,6 +572,7 @@ priv fn pump_ws_by_token(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, pol
         let conn = try { old.pop()? } catch { NotFound => break }
         if conn.poll_token == poll_token {
             if !ws_pump_step(mut conn, state) {
+                let _ = try { std.sys.Poll.deregister_fd(mut poller, conn.fd.borrow())? } catch { err => () }
                 std.sys.Net.close_quiet(move conn.fd)
                 continue
             }

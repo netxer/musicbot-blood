@@ -41,12 +41,18 @@ pub fn main() -> u8 {
                                 std.sync.Shared.with_mutex(state) { mut runtime => runtime.stop_http = true }
                                 wake_oauth_http(port)
                             }
-                            let audio_task = fork { pump_session_audio(state.share()) }
+                            let audio_task = fork {
+                                provide { OpusLib } {
+                                    pump_session_audio(state.share())
+                                }
+                            }
                             serve_oauth_and_player(state)
                             let _ = std.tasks.Task.join_ok(move bot_task)
                             let _ = std.tasks.Task.join_ok(move audio_task)
                         }
-                        std.sync.Shared.release_mutex_with(move state) { move runtime => shutdown_runtime(move runtime) }
+                        provide { OpusLib } {
+                            std.sync.Shared.release_mutex_with(move state) { move runtime => shutdown_runtime(move runtime) }
+                        }
                         bot.close()
                     }
                 }

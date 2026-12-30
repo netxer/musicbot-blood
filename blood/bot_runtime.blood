@@ -30,6 +30,7 @@ pub struct BotRuntime {
     pub captures: Vec<std.sys.IoChild>
     pub ws_conns: Vec<WsConn>
     pub next_ws_token: u64
+    pub encoders: Map<u64, OpusEncoder>
     pub chrome_guilds: Vec<u64>
     pub chromes: Vec<std.sys.IoChild>
     pub now_playing: Map<str, QueueItem>
@@ -116,7 +117,7 @@ priv const CMD_STATUS: bloodcord.Command<()> = bloodcord.Command { name: "status
 priv const CMD_BENCHMARKS: bloodcord.Command<BenchmarkOpts> = bloodcord.Command { name: "benchmarks", description: "Show recent per-song playback duration, jitter, and CPU benchmarks", options: BenchmarkOpts.options(count: .{ description: "Number of recent tracks to show (1-10, default 5)" }) }
 priv const CMD_INVITE: bloodcord.Command<InviteOpts> = bloodcord.Command { name: "invite", description: "Get a link and button to add this bot to a Discord server", options: InviteOpts.options(public: .{ description: "Post the invite link visibly in this channel (default: only visible to you)" }) }
 
-pub fn shutdown_runtime(move runtime: BotRuntime) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Net } {
+pub fn shutdown_runtime(move runtime: BotRuntime) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Net, OpusLib } {
     let guilds = runtime.call_guilds.clone()
     let chrome_keys: Vec<str> = []
     for key in runtime.chrome_sessions.keys_view() {
@@ -144,11 +145,22 @@ pub fn shutdown_runtime(move runtime: BotRuntime) -> () needs { std.sys.Process,
     std.Vec.drain_with(move held.ws_conns) { move conn =>
         std.sys.Net.close_quiet(move conn.fd)
     }
+    provide { OpusLib } {
+        let keys: Vec<u64> = []
+        for k in held.encoders.keys_view() {
+            keys.push(k)
+        }
+        for k in keys {
+            if held.encoders.remove(k) is .Some(enc) {
+                OpusLib.destroy(enc)
+            }
+        }
+    }
 }
 
 pub fn bot_runtime_new(move cfg: Config) -> BotRuntime {
     let access = access_control(cfg.guild_ids.clone(), cfg.allowed_user_ids.clone(), cfg.allowed_role_ids.clone())
-    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0, pending_links: Map.new(), pending_states: Map.new(), chrome_sessions: Map.new(), player_tokens: Map.new(), stop_http: false, player_port: 0, chrome_base_env: [], capture_guilds: [], capture_bufs: [], captures: [], chrome_guilds: [], chromes: [], ws_conns: [], next_ws_token: 100, now_playing: Map.new() }
+    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0, pending_links: Map.new(), pending_states: Map.new(), chrome_sessions: Map.new(), player_tokens: Map.new(), stop_http: false, player_port: 0, chrome_base_env: [], capture_guilds: [], capture_bufs: [], captures: [], chrome_guilds: [], chromes: [], ws_conns: [], next_ws_token: 100, encoders: Map.new(), now_playing: Map.new() }
 }
 
 priv fn drop_call(mut runtime: BotRuntime, guild_id: u64) {
@@ -783,6 +795,34 @@ priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std
     edit_text(cmd.interaction, leave_success_message(sess.audio_only))?
 }
 
+/// Build the QueueItem for a `/que` input. Spotify links must parse
+/// to a track/episode URI; free-text searches are resolved through
+/// Spotify search. Returns (.None, reason) instead of storing a
+/// memory-only item that could never play.
+priv fn resolve_que_item(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, user_id: u64, classified: ClassifyResult) -> (Option<QueueItem>, str) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if classified.source == .Spotify {
+        let parsed = try { parse_track_or_episode_uri(classified.normalized.clone())? } catch {
+            err => return (.None, "${err}"),
+        }
+        let no_artists: Vec<str> = []
+        return (.Some(queue_item_from_spotify("${guild_id}", parsed.uri.clone(), "", no_artists, 0, "", "${user_id}")), "")
+    }
+    if classified.source == .Search {
+        let (cfg, owner, _device) = session_owner_token(state, guild_id)
+        if owner == 0 {
+            return (.None, "no linked Spotify account")
+        }
+        let token = try { access_token_for_user(cfg, "${owner}")? } catch {
+            err => return (.None, "could not get Spotify access token"),
+        }
+        let result = try { player_search_track(token, classified.normalized.clone(), "", 0)? } catch {
+            err => return (.None, spotify_http_error_text(err)),
+        }
+        return (.Some(queue_item_from_spotify("${guild_id}", result.uri.clone(), result.title.clone(), result.artists.clone(), result.duration_ms, result.thumbnail_url.clone(), "${user_id}")), "")
+    }
+    (.Some(QueueItem { id: 0, guild_id: "${guild_id}", source: source_key(classified.source), url: classified.normalized.clone(), title: classified.normalized.clone(), artist: "", duration_ms: 0, thumbnail_url: "", requested_by: "${user_id}", created_at_ns: 0 }), "")
+}
+
 priv fn handle_que(cmd: bloodcord.SlashCommand<QueOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Clock, std.sys.Fs, http.Client } fails { bloodcord.ApiError } {
     let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
     let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
@@ -802,7 +842,11 @@ priv fn handle_que(cmd: bloodcord.SlashCommand<QueOpts>, state: std.sync.Shared<
         edit_text(cmd.interaction, SPOTIFY_AUDIO_ONLY_MSG)?
         return
     }
-    let item = QueueItem { id: 0, guild_id: "${guild_id}", source: source_key(classified.source), url: classified.normalized.clone(), title: classified.normalized.clone(), artist: "", duration_ms: 0, thumbnail_url: "", requested_by: "${user_id}", created_at_ns: 0 }
+    let (resolved, resolve_err) = resolve_que_item(state, guild_id, user_id, classified)
+    let .Some(item) = resolved else {
+        edit_text(cmd.interaction, "Could not queue song: ${resolve_err}")?
+        return
+    }
     let play_next = cmd.options.play_next ?? false
     let stored = item.clone()
     let count = std.sync.Shared.with_mutex(state) { mut runtime =>
@@ -829,7 +873,7 @@ priv fn handle_que(cmd: bloodcord.SlashCommand<QueOpts>, state: std.sync.Shared<
     } else {
         false
     }
-    let result = QueueAddResult { item: stored, track_count: 1, skipped_count: 0, is_playlist: false, truncated: false, matched_from_youtube: classified.source == .YouTube, play_next, started_now, queue_position: count }
+    let result = QueueAddResult { item: stored, track_count: 1, skipped_count: 0, is_playlist: false, truncated: false, matched_from_youtube: item.source == "youtube", play_next, started_now, queue_position: count }
     edit_text(cmd.interaction, format_queue_add_message(.Some(result)))?
 }
 
@@ -1018,10 +1062,7 @@ priv fn playback_control(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, gui
     let first = run_playback_action(token, device, action, position_ms, uri)
     if first != "auth-retry" {
         if action == "next" && first.is_empty() {
-            std.sync.Shared.with_mutex(state) { mut runtime =>
-                let (rest, _popped) = pop_next(mem_queue(runtime, "${guild_id}"))
-                mem_set_queue(mut runtime, "${guild_id}", move rest)
-            }
+            start_next_queued(state, guild_id, cfg, owner, token, device)
         }
         return first
     }
@@ -1045,12 +1086,28 @@ priv fn playback_control(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, gui
     }
     let result = run_playback_action(fresh, device, action, position_ms, uri)
     if action == "next" && result.is_empty() {
-        std.sync.Shared.with_mutex(state) { mut runtime =>
-            let (rest, _popped) = pop_next(mem_queue(runtime, "${guild_id}"))
-            mem_set_queue(mut runtime, "${guild_id}", move rest)
-        }
+        start_next_queued(state, guild_id, cfg, owner, fresh, device)
     }
     result
+}
+
+/// After a successful `/next`, pop the played head and start the
+/// new head's Spotify URI, when it has one. Best effort: failures
+/// are ignored (the Spotify `next` call already advanced playback).
+priv fn start_next_queued(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, cfg: Config, owner: u64, token: str, device: str) -> () needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let head_uri = std.sync.Shared.with_mutex(state) { mut runtime =>
+        let (rest, _popped) = pop_next(mem_queue(runtime, "${guild_id}"))
+        let head_uri: Option<str> = if rest.get_cloned(0) is .Some(head) { queue_item_spotify_uri(head) } else { .None }
+        mem_set_queue(mut runtime, "${guild_id}", move rest)
+        head_uri
+    }
+    let .Some(uri) = head_uri else { return }
+    if run_playback_action(token, device, "play", 0, uri) == "auth-retry" {
+        let fresh = try { force_refresh_token(cfg, "${owner}")? } catch {
+            err => return,
+        }
+        let _ = run_playback_action(fresh, device, "play", 0, uri)
+    }
 }
 
 priv fn run_playback_action(token: str, device: str, action: str, position_ms: i64, uri: str) -> str needs { http.Client } {

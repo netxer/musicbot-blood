@@ -26,7 +26,7 @@ pub fn take_pcm_frame(mut buf: std.bytes.Bytes) -> Option<Vec<u8>> {
     .Some(frame)
 }
 
-pub fn pump_session_audio(move state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, bloodcord.voice.Voice } {
+pub fn pump_session_audio(move state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, bloodcord.voice.Voice, OpusLib } {
     loop {
         let stop = std.sync.Shared.with_mutex(state) { runtime => runtime.stop_http }
         if stop {
@@ -38,7 +38,7 @@ pub fn pump_session_audio(move state: std.sync.Shared<std.sync.Mutex<BotRuntime>
     std.sync.Shared.release_mutex_with(move state) { move runtime => shutdown_runtime(move runtime) }
 }
 
-priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Process, bloodcord.voice.Voice } {
+priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Process, bloodcord.voice.Voice, OpusLib } {
     // Pass 1: read each capture into its per-guild accumulator, split
     // complete 20 ms frames, and rebuild captures/buffers in order.
     let pending: Vec<PendingFrame> = std.sync.Shared.with_mutex(state) { mut runtime =>
@@ -87,38 +87,57 @@ priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () need
     if pending.len() == 0 {
         return
     }
-    // Pass 2: send each complete frame to its guild's call. With no
-    // Opus encoder linked, encode_pcm_frame returns .None and a
-    // silence keepalive goes out instead of audio.
-    std.sync.Shared.with_mutex(state) { mut runtime =>
-        let old_calls = move runtime.calls
-        let call_guilds = runtime.call_guilds.clone()
-        let rebuilt: Vec<bloodcord.voice.Call> = []
-        while old_calls.len() > 0 {
-            let call = try { old_calls.pop()? } catch { NotFound => break }
-            let idx = old_calls.len()
-            if idx < call_guilds.len() {
-                let gid = call_guilds[idx]
-                let i: u64 = 0
-                while i < pending.len() {
-                    if pending[i].guild_id == gid {
-                        if encode_pcm_frame(pending[i].frame.clone()) is .Some(encoded) {
-                            let _ = try { discord_send_opus(call, encoded.view_of())? } catch {
-                                err => (),
+    // Pass 2: encode each complete frame with its guild's Opus
+    // encoder and send it to that guild's call. When encoding is
+    // unavailable, a silence keepalive goes out instead.
+    provide { OpusLib } {
+        std.sync.Shared.with_mutex(state) { mut runtime =>
+            let old_calls = move runtime.calls
+            let call_guilds = runtime.call_guilds.clone()
+            let encoders = move runtime.encoders
+            let rebuilt: Vec<bloodcord.voice.Call> = []
+            while old_calls.len() > 0 {
+                let call = try { old_calls.pop()? } catch { NotFound => break }
+                let idx = old_calls.len()
+                if idx < call_guilds.len() {
+                    let gid = call_guilds[idx]
+                    let i: u64 = 0
+                    while i < pending.len() {
+                        if pending[i].guild_id == gid {
+                            let enc = match encoders.get_cloned(gid) {
+                                .Some(e) => e,
+                                .None => match new_opus_encoder(OPUS_DEFAULT_BITRATE) {
+                                    .Some(e) => {
+                                        encoders.insert(gid, e)
+                                        e
+                                    },
+                                    .None => {
+                                        let _ = try { discord_send_silence(call)? } catch {
+                                            err => (),
+                                        }
+                                        continue
+                                    },
+                                },
                             }
-                        } else {
-                            let _ = try { discord_send_silence(call)? } catch {
-                                err => (),
+                            if encode_pcm_frame(enc, pending[i].frame.clone()) is .Some(encoded) {
+                                let _ = try { discord_send_opus(call, encoded.view_of())? } catch {
+                                    err => (),
+                                }
+                            } else {
+                                let _ = try { discord_send_silence(call)? } catch {
+                                    err => (),
+                                }
                             }
                         }
+                        i += 1
                     }
-                    i += 1
                 }
+                rebuilt.push(call)
             }
-            rebuilt.push(call)
+            std.Vec.drain_with(move old_calls) { move call => discord_leave_voice(move call) }
+            runtime.calls = rebuilt
+            runtime.encoders = encoders
         }
-        std.Vec.drain_with(move old_calls) { move call => discord_leave_voice(move call) }
-        runtime.calls = rebuilt
     }
 }
 

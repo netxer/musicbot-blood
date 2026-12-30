@@ -12,6 +12,10 @@ Package {
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
+    ffi: Ffi {
+        symbols: ["opus_encoder_create", "opus_encode_float", "opus_encoder_ctl", "opus_encoder_destroy", "opus_strerror"]
+        windows: Link { libs: ["opus"], lib_dirs: ["vendor/lib"] }
+    }
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
         Grant { via: ["http", "schedule"], caps: [.Clock] }
