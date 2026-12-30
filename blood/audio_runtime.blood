@@ -26,7 +26,7 @@ pub fn take_pcm_frame(mut buf: std.bytes.Bytes) -> Option<Vec<u8>> {
     .Some(frame)
 }
 
-pub fn pump_session_audio(move state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, bloodcord.voice.Voice, OpusLib, sql.sqlite.Sqlite, sql.Db, std.Log } {
+pub fn pump_session_audio(move state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, OpusLib, sql.sqlite.Sqlite, sql.Db, std.Log } {
     loop {
         let stop = std.sync.Shared.with_mutex(state) { runtime => runtime.stop_http }
         if stop {
@@ -52,7 +52,7 @@ priv fn start_next_external(runtime: BotRuntime, guild_id: u64, item: QueueItem)
     .Some(pipe)
 }
 
-priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Process, bloodcord.voice.Voice, OpusLib, sql.sqlite.Sqlite, std.sys.Clock, sql.Db, std.sys.Fs, std.Log } {
+priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Process, OpusLib, sql.sqlite.Sqlite, std.sys.Clock, sql.Db, std.sys.Fs, std.Log } {
     // Pass 1: read each capture into its per-guild accumulator, split
     // complete 20 ms frames, and rebuild captures/buffers in order.
     let (pending, stale_encoders, pending_persists) = std.sync.Shared.with_mutex(state) { mut runtime =>

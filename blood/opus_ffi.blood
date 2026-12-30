@@ -78,7 +78,9 @@ pub fn encode_pcm_frame(enc: OpusEncoder, frame: Vec<u8>) -> Option<Vec<u8>> nee
 
 test "opus ffi encode silence frame" {
     provide { OpusLib } {
-        let .Some(enc) = new_opus_encoder(OPUS_DEFAULT_BITRATE) else { return }
+        let enc_opt = new_opus_encoder(OPUS_DEFAULT_BITRATE)
+        assert enc_opt.is_some()
+        let .Some(enc) = enc_opt else { return }
         let packet = encode_pcm_frame(enc, Vec.filled(PCM_FRAME_BYTES, 0))
         assert packet.is_some()
         assert encode_pcm_frame(enc, Vec.filled(10, 0)).is_none()

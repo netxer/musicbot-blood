@@ -547,7 +547,7 @@ priv fn handle_link(cmd: bloodcord.SlashCommand<LinkOpts>, state: std.sync.Share
     edit_embed(cmd.interaction, embed)?
 }
 
-priv fn handle_unlink(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, bloodcord.voice.Voice, std.sys.Fs, std.sys.Process } fails { bloodcord.ApiError } {
+priv fn handle_unlink(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Fs, std.sys.Process } fails { bloodcord.ApiError } {
     let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
     let data_dir = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.data_dir.clone() }
     let .Some(_) = require_guild(cmd.interaction, access.clone())? else { return }
@@ -871,7 +871,7 @@ priv fn handle_rejoin(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<st
     edit_text(cmd.interaction, rejoin_message("${channel_id}", rec, resume_err))?
 }
 
-priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, bloodcord.voice.Voice, std.sys.Process, std.sys.Fs, std.sys.Clock} fails { bloodcord.ApiError } {
+priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Process, std.sys.Fs } fails { bloodcord.ApiError } {
     let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
     let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
     let .Some(user_id) = require_user(cmd.interaction)? else { return }
@@ -1637,7 +1637,7 @@ priv fn handle_quality(cmd: bloodcord.SlashCommand<QualityOpts>, state: std.sync
     reply_ephemeral(cmd.interaction, QUALITY_UNAVAILABLE_MSG)?
 }
 
-priv fn handle_status(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Fs, std.sys.Clock } fails { bloodcord.ApiError } {
+priv fn handle_status(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Fs } fails { bloodcord.ApiError } {
     let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
     let data_dir = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.data_dir.clone() }
     let .Some(guild_id) = require_guild(cmd.interaction, access)? else { return }
@@ -1767,7 +1767,9 @@ test "runtime constants match Go slash replies" {
 
 test "soundcloud search item picks first usable hit" {
     let raw = "{\"extractor_key\":\"Soundcloud\",\"entries\":[null,{\"title\":\"LoFi\",\"uploader\":\"ChilledCow\",\"duration\":120,\"webpage_url\":\"https://soundcloud.com/chilledcow/lofi\",\"extractor\":\"soundcloud\",\"thumbnail\":\"http://t\"}]}"
-    let .Some(item) = soundcloud_search_item("g", "42", raw) else { return }
+    let found = soundcloud_search_item("g", "42", raw)
+    assert found.is_some()
+    let .Some(item) = found else { return }
     assert item.source == "soundcloud" && item.title == "LoFi" && item.url == "https://soundcloud.com/chilledcow/lofi" && item.requested_by == "42"
     assert soundcloud_search_item("g", "42", "{\"_type\":\"playlist\",\"entries\":[]}").is_none()
 }
