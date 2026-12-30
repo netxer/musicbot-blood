@@ -1017,13 +1017,36 @@ priv fn resolve_youtube_playlist(state: std.sync.Shared<std.sync.Mutex<BotRuntim
     (items, skipped, truncated, "")
 }
 
+/// Convert yt-dlp `scsearch1:` JSON into the first usable
+/// SoundCloud QueueItem, if any.
+priv fn soundcloud_search_item(guild_id: str, user_id: str, raw: str) -> Option<QueueItem> {
+    let tracks = try { parse_ytdlp_playlist(raw, .Some(.SoundCloud), 1)? } catch { err => return .None }
+    if tracks.get_cloned(0) is .Some(track) {
+        .Some(queue_item_from_resolved(guild_id, track, user_id))
+    } else {
+        .None
+    }
+}
+
+/// SoundCloud fallback for free-text `/que` searches: fetch the
+/// first `scsearch1:` hit's metadata with yt-dlp `-J` and queue it.
+/// Returns .None on spawn, parse, or no-result failure.
+priv fn fetch_soundcloud_search(guild_id: u64, user_id: u64, query: str) -> Option<QueueItem> needs { std.sys.Process } {
+    let cmd = std.sys.command("yt-dlp")
+    std.sys.arg(mut cmd, "-J")
+    std.sys.arg(mut cmd, "--no-warnings")
+    std.sys.arg(mut cmd, soundcloud_search_target(query))
+    let out = try { std.sys.Process.run(cmd)? } catch { err => return .None }
+    soundcloud_search_item("${guild_id}", "${user_id}", out.stdout)
+}
+
 /// Build the QueueItem for a `/que` input. Spotify links must parse
 /// to a track/episode URI; free-text searches are resolved through
-/// Spotify search. YouTube links are resolved through cleaned
-/// metadata + Spotify search, falling back to queue-only. Returns
-/// (.None, reason) instead of storing a memory-only item that
-/// could never play.
-priv fn resolve_que_item(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, user_id: u64, classified: ClassifyResult) -> (Option<QueueItem>, str) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+/// Spotify search, falling back to a SoundCloud search. YouTube
+/// links are resolved through cleaned metadata + Spotify search,
+/// falling back to queue-only. Returns (.None, reason) instead of
+/// storing a memory-only item that could never play.
+priv fn resolve_que_item(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, user_id: u64, classified: ClassifyResult) -> (Option<QueueItem>, str) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if classified.source == .Spotify {
         let parsed = try { parse_track_or_episode_uri(classified.normalized.clone())? } catch {
             err => return (.None, "${err}"),
@@ -1040,7 +1063,12 @@ priv fn resolve_que_item(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, gui
             err => return (.None, "could not get Spotify access token"),
         }
         let result = try { player_search_track(token, classified.normalized.clone(), "", 0)? } catch {
-            err => return (.None, spotify_http_error_text(err)),
+            err => {
+                if fetch_soundcloud_search(guild_id, user_id, classified.normalized.clone()) is .Some(sc_item) {
+                    return (.Some(sc_item), "")
+                }
+                return (.None, spotify_http_error_text(err))
+            }
         }
         return (.Some(queue_item_from_spotify("${guild_id}", result.uri.clone(), result.title.clone(), result.artists.clone(), result.duration_ms, result.thumbnail_url.clone(), "${user_id}")), "")
     }
@@ -1735,6 +1763,13 @@ test "runtime constants match Go slash replies" {
     assert GUILD_ONLY_MSG.contains("inside a server")
     assert GUILD_DISABLED_MSG.contains("not enabled")
     assert history_limit(.None) == 10 && history_limit(.Some(99)) == 25
+}
+
+test "soundcloud search item picks first usable hit" {
+    let raw = "{\"extractor_key\":\"Soundcloud\",\"entries\":[null,{\"title\":\"LoFi\",\"uploader\":\"ChilledCow\",\"duration\":120,\"webpage_url\":\"https://soundcloud.com/chilledcow/lofi\",\"extractor\":\"soundcloud\",\"thumbnail\":\"http://t\"}]}"
+    let .Some(item) = soundcloud_search_item("g", "42", raw) else { return }
+    assert item.source == "soundcloud" && item.title == "LoFi" && item.url == "https://soundcloud.com/chilledcow/lofi" && item.requested_by == "42"
+    assert soundcloud_search_item("g", "42", "{\"_type\":\"playlist\",\"entries\":[]}").is_none()
 }
 
 test "load persisted state restores queues and last playback" {
