@@ -104,10 +104,19 @@ priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () need
         while old_pipes.len() > 0 {
             let pipe = try { old_pipes.pop()? } catch { NotFound => break }
             let stopped = runtime.media_stop.get_cloned(pipe.guild_id) ?? false
+            let desired = runtime.media_control.get_cloned(pipe.guild_id).map { move c => c.volume_percent }
             let gid = pipe.guild_id
-            match pump_media_pipeline(stopped, move pipe) {
-                .Running(pipe) => rebuilt_pipes.push(pipe),
-                .Replace(fresh) => rebuilt_pipes.push(fresh),
+            match pump_media_pipeline(stopped, desired, move pipe) {
+                .Running(p) => {
+                    let pct = desired ?? p.opts.initial_volume
+                    runtime.media_control.insert(p.guild_id, MediaControl { volume_percent: pct, position_ms: media_position_ms(p.opts.start_pos_ms, p.bytes_total) })
+                    rebuilt_pipes.push(p)
+                },
+                .Replace(fresh) => {
+                    let pct = desired ?? fresh.opts.initial_volume
+                    runtime.media_control.insert(fresh.guild_id, MediaControl { volume_percent: pct, position_ms: media_position_ms(fresh.opts.start_pos_ms, fresh.bytes_total) })
+                    rebuilt_pipes.push(fresh)
+                },
                 .Finished(result) => finished.push((gid, result)),
             }
         }
@@ -116,6 +125,7 @@ priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () need
         let next_pipes: Vec<MediaPipeline> = []
         for (gid, result) in finished {
             let _ = runtime.media_stop.remove(gid)
+            let _ = runtime.media_control.remove(gid)
             if result.natural_eof {
                 // Remove the played item by its unique queue id,
                 // not by URL or head position: a --play-next insert
@@ -135,6 +145,7 @@ priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () need
                 if next_head is .Some(head) && head.source == "soundcloud" {
                     if start_next_external(runtime, gid, head) is .Some(pipe) {
                         runtime.media_stop.insert(gid, false)
+                        runtime.media_control.insert(gid, MediaControl { volume_percent: pipe.opts.initial_volume, position_ms: 0 })
                         next_pipes.push(pipe)
                     }
                 }

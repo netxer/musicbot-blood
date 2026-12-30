@@ -12,12 +12,12 @@ namespace musicbot
 // Pipelines are stateful (`MediaPipeline`) and pumped one
 // timeout-bounded slice at a time by the audio pump loop; the
 // caller advances the queue on `Finished` with `natural_eof`.
-// Gain is fixed at startup and position is reported only in the
-// finished `MediaResult` — live volume and position updates (Go
-// reads the handle's current volume and tracks position during
-// the pump) need a shared control state that is not wired yet.
-// No ffmpeg/yt-dlp/pacat exists on the Windows dev host, so the
-// live path is unverified there.
+// Live gain and position go through the per-guild `MediaControl`
+// in `BotRuntime` (like `media_stop`): handlers only write the
+// control entry, the pump picks up the volume on the next slice
+// and publishes the tracked position back. No ffmpeg/yt-dlp/pacat
+// exists on the Windows dev host, so the live path is unverified
+// there.
 
 @derive(Show)
 pub enum MediaPlayerError {
@@ -218,6 +218,24 @@ pub enum MediaPumpOutcome {
     Finished(MediaResult)
 }
 
+/// Per-guild live control shared between the pump loop and
+/// handlers. Handlers only write this entry (like `media_stop`);
+/// the pump applies `volume_percent` on the next slice and
+/// publishes the tracked `position_ms` back, so neither side
+/// blocks the other's mutex work.
+pub struct MediaControl {
+    pub volume_percent: i64
+    pub position_ms: i64
+}
+
+pub fn media_gain_for_volume(volume_percent: i64) -> f32 {
+    clamp_volume_percent(volume_percent).to_f32() / 100.0
+}
+
+pub fn media_position_ms(start_pos_ms: i64, bytes_total: i64) -> i64 {
+    calc_position_ms(start_pos_ms, bytes_total)
+}
+
 /// Start external playback into `opts.sink_name`. The caller owns
 /// the pipeline and pumps it with `pump_media_pipeline` (the audio
 /// pump loop does this every 20 ms); a direct-stream pipeline that
@@ -231,7 +249,7 @@ pub fn start_media_pipeline(guild_id: u64, move opts: MediaStartOptions) -> Medi
 priv fn start_media_pipeline_stage(guild_id: u64, move opts: MediaStartOptions, force_pipe: bool) -> MediaPipeline needs { std.sys.Process } fails { MediaPlayerError } {
     validate_media_start(opts)?
     let pacat = spawn_pacat(opts.sink_name)?
-    let gain = clamp_volume_percent(opts.initial_volume).to_f32() / 100.0
+    let gain = media_gain_for_volume(opts.initial_volume)
     if !force_pipe && !opts.stream_url.trim().is_empty() {
         let ff = try { spawn_ffmpeg_direct(opts)? } catch {
             err => {
@@ -442,8 +460,9 @@ priv fn pump_pipe_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { st
 }
 
 /// Pump one slice of a media pipeline. `stopped` is the guild's
-/// stop flag (read by the caller under the runtime mutex).
-pub fn pump_media_pipeline(stopped: bool, move pipe: MediaPipeline) -> MediaPumpOutcome needs { std.sys.Process } {
+/// stop flag and `volume` its desired volume percent, both read by
+/// the caller from the runtime control state under the mutex.
+pub fn pump_media_pipeline(stopped: bool, volume: Option<i64>, move pipe: MediaPipeline) -> MediaPumpOutcome needs { std.sys.Process } {
     if stopped {
         let total = pipe.bytes_total
         let start_pos = pipe.opts.start_pos_ms
@@ -451,6 +470,10 @@ pub fn pump_media_pipeline(stopped: bool, move pipe: MediaPipeline) -> MediaPump
             let queue_id = pipe.opts.queue_id
         abort_pipe(move pipe)
         return .Finished(failed_result(total, start_pos, track_url, queue_id, "stopped"))
+    }
+    match volume {
+        .Some(v) => pipe.gain = media_gain_for_volume(v),
+        .None => (),
     }
     if pipe.use_direct {
         pump_direct_slice(move pipe)
@@ -482,4 +505,14 @@ test "finish result classifies bytes and errors" {
     assert !empty.natural_eof && empty.error_text == "stream produced no audio data"
     let failed = finish_result(opts, 10, "ffmpeg read failed")
     assert !failed.natural_eof && failed.error_text == "ffmpeg read failed"
+}
+
+test "media gain and live position helpers" {
+    assert media_gain_for_volume(100) == 1.0
+    assert media_gain_for_volume(50) == 0.5
+    assert media_gain_for_volume(0) == 0.0
+    assert media_gain_for_volume(250) == 1.0
+    assert media_position_ms(0, 0) == 0
+    assert media_position_ms(1000, 384000) == 2000
+    assert media_position_ms(5000, 192000) == 5500
 }

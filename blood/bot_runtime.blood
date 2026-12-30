@@ -33,6 +33,7 @@ pub struct BotRuntime {
     pub encoders: Map<u64, OpusEncoder>
     pub pending_destroy: Vec<OpusEncoder>
     pub media_stop: Map<u64, bool>
+    pub media_control: Map<u64, MediaControl>
     pub media_pipelines: Vec<MediaPipeline>
     pub next_queue_id: i64
     pub chrome_guilds: Vec<u64>
@@ -170,7 +171,7 @@ pub fn shutdown_runtime(move runtime: BotRuntime) -> () needs { std.sys.Process,
 
 pub fn bot_runtime_new(move cfg: Config) -> BotRuntime {
     let access = access_control(cfg.guild_ids.clone(), cfg.allowed_user_ids.clone(), cfg.allowed_role_ids.clone())
-    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0, pending_links: Map.new(), pending_states: Map.new(), chrome_sessions: Map.new(), player_tokens: Map.new(), stop_http: false, player_port: 0, chrome_base_env: [], capture_guilds: [], capture_bufs: [], captures: [], chrome_guilds: [], chromes: [], ws_conns: [], next_ws_token: 100, encoders: Map.new(), pending_destroy: [], media_stop: Map.new(), media_pipelines: [], next_queue_id: 0, now_playing: Map.new() }
+    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0, pending_links: Map.new(), pending_states: Map.new(), chrome_sessions: Map.new(), player_tokens: Map.new(), stop_http: false, player_port: 0, chrome_base_env: [], capture_guilds: [], capture_bufs: [], captures: [], chrome_guilds: [], chromes: [], ws_conns: [], next_ws_token: 100, encoders: Map.new(), pending_destroy: [], media_stop: Map.new(), media_control: Map.new(), media_pipelines: [], next_queue_id: 0, now_playing: Map.new() }
 }
 
 priv fn drop_call(mut runtime: BotRuntime, guild_id: u64) {
@@ -857,6 +858,7 @@ priv fn start_external_media(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>,
     }
     std.sync.Shared.with_mutex(state) { mut runtime =>
         runtime.media_stop.insert(guild_id, false)
+        runtime.media_control.insert(guild_id, MediaControl { volume_percent: sess.volume, position_ms: 0 })
         runtime.media_pipelines.push(pipe)
     }
     true
@@ -1295,6 +1297,17 @@ priv fn handle_volume(cmd: bloodcord.SlashCommand<VolumeOpts>, state: std.sync.S
     let .Some(_) = require_session(cmd.interaction, std.sync.Shared.with_mutex(state) { runtime => runtime.sessions.clone() }, guild_id)? else { return }
     defer_public(cmd.interaction)?
     let percent = clamp_volume_percent(cmd.options.percent)
+    // External (SoundCloud) pipelines read this on their next pump
+    // slice; the Chrome session volume seeds the next pipeline.
+    std.sync.Shared.with_mutex(state) { mut runtime =>
+        let prev = runtime.media_control.get_cloned(guild_id) ?? MediaControl { volume_percent: percent, position_ms: 0 }
+        runtime.media_control.insert(guild_id, MediaControl { volume_percent: percent, position_ms: prev.position_ms })
+        if runtime.chrome_sessions.get_cloned("${guild_id}") is .Some(sess) {
+            let sess = sess
+            sess.volume = percent
+            runtime.chrome_sessions.insert("${guild_id}", sess)
+        }
+    }
     let err = playback_control(state, guild_id, "volume", percent, "")
     if !err.is_empty() && err != "nothing is currently playing" {
         edit_text(cmd.interaction, "Could not set volume: ${err}")?
