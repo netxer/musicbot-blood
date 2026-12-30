@@ -20,6 +20,25 @@ pub fn parse_listen_port(addr: str) -> u16 {
     }
 }
 
+pub fn parse_listen_addr(addr: str) -> u32 {
+    let cleaned = trim_unicode(addr)
+    if cleaned.starts_with(":") || cleaned.starts_with("0.0.0.0") {
+        return http.ANY_ADDR
+    }
+    if cleaned.starts_with("127.0.0.1") {
+        return http.LOOPBACK
+    }
+    http.ANY_ADDR
+}
+
+pub fn websocket_origin_ok(origin: str) -> bool {
+    let cleaned = trim_unicode(origin)
+    if cleaned.is_empty() {
+        return true
+    }
+    cleaned.starts_with("http://127.0.0.1") || cleaned.starts_with("http://localhost") || cleaned.starts_with("https://127.0.0.1")
+}
+
 pub fn redirect_path_from_uri(redirect_uri: str) -> str {
     let .Some(parts) = parse_url_parts(redirect_uri) else { return "/callback" }
     normalize_redirect_path(parts.path)
@@ -57,6 +76,9 @@ pub fn oauth_http_reply(method: str, path: str, query: str, cfg: Config, metrics
         return HttpReply { status: 200, content_type: "application/json; charset=utf-8", body: if method == "HEAD" { "" } else { encode_stats_response(metrics) } }
     }
     if path == cb || (path == "/" && cb == "/" && has_oauth_query_params(query)) {
+        if method != "GET" {
+            return HttpReply { status: 405, content_type: "text/plain; charset=utf-8", body: "method not allowed" }
+        }
         return HttpReply { status: 0, content_type: "oauth-callback", body: query.clone() }
     }
     if path == "/" {
@@ -68,6 +90,9 @@ pub fn oauth_http_reply(method: str, path: str, query: str, cfg: Config, metrics
     }
     if path == "/invite" {
         if cb == "/invite" {
+            if method != "GET" {
+                return HttpReply { status: 405, content_type: "text/plain; charset=utf-8", body: "method not allowed" }
+            }
             return HttpReply { status: 0, content_type: "oauth-callback", body: query.clone() }
         }
         let invite = safe_discord_invite_url(metrics.invite_url)
@@ -184,17 +209,17 @@ priv fn handle_oauth_callback(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>
         .Some(uid) => std.sync.Shared.with_mutex(state) { runtime => runtime.pending_links.get_cloned(uid) },
         .None => .None,
     }
-    let now = now_ns()
-    let result = try { complete_oauth_params(cfg.clone(), "", params, pending_link.clone(), now)? } catch {
-        err => {
-            return HttpReply { status: 400, content_type: "text/html; charset=utf-8", body: callback_html(callback_failure_page(cfg.spotify_device_name, link_flow_error_text(err))) }
-        },
-    }
     if pending_link is .Some(p) {
         std.sync.Shared.with_mutex(state) { mut runtime =>
             let _ = runtime.pending_links.remove(p.user_id)
             let _ = runtime.pending_states.remove(p.state)
         }
+    }
+    let now = now_ns()
+    let result = try { complete_oauth_params(cfg.clone(), "", params, pending_link.clone(), now)? } catch {
+        err => {
+            return HttpReply { status: 400, content_type: "text/html; charset=utf-8", body: callback_html(callback_failure_page(cfg.spotify_device_name, link_flow_error_text(err))) }
+        },
     }
     HttpReply { status: 200, content_type: "text/html; charset=utf-8", body: callback_html(callback_success_page(cfg.spotify_device_name, result)) }
 }
@@ -300,6 +325,9 @@ priv fn handle_ws_player_msg(fd: std.os.Fd, token: str, msg: WsInboundMsg, state
                 if runtime.chrome_sessions.get_cloned(guild) is .Some(sess) {
                     let next = sess.clone()
                     next.last_error = "${msg.kind}: ${msg.message}"
+                    if ws_player_fatal(msg.kind) is .Some(_) {
+                        next.fatal = true
+                    }
                     runtime.chrome_sessions.insert(guild, next)
                 }
             }
@@ -312,6 +340,11 @@ priv fn handle_ws_player_msg(fd: std.os.Fd, token: str, msg: WsInboundMsg, state
                 if runtime.chrome_sessions.get_cloned(guild) is .Some(sess) {
                     let next = sess.clone()
                     next.paused = msg.paused
+                    next.stopped = msg.stopped
+                    next.position_ms = msg.position_ms
+                    if msg.track is .Some(track) {
+                        next.track_uri = track.uri.clone()
+                    }
                     if chrome_player_volume(msg.volume) is .Some(v) {
                         next.volume = (v * 100.0).to_i64()
                     }
@@ -319,10 +352,23 @@ priv fn handle_ws_player_msg(fd: std.os.Fd, token: str, msg: WsInboundMsg, state
                 }
             }
         }
+        return
+    }
+    if msg.type == "position_tick" {
+        std.sync.Shared.with_mutex(state) { mut runtime =>
+            if runtime.player_tokens.get_cloned(token) is .Some(guild) {
+                if runtime.chrome_sessions.get_cloned(guild) is .Some(sess) {
+                    let next = sess.clone()
+                    next.position_ms = msg.position_ms
+                    next.paused = msg.paused
+                    runtime.chrome_sessions.insert(guild, next)
+                }
+            }
+        }
     }
 }
 
-priv fn handle_client(move fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Net, http.Client, std.sys.Fs, std.sys.Clock } {
+priv fn handle_client_mode(move fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, player_only: bool) -> () needs { std.sys.Net, http.Client, std.sys.Fs, std.sys.Clock } {
     let (head, buf) = try { read_http_head(fd)? } catch {
         err => {
             std.sys.Net.close_quiet(move fd)
@@ -331,6 +377,16 @@ priv fn handle_client(move fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<
     }
     let (method, path, query) = request_line_parts(head)
     let cfg = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.clone() }
+    if player_only && !(path.starts_with("/player/") || path.starts_with("/ws/")) {
+        let _ = try { write_http(fd, 404, "text/plain; charset=utf-8", "not found", "")? } catch { err => () }
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    if !player_only && (path.starts_with("/player/") || path.starts_with("/ws/")) {
+        let _ = try { write_http(fd, 404, "text/plain; charset=utf-8", "not found", "")? } catch { err => () }
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
     let reply = oauth_http_reply(method, path, query, cfg.clone(), runtime_metrics(state))
     if reply.content_type == "oauth-callback" {
         let done = handle_oauth_callback(state, reply.body)
@@ -352,6 +408,12 @@ priv fn handle_client(move fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<
     if reply.content_type == "player-ws" {
         if lookup_chrome_by_token(state, reply.body) is .None {
             let _ = try { write_http(fd, 404, "text/plain; charset=utf-8", "not found", "")? } catch { err => () }
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        let origin = header_value(head, "Origin")
+        if !websocket_origin_ok(origin) {
+            let _ = try { write_http(fd, 403, "text/plain; charset=utf-8", "forbidden origin", "")? } catch { err => () }
             std.sys.Net.close_quiet(move fd)
             return
         }
@@ -385,27 +447,81 @@ priv fn handle_client(move fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<
     std.sys.Net.close_quiet(move fd)
 }
 
-pub fn serve_oauth_and_player(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Net, http.Client, std.sys.Fs, std.sys.Clock, std.Log } {
+pub fn serve_oauth_and_player(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Net, std.sys.Poll, http.Client, std.sys.Fs, std.sys.Clock, std.Log } {
     let addr = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.spotify_oauth_listen_addr.clone() }
     let port = parse_listen_port(addr)
-    let listener = try { http.listen(port)? } catch {
+    let bind = parse_listen_addr(addr)
+    let listener = try { http.listen_on(bind, port)? } catch {
         err => {
-            std.Log.error("failed to listen for Spotify OAuth/player HTTP: $err")
+            std.Log.error("failed to listen for Spotify OAuth HTTP: $err")
             return
         },
     }
-    std.Log.info("Spotify OAuth callback and player servers listening on port ${port}")
+    let player_ln = try { http.listen_on(http.LOOPBACK, 0)? } catch {
+        err => {
+            std.Log.error("failed to listen for player HTTP: $err")
+            std.sys.Net.close_quiet(move listener)
+            return
+        },
+    }
+    let player_port = try { std.sys.Net.local_port(player_ln)? } catch {
+        err => 0,
+    }
+    std.sync.Shared.with_mutex(state) { mut runtime => runtime.player_port = player_port }
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch { err => () }
+    try { std.sys.Net.set_nonblocking(player_ln, true)? } catch { err => () }
+    std.Log.info("Spotify OAuth listening on port ${port}; player server on 127.0.0.1:${player_port}")
+    let poller = try { std.sys.Poll.open()? } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Net.close_quiet(move player_ln)
+            return
+        },
+    }
+    let interest = std.sys.Interest.of(.Readable)
+    try { std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, interest)? } catch { err => () }
+    try { std.sys.Poll.register_fd(mut poller, player_ln.borrow(), std.sys.Token { raw: 2 }, interest)? } catch { err => () }
     loop {
-        let fd = try { std.sys.Net.accept(listener)? } catch {
-            err => continue,
-        }
-        handle_client(move fd, state)
         let stop = std.sync.Shared.with_mutex(state) { runtime => runtime.stop_http }
         if stop {
             break
         }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(100000000))? } catch { err => 0 }
+        for ev in events {
+            if ev.token.raw == 1 {
+                accept_ready(listener, state, false)
+            } else if ev.token.raw == 2 {
+                accept_ready(player_ln, state, true)
+            }
+        }
+        if events.is_empty() {
+            accept_ready(listener, state, false)
+            accept_ready(player_ln, state, true)
+        }
     }
+    try { std.sys.Poll.close(mut poller)? } catch { err => () }
     std.sys.Net.close_quiet(move listener)
+    std.sys.Net.close_quiet(move player_ln)
+}
+
+priv fn accept_ready(listener: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, player_only: bool) -> () needs { std.sys.Net, http.Client, std.sys.Fs, std.sys.Clock } {
+    let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch {
+        err => return,
+    }
+    if player_only {
+        handle_player_client(move fd, state)
+    } else {
+        handle_oauth_client(move fd, state)
+    }
+}
+
+priv fn handle_oauth_client(move fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Net, http.Client, std.sys.Fs, std.sys.Clock } {
+    handle_client_mode(move fd, state, false)
+}
+
+priv fn handle_player_client(move fd: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Net, http.Client, std.sys.Fs, std.sys.Clock } {
+    handle_client_mode(move fd, state, true)
 }
 
 pub fn wake_oauth_http(port: u16) -> () needs { std.sys.Net } {

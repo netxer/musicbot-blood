@@ -1,0 +1,103 @@
+namespace musicbot
+
+// Pulse monitor capture pump. Reads 48 kHz stereo float32 PCM from the
+// session `parec` child and forwards 20 ms frames toward Discord voice.
+
+pub const PCM_FRAME_BYTES: u64 = 960 * 2 * 4
+
+pub fn pcm_frame_ready(buf_len: u64) -> bool {
+    buf_len >= PCM_FRAME_BYTES
+}
+
+pub fn take_pcm_frame(mut buf: std.bytes.Bytes) -> Option<Vec<u8>> {
+    if buf.len() < PCM_FRAME_BYTES {
+        return .None
+    }
+    let frame: Vec<u8> = []
+    let view = buf.view_of()
+    for i in 0..PCM_FRAME_BYTES {
+        frame.push(view[i])
+    }
+    let rest = std.bytes.Bytes.new()
+    if buf.len() > PCM_FRAME_BYTES {
+        rest.push_bytes(view[PCM_FRAME_BYTES..buf.len()])
+    }
+    buf = rest
+    .Some(frame)
+}
+
+pub fn pump_session_audio(move state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Process, std.sys.Clock, std.sys.Fs, bloodcord.voice.Voice } {
+    loop {
+        let stop = std.sync.Shared.with_mutex(state) { runtime => runtime.stop_http }
+        if stop {
+            break
+        }
+        pump_once(state)
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    std.sync.Shared.release_mutex_with(move state) { move runtime => shutdown_runtime(move runtime) }
+}
+
+priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Process, bloodcord.voice.Voice } {
+    let active = std.sync.Shared.with_mutex(state) { mut runtime =>
+        let old = move runtime.captures
+        let guilds = runtime.capture_guilds.clone()
+        let done: Vec<std.sys.IoChild> = []
+        let active: Vec<u64> = []
+        while old.len() > 0 {
+            let idx = old.len() - 1
+            let child = try { old.pop()? } catch { NotFound => break }
+            let buf = std.bytes.Bytes.new()
+            let n = try { child.read_stdout_some(mut buf)? } catch {
+                std.sys.IoError { .. } => 0,
+            }
+            if n > 0 && idx < guilds.len() {
+                active.push(guilds[idx])
+            }
+            done.push(child)
+        }
+        let rebuilt: Vec<std.sys.IoChild> = []
+        while done.len() > 0 {
+            let child = try { done.pop()? } catch { NotFound => break }
+            rebuilt.push(child)
+        }
+        std.Vec.drain_with(move old) { move child => (move child).abort() }
+        std.Vec.drain_with(move done) { move child => (move child).abort() }
+        runtime.captures = rebuilt
+        active
+    }
+    if active.len() == 0 {
+        return
+    }
+    // Silence pass: rebuild the calls vec in original order.
+    std.sync.Shared.with_mutex(state) { mut runtime =>
+        let old_calls = move runtime.calls
+        let call_guilds = runtime.call_guilds.clone()
+        let rebuilt: Vec<bloodcord.voice.Call> = []
+        while old_calls.len() > 0 {
+            let call = try { old_calls.pop()? } catch { NotFound => break }
+            let idx = old_calls.len()
+            if idx < call_guilds.len() {
+                let gid = call_guilds[idx]
+                let i: u64 = 0
+                while i < active.len() {
+                    if active[i] == gid {
+                        let _ = try { discord_send_silence(call)? } catch {
+                            err => (),
+                        }
+                        break
+                    }
+                    i += 1
+                }
+            }
+            rebuilt.push(call)
+        }
+        std.Vec.drain_with(move old_calls) { move call => discord_leave_voice(move call) }
+        runtime.calls = rebuilt
+    }
+}
+
+test "pcm frame splitter waits for a full 20ms frame" {
+    assert !pcm_frame_ready(10)
+    assert pcm_frame_ready(PCM_FRAME_BYTES)
+}

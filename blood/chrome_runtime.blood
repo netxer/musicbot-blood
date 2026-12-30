@@ -17,17 +17,27 @@ pub fn render_session_player_page(session_token: str, device_name: str, initial_
     render_player_page(player_page_html(), PlayerPageConfig { session_token: session_token.clone(), device_name: device_name.clone(), initial_volume })
 }
 
-pub fn chrome_process_env(chrome_display: str, sink_name: str) -> Vec<str> {
-    let base: Vec<str> = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/tmp"]
+pub fn snapshot_process_env() -> Vec<str> needs { std.sys.Env } {
+    let base: Vec<str> = []
+    for raw in std.os.environ_bytes() {
+        let entry = std.text.from_utf8_lossy(raw.view_of())
+        if !entry.is_empty() {
+            base.push(entry)
+        }
+    }
+    base
+}
+
+pub fn chrome_process_env(base: Vec<str>, chrome_display: str, sink_name: str) -> Vec<str> {
     with_env_overrides(base, chrome_player_env(chrome_display, sink_name))
 }
 
-pub fn spawn_chrome_player(chrome_bin: str, profile_dir: str, player_url: str, chrome_display: str, sink_name: str) -> std.sys.IoChild needs { std.sys.Process } fails { ChromeRuntimeError } {
+pub fn spawn_chrome_player(chrome_bin: str, profile_dir: str, player_url: str, chrome_display: str, sink_name: str, base_env: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { ChromeRuntimeError } {
     let cmd = std.sys.command(chrome_bin)
     for a in chrome_player_args(profile_dir, player_url) {
         std.sys.arg(mut cmd, a)
     }
-    cmd.env = .Some(chrome_process_env(chrome_display, sink_name))
+    cmd.env = .Some(chrome_process_env(base_env, chrome_display, sink_name))
     try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true })?
     } catch {

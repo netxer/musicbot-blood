@@ -12,11 +12,23 @@ pub struct ChromeSession {
     pub sink_name: str
     pub sink_module_id: i64
     pub chrome_pid: u32
+    pub capture_pid: u32
+    pub profile_dir: str
     pub device_id: str
     pub ready: bool
     pub paused: bool
+    pub stopped: bool
     pub volume: i64
     pub last_error: str
+    pub fatal: bool
+    pub track_uri: str
+    pub position_ms: i64
+}
+
+pub struct StartedChrome {
+    pub session: ChromeSession
+    pub capture: std.sys.IoChild
+    pub chrome: std.sys.IoChild
 }
 
 @derive(Show)
@@ -34,7 +46,7 @@ priv fn chrome_session_lookup(sessions: Map<str, ChromeSession>, guild_id: u64) 
     sessions.get_cloned("${guild_id}")
 }
 
-pub fn start_chrome_session(cfg: Config, user_id: u64, guild_id: u64, internal_base_url: str) -> ChromeSession needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { SessionStartError } {
+pub fn start_chrome_session(cfg: Config, user_id: u64, guild_id: u64, internal_base_url: str, session_token: str, base_env: Vec<str>) -> StartedChrome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { SessionStartError } {
     let uid = "${user_id}"
     let _ = try { access_token_for_user(cfg, uid)? } catch {
         SpotifyError.NotLinked => fail .NotLinked,
@@ -67,55 +79,41 @@ pub fn start_chrome_session(cfg: Config, user_id: u64, guild_id: u64, internal_b
             fail .Store { detail: "start parec failed" }
         },
     }
-    let capture_detached = (move capture).detach()
-    match capture_detached {
-        .Ok(_) => (),
-        .Err(failed) => {
-            let held = move failed
-            (move held.child).abort()
-        },
-    }
-    let session_token = try { random_hex(16)? } catch {
-        err => {
-            ignore_unload(module_id)
-            fail .Random { detail: "generate session token failed" }
-        },
-    }
     let profile_dir = try { make_chrome_profile_dir(cfg.data_dir, session_token)? } catch {
         err => {
+            (move capture).abort()
             ignore_unload(module_id)
             fail .Chrome(err)
         },
     }
     let player_url = chrome_player_url(internal_base_url, session_token)
-    let child = try { spawn_chrome_player(cfg.chrome_bin, profile_dir, player_url, cfg.chrome_display, sink_name)? } catch {
+    let chrome = try { spawn_chrome_player(cfg.chrome_bin, profile_dir, player_url, cfg.chrome_display, sink_name, base_env)? } catch {
         err => {
+            (move capture).abort()
             ignore_unload(module_id)
             fail .Chrome(err)
         },
     }
-    let pid = child.pid()
-    let child_detached = (move child).detach()
-    match child_detached {
-        .Ok(_) => (),
-        .Err(failed) => {
-            let held = move failed
-            (move held.child).abort()
-        },
-    }
-    ChromeSession {
+    let session = ChromeSession {
         guild_id,
         user_id,
-        session_token,
+        session_token: session_token.clone(),
         sink_name,
         sink_module_id: module_id,
-        chrome_pid: pid,
+        chrome_pid: chrome.pid(),
+        capture_pid: capture.pid(),
+        profile_dir,
         device_id: "",
         ready: false,
         paused: true,
+        stopped: true,
         volume: cfg.spotify_initial_volume,
         last_error: "",
+        fatal: false,
+        track_uri: "",
+        position_ms: 0,
     }
+    StartedChrome { session, capture, chrome }
 }
 
 priv fn ignore_unload(module_id: i64) -> () needs { std.sys.Process } {
@@ -125,13 +123,26 @@ priv fn ignore_unload(module_id: i64) -> () needs { std.sys.Process } {
     }
 }
 
-pub fn stop_chrome_session(move sess: ChromeSession) -> () needs { std.sys.Process } {
+pub fn stop_chrome_session(move sess: ChromeSession) -> () needs { std.sys.Process, std.sys.Fs } {
     if sess.chrome_pid > 0 {
         try { std.sys.Process.kill(sess.chrome_pid.to_u64(), 15)? } catch {
             std.os.Errno { .. } => (),
         }
+        try { std.sys.Process.kill(sess.chrome_pid.to_u64(), 9)? } catch {
+            std.os.Errno { .. } => (),
+        }
+    }
+    if sess.capture_pid > 0 {
+        try { std.sys.Process.kill(sess.capture_pid.to_u64(), 15)? } catch {
+            std.os.Errno { .. } => (),
+        }
     }
     ignore_unload(sess.sink_module_id)
+    if !sess.profile_dir.is_empty() {
+        try { std.sys.Fs.remove_tree(sess.profile_dir)? } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
 }
 
 pub fn session_start_error_text(err: SessionStartError) -> str {

@@ -23,6 +23,13 @@ pub struct BotRuntime {
     pub chrome_sessions: Map<str, ChromeSession>
     pub player_tokens: Map<str, str>
     pub stop_http: bool
+    pub player_port: u16
+    pub chrome_base_env: Vec<str>
+    pub capture_guilds: Vec<u64>
+    pub captures: Vec<std.sys.IoChild>
+    pub chrome_guilds: Vec<u64>
+    pub chromes: Vec<std.sys.IoChild>
+    pub now_playing: Map<str, QueueItem>
 }
 
 @derive(bloodcord.Options)
@@ -106,7 +113,7 @@ priv const CMD_STATUS: bloodcord.Command<()> = bloodcord.Command { name: "status
 priv const CMD_BENCHMARKS: bloodcord.Command<BenchmarkOpts> = bloodcord.Command { name: "benchmarks", description: "Show recent per-song playback duration, jitter, and CPU benchmarks", options: BenchmarkOpts.options(count: .{ description: "Number of recent tracks to show (1-10, default 5)" }) }
 priv const CMD_INVITE: bloodcord.Command<InviteOpts> = bloodcord.Command { name: "invite", description: "Get a link and button to add this bot to a Discord server", options: InviteOpts.options(public: .{ description: "Post the invite link visibly in this channel (default: only visible to you)" }) }
 
-pub fn shutdown_runtime(move runtime: BotRuntime) -> () needs { std.sys.Process } {
+pub fn shutdown_runtime(move runtime: BotRuntime) -> () needs { std.sys.Process, std.sys.Fs } {
     let guilds = runtime.call_guilds.clone()
     let chrome_keys: Vec<str> = []
     for key in runtime.chrome_sessions.keys_view() {
@@ -122,6 +129,12 @@ pub fn shutdown_runtime(move runtime: BotRuntime) -> () needs { std.sys.Process 
         }
     }
     held.stop_http = true
+    std.Vec.drain_with(move held.captures) { move child =>
+        (move child).abort()
+    }
+    std.Vec.drain_with(move held.chromes) { move child =>
+        (move child).abort()
+    }
     std.Vec.drain_with(move held.calls) { move call =>
         discord_leave_voice(move call)
     }
@@ -129,7 +142,7 @@ pub fn shutdown_runtime(move runtime: BotRuntime) -> () needs { std.sys.Process 
 
 pub fn bot_runtime_new(move cfg: Config) -> BotRuntime {
     let access = access_control(cfg.guild_ids.clone(), cfg.allowed_user_ids.clone(), cfg.allowed_role_ids.clone())
-    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0, pending_links: Map.new(), pending_states: Map.new(), chrome_sessions: Map.new(), player_tokens: Map.new(), stop_http: false }
+    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0, pending_links: Map.new(), pending_states: Map.new(), chrome_sessions: Map.new(), player_tokens: Map.new(), stop_http: false, player_port: 0, chrome_base_env: [], capture_guilds: [], captures: [], chrome_guilds: [], chromes: [], now_playing: Map.new() }
 }
 
 priv fn drop_call(mut runtime: BotRuntime, guild_id: u64) {
@@ -482,30 +495,60 @@ priv fn join_conflict_reply(conflict: JoinConflict, channel_id: u64, owner_user_
     }
 }
 
-priv fn start_guild_chrome(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, user_id: u64) -> () needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn start_guild_chrome(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, user_id: u64) -> str needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let cfg = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.clone() }
-    let port = parse_listen_port(cfg.spotify_oauth_listen_addr)
-    let started = try { start_chrome_session(cfg, user_id, guild_id, internal_player_base(port))? } catch {
+    let env = std.sync.Shared.with_mutex(state) { runtime => runtime.chrome_base_env.clone() }
+    let player_port = std.sync.Shared.with_mutex(state) { runtime => runtime.player_port }
+    let token = try { random_hex(16)? } catch {
+        std.os.Errno { .. } => return "generate session token failed",
+    }
+    std.sync.Shared.with_mutex(state) { mut runtime =>
+        runtime.player_tokens.insert(token.clone(), "${guild_id}")
+        runtime.chrome_sessions.insert("${guild_id}", ChromeSession { guild_id, user_id, session_token: token.clone(), sink_name: "", sink_module_id: 0, chrome_pid: 0, capture_pid: 0, profile_dir: "", device_id: "", ready: false, paused: true, stopped: true, volume: runtime.cfg.spotify_initial_volume, last_error: "", fatal: false, track_uri: "", position_ms: 0 })
+    }
+    let started = try { start_chrome_session(cfg, user_id, guild_id, internal_player_base(player_port), token.clone(), env)? } catch {
         err => {
             std.sync.Shared.with_mutex(state) { mut runtime =>
-                runtime.chrome_sessions.insert("${guild_id}", ChromeSession { guild_id, user_id, session_token: "", sink_name: "", sink_module_id: 0, chrome_pid: 0, device_id: "", ready: false, paused: true, volume: runtime.cfg.spotify_initial_volume, last_error: session_start_error_text(err) })
+                let _ = runtime.player_tokens.remove(token)
+                runtime.chrome_sessions.insert("${guild_id}", ChromeSession { guild_id, user_id, session_token: "", sink_name: "", sink_module_id: 0, chrome_pid: 0, capture_pid: 0, profile_dir: "", device_id: "", ready: false, paused: true, stopped: true, volume: runtime.cfg.spotify_initial_volume, last_error: session_start_error_text(err), fatal: true, track_uri: "", position_ms: 0 })
             }
-            return
+            return session_start_error_text(err)
         },
     }
     std.sync.Shared.with_mutex(state) { mut runtime =>
-        if runtime.chrome_sessions.get_cloned("${guild_id}") is .Some(old) {
-            if !old.session_token.is_empty() {
-                let _ = runtime.player_tokens.remove(old.session_token)
-            }
-            stop_chrome_session(old)
-        }
-        runtime.player_tokens.insert(started.session_token.clone(), "${guild_id}")
-        runtime.chrome_sessions.insert("${guild_id}", started)
+        runtime.capture_guilds.push(guild_id)
+        runtime.captures.push(move started.capture)
+        runtime.chrome_guilds.push(guild_id)
+        runtime.chromes.push(move started.chrome)
+        runtime.chrome_sessions.insert("${guild_id}", started.session)
     }
+    wait_chrome_ready(state, guild_id)
 }
 
-priv fn stop_guild_chrome(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64) -> () needs { std.sys.Process } {
+priv fn wait_chrome_ready(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64) -> str needs { std.sys.Clock } {
+    let started = now_ns()
+    loop {
+        let snap = std.sync.Shared.with_mutex(state) { runtime => runtime.chrome_sessions.get_cloned("${guild_id}") }
+        if snap is .Some(sess) {
+            if sess.ready {
+                return ""
+            }
+            if sess.fatal {
+                return sess.last_error.clone()
+            }
+        }
+        if now_ns() - started >= SESSION_START_TIMEOUT_NS {
+            return "timed out waiting for Spotify Web Playback SDK"
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+        if now_ns() < started {
+            return "timed out waiting for Spotify Web Playback SDK"
+        }
+    }
+    "timed out waiting for Spotify Web Playback SDK"
+}
+
+priv fn stop_guild_chrome(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64) -> () needs { std.sys.Process, std.sys.Fs } {
     std.sync.Shared.with_mutex(state) { mut runtime =>
         if runtime.chrome_sessions.get_cloned("${guild_id}") is .Some(sess) {
             if !sess.session_token.is_empty() {
@@ -513,6 +556,31 @@ priv fn stop_guild_chrome(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, gu
             }
             let _ = runtime.chrome_sessions.remove("${guild_id}")
             stop_chrome_session(sess)
+        }
+        drop_child(mut runtime.capture_guilds, mut runtime.captures, guild_id)
+        drop_child(mut runtime.chrome_guilds, mut runtime.chromes, guild_id)
+    }
+}
+
+priv fn drop_child(mut guilds: Vec<u64>, mut children: Vec<std.sys.IoChild>, guild_id: u64) -> () needs { std.sys.Process } {
+    let old_g = move guilds
+    let old_c = move children
+    guilds = []
+    children = []
+    let gids: Vec<u64> = []
+    while old_g.len() > 0 {
+        let gid = try { old_g.pop()? } catch { NotFound => break }
+        gids.push(gid)
+    }
+    let i: u64 = 0
+    std.Vec.drain_with(move old_c) { move child =>
+        let gid = if i < gids.len() { gids[gids.len() - 1 - i] } else { 0 }
+        i += 1
+        if gid == guild_id {
+            (move child).abort()
+        } else {
+            guilds.push(gid)
+            children.push(move child)
         }
     }
 }
@@ -574,7 +642,11 @@ priv fn handle_join(cmd: bloodcord.SlashCommand<JoinOpts>, state: std.sync.Share
         edit_text(cmd.interaction, join_audio_only_message("${channel_id}"))?
         return
     }
-    start_guild_chrome(state, guild_id, user_id)
+    let start_err = start_guild_chrome(state, guild_id, user_id)
+    if !start_err.is_empty() {
+        edit_text(cmd.interaction, session_start_error_message(start_err.contains("expired"), start_err.contains("Premium"), start_err.contains("/link"), false, start_err))?
+        return
+    }
     let device = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.spotify_device_name.clone() }
     edit_text(cmd.interaction, join_spotify_message("${channel_id}", "${user_id}", device))?
 }
@@ -630,12 +702,16 @@ priv fn handle_rejoin(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<st
         registry_set(mut runtime.sessions, GuildSession { guild_id, channel_id, owner_user_id: user_id, audio_only })
     }
     if !audio_only {
-        start_guild_chrome(state, guild_id, user_id)
+        let start_err = start_guild_chrome(state, guild_id, user_id)
+        if !start_err.is_empty() {
+            edit_text(cmd.interaction, session_start_error_message(start_err.contains("expired"), start_err.contains("Premium"), start_err.contains("/link"), false, start_err))?
+            return
+        }
     }
     edit_text(cmd.interaction, rejoin_message("${channel_id}", rec, ""))?
 }
 
-priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, bloodcord.voice.Voice, std.sys.Process } fails { bloodcord.ApiError } {
+priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, bloodcord.voice.Voice, std.sys.Process, std.sys.Fs } fails { bloodcord.ApiError } {
     let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
     let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
     let .Some(user_id) = require_user(cmd.interaction)? else { return }
@@ -871,7 +947,33 @@ priv fn playback_control(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, gui
         LinkFlowError.Http(inner) => return spotify_http_error_text(inner),
         LinkFlowError.Store { detail } => return detail,
     }
-    let result = try {
+    let first = run_playback_action(token, device, action, position_ms)
+    if first != "auth-retry" {
+        return first
+    }
+    let fresh = try { force_refresh_token(cfg, "${owner}")? } catch {
+        SpotifyError.AuthExpired => return "Your Spotify login expired or was revoked. Run `/unlink` and then `/link` to reconnect.",
+        SpotifyError.NotLinked => return "nothing is currently playing",
+        SpotifyError.AlreadyLinked => return "already linked",
+        SpotifyError.PremiumRequired => return "premium required",
+        SpotifyError.NoMatch => return "no match",
+        SpotifyError.InvalidUserId { .. } => return "invalid user",
+        LinkFlowError.Http(inner) => return spotify_http_error_text(inner),
+        LinkFlowError.Store { detail } => return detail,
+        LinkFlowError.AlreadyLinked => return "already linked",
+        LinkFlowError.InvalidCallback => return "invalid callback",
+        LinkFlowError.MissingState => return "missing state",
+        LinkFlowError.NoPending => return "no pending link",
+        LinkFlowError.Expired => return "link expired",
+        LinkFlowError.Denied { desc } => return desc,
+        LinkFlowError.MissingCode => return "missing code",
+        LinkFlowError.InvalidUser => return "invalid user",
+    }
+    run_playback_action(fresh, device, action, position_ms)
+}
+
+priv fn run_playback_action(token: str, device: str, action: str, position_ms: i64) -> str needs { http.Client } {
+    try {
         if action == "pause" {
             player_pause(token, device)?
         } else if action == "resume" {
@@ -884,14 +986,19 @@ priv fn playback_control(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, gui
             player_previous(token, device)?
         } else if action == "volume" {
             player_set_volume(token, device, position_ms)?
+        } else if action == "queue" {
+            player_add_to_queue(token, device, "")?
         }
         ""
     } catch {
-        SpotifyHttpError.Player(SpotifyPlayerAPIError.AuthExpired) => "Your Spotify login expired or was revoked. Run `/unlink` and then `/link` to reconnect.",
+        SpotifyHttpError.Player(SpotifyPlayerAPIError.AuthExpired) => "auth-retry",
         SpotifyHttpError.Player(SpotifyPlayerAPIError.NoActiveDevice) => "nothing is currently playing",
-        err => spotify_http_error_text(err),
+        SpotifyHttpError.Player(inner) => spotify_http_error_text(.Player(inner)),
+        SpotifyHttpError.Transport { detail } => detail,
+        SpotifyHttpError.Oauth(inner) => spotify_http_error_text(.Oauth(inner)),
+        SpotifyHttpError.Search { status, body } => "spotify search HTTP ${status}: ${body}",
+        SpotifyHttpError.NoMatch => "no matching Spotify track",
     }
-    result
 }
 
 priv fn handle_pause(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, http.Client, std.sys.Fs, std.sys.Clock } fails { bloodcord.ApiError } {
