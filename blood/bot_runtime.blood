@@ -821,9 +821,9 @@ priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std
 priv fn fetch_youtube_track(url: str) -> Option<ResolvedTrack> needs { http.Client } {
     let .Some(video_id) = extract_youtube_video_id(url) else { return .None }
     let canonical = canonical_youtube_url(video_id)
-    let oembed = try { http.Client.get("https://www.youtube.com/oembed?url=${query_escape(canonical)}&format=json", http.RequestOptions { max_response_bytes: .Some(1048576) })? } catch { err => return .None }
-    if oembed.status.to_i64() == 200 {
-        let parsed: Option<ResolvedTrack> = try { .Some(parse_youtube_oembed(client_body_text(oembed), canonical)?) } catch { err => .None }
+    let oembed: Option<http.ClientResponse> = try { .Some(http.Client.get("https://www.youtube.com/oembed?url=${query_escape(canonical)}&format=json", http.RequestOptions { max_response_bytes: .Some(1048576) })?) } catch { err => .None }
+    if oembed is .Some(resp) && resp.status.to_i64() == 200 {
+        let parsed: Option<ResolvedTrack> = try { .Some(parse_youtube_oembed(client_body_text(resp), canonical)?) } catch { err => .None }
         if parsed is .Some(track) {
             return .Some(track)
         }
