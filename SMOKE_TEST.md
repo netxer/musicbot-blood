@@ -36,7 +36,7 @@ docker run --rm musicbot
 
 Expect: entrypoint prints `Widevine CDM verified`, starts Xvfb and
 PulseAudio, then the bot exits with a config error for the missing
-`DISCORD_TOKEN`. It must not hang or panic. Capture the log:
+`DISCORD_TOKEN`. It must not hang or panic. Capture the log (Bash):
 
 ```bash
 set -o pipefail
@@ -82,11 +82,14 @@ Record pass/fail for each, with the log lines around it.
    queued item.
 6. `/leave` — expect the bot to leave the voice channel and tear down
    the session.
-7. (Optional, restart resume) Queue a track, play part of it, run
-   `docker compose restart` — expect automatic recovery to resume the
-   same track at a similar position without `/rejoin`. Then `/leave`
-   and run `/rejoin` separately; expect the bot to rejoin and resume
-   the last played track.
+7. (BLOCKED — restart / `/rejoin` resume) Do not expect automatic
+   resume after `docker compose restart`, or a successful `/rejoin`:
+   startup only calls `store_init()` and builds a fresh runtime
+   (`blood/main.blood:17,27`), `bot_runtime_new` starts
+   `last_playback` empty, and nothing populates or loads it from
+   SQLite — `/rejoin` reads only that in-memory map and replies
+   `REJOIN_NO_TRACK_MSG`. Re-check this step only after runtime
+   restore is implemented.
 
 ## Reporting
 
