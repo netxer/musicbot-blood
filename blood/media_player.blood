@@ -332,7 +332,7 @@ priv fn pump_direct_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { 
         let start_pos = pipe.opts.start_pos_ms
         let track_url = pipe.opts.track_url.clone()
             let queue_id = pipe.opts.queue_id
-        let fallback = MediaStartOptions { queue_id: 0, source: pipe.opts.source, sink_name: pipe.opts.sink_name.clone(), track_url: pipe.opts.track_url.clone(), stream_url: pipe.opts.stream_url.clone(), http_headers: pipe.opts.http_headers.clone(), start_pos_ms: pipe.opts.start_pos_ms, initial_volume: pipe.opts.initial_volume, normalize_loudness: pipe.opts.normalize_loudness, cookies_path: pipe.opts.cookies_path.clone(), cookies_exists: pipe.opts.cookies_exists }
+        let fallback = MediaStartOptions { queue_id, source: pipe.opts.source, sink_name: pipe.opts.sink_name.clone(), track_url: pipe.opts.track_url.clone(), stream_url: pipe.opts.stream_url.clone(), http_headers: pipe.opts.http_headers.clone(), start_pos_ms: pipe.opts.start_pos_ms, initial_volume: pipe.opts.initial_volume, normalize_loudness: pipe.opts.normalize_loudness, cookies_path: pipe.opts.cookies_path.clone(), cookies_exists: pipe.opts.cookies_exists }
         close_pipe(move pipe)
         if result.bytes_total == 0 && !fallback.track_url.trim().is_empty() {
             let fresh = try { start_media_pipeline_stage(guild_id, fallback, true)? } catch {
