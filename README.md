@@ -5,10 +5,10 @@ A Discord music bot written in Blood supporting **Spotify Connect** (via the off
 ## Features
 
 - **Spotify Connect (Web Playback SDK + Widevine DRM)**: Each Discord user can link their own Spotify Premium account via `/link` (OAuth2 tokens are stored per user under `/data/users/<discord_user_id>/oauth.json` and automatically refreshed). Uses Google Chrome's bundled Widevine CDM rather than legacy raw AES keys, so newly created and non-grandfathered Spotify Premium accounts work normally.
-- **SoundCloud playback (`yt-dlp` + `ffmpeg`)**: Queue SoundCloud tracks into a per-server PulseAudio sink via a direct `ffmpeg` stream, falling back to the `yt-dlp` | `ffmpeg` pipe stage when the direct stream produces no audio. Volume and position are tracked live during playback.
+- **SoundCloud playback (`yt-dlp` + `ffmpeg`)**: Queue SoundCloud tracks into a per-server PulseAudio sink via the `yt-dlp` | `ffmpeg` pipe stage (both production start sites pass no direct stream URL; a direct `ffmpeg` branch exists for when one is supplied). Volume and position are tracked live during playback.
 - **YouTube single-video matching**: A YouTube video link is resolved via oEmbed (watch-page HTML fallback), its metadata is cleaned, and it is matched through Spotify search when a Spotify account is linked. Unresolvable inputs — including YouTube playlists and unlinked sessions — stay queue-only; YouTube audio is never streamed directly.
 - **Spotify-free `/join`**: `/join` works even if you have not linked a Spotify account — the bot joins in lightweight SoundCloud-only mode (isolated PulseAudio sink + Opus pipeline, no Chrome process or Spotify OAuth token required).
-- **SQLite queue persistence**: The per-server FIFO playback queue is persisted in `/data/musicbot.db`. Supports play-next insertion (`play_next:true`), `/move`, `/remove`, `/shuffle`, and `/clear`. Restart / `/rejoin` position resume is not yet wired: startup does not load `last_playback` from SQLite, so `/rejoin` currently reports no track after a restart.
+- **In-memory queue**: The per-server FIFO playback queue lives in runtime memory and is lost on restart. The SQLite store at `/data/musicbot.db` is initialized at startup, but queue persistence is not yet wired into the runtime, and startup does not load `last_playback` — so restart / `/rejoin` position resume is not yet implemented. Supports play-next insertion (`play_next:true`), `/move`, `/remove`, `/shuffle`, and `/clear`.
 - **Audio quality & jitter resilience**:
   - End-to-end `48 kHz` stereo `float32le` PulseAudio (`soxr-hq` resampling) into `libopus` (fullband, complexity 10, music signal tuning).
   - **1-second audio prebuffer** (`50 × 20 ms` frames) with phase-locked RTP pacing to absorb network/decode jitter.
@@ -38,7 +38,7 @@ A Discord music bot written in Blood supporting **Spotify Connect** (via the off
 3. Under **User Management**, add up to **5 Spotify Premium accounts** allowed to link (Spotify Development Mode cap).
 4. Copy the **Client ID** and **Client Secret**.
 
-> Note: Individual Discord users do **not** need to run `/link` for SoundCloud playback — `/join` automatically starts in SoundCloud-only mode when no Spotify account is linked. YouTube and search queries need a linked Spotify account to resolve; without one they stay queue-only.
+> Note: Individual Discord users do **not** need to run `/link` for SoundCloud playback — `/join` automatically starts in SoundCloud-only mode when no Spotify account is linked. YouTube and search queries need a linked Spotify account to resolve; without one, search queries are rejected and YouTube links stay queue-only.
 
 ### 3. Configure `.env`
 
