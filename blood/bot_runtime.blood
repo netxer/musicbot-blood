@@ -857,8 +857,12 @@ priv fn start_external_media(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>,
         err => return false,
     }
     std.sync.Shared.with_mutex(state) { mut runtime =>
+        // Re-read the latest volume under the lock: /volume may
+        // have run during the spawn above.
+        let latest = runtime.chrome_sessions.get_cloned("${guild_id}")
+        let volume = if latest is .Some(current) { current.volume } else { sess.volume }
         runtime.media_stop.insert(guild_id, false)
-        runtime.media_control.insert(guild_id, MediaControl { volume_percent: sess.volume, position_ms: 0 })
+        runtime.media_control.insert(guild_id, MediaControl { volume_percent: volume, position_ms: 0 })
         runtime.media_pipelines.push(pipe)
     }
     true
