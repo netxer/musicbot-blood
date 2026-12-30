@@ -15,6 +15,7 @@ Package {
     ffi: Ffi {
         symbols: ["opus_encoder_create", "opus_encode_float", "opus_encoder_ctl", "opus_encoder_destroy", "opus_strerror"]
         windows: Link { libs: ["opus"], lib_dirs: ["vendor/lib"] }
+        linux: Link { libs: ["opus"] }
     }
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }

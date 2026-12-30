@@ -17,44 +17,40 @@ concurrency:
 
 jobs:
   test:
-    name: Go Vet & Race Tests
+    name: Blood Check & Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Cache native Opus apt packages
-        id: cache-apt
-        uses: actions/cache@v6
-        with:
-          path: ~/apt-opus-debs
-          key: ${{ runner.os }}-apt-opus-v2
-
-      - name: Install native Opus dependencies
+      - name: Install native build dependencies
         run: |
-          if [ "${{ steps.cache-apt.outputs.cache-hit }}" = "true" ] && compgen -G "$HOME/apt-opus-debs/*.deb" > /dev/null; then
-            sudo dpkg -i "$HOME/apt-opus-debs"/*.deb || { sudo apt-get update && sudo apt-get install -y --no-install-recommends -f libopus-dev libopusfile-dev; }
-          else
-            mkdir -p "$HOME/apt-opus-debs"
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends \
-              -o Dir::Cache::Archives="$HOME/apt-opus-debs" \
-              libopus-dev libopusfile-dev
-            sudo rm -rf "$HOME/apt-opus-debs/partial" "$HOME/apt-opus-debs/lock"
-            sudo chown -R "$(id -u):$(id -g)" "$HOME/apt-opus-debs"
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl git tar clang pkg-config libopus-dev
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh" -o /tmp/install.sh
+          sh /tmp/install.sh --version 0.0.26
+          rm /tmp/install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Run go vet
-        run: go vet ./...
+      - name: Run blood check
+        working-directory: blood
+        run: blood check
 
-      - name: Run unit tests with race detector
-        run: go test -race -count=1 ./...
+      - name: Run blood tests
+        working-directory: blood
+        run: blood test
+
+      # Lint currently reports warnings only (pre-existing
+      # unwired_export / advice findings); surface them without
+      # blocking the build until they are cleaned up.
+      - name: Run blood lint
+        working-directory: blood
+        run: blood lint
+        continue-on-error: true
 
   docker-pr:
     name: Build Container (PR Verify)

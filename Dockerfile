@@ -1,36 +1,38 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.26-bookworm AS builder
+FROM debian:bookworm-slim AS builder
 
 ARG TARGETARCH
+ARG BLOOD_VERSION=0.0.26
 
 RUN --mount=type=cache,id=apt-cache-builder-${TARGETARCH},target=/var/cache/apt,sharing=locked \
 	--mount=type=cache,id=apt-lib-builder-${TARGETARCH},target=/var/lib/apt,sharing=locked \
 	apt-get update && apt-get install -y --no-install-recommends \
-	gcc \
+	ca-certificates \
+	curl \
+	git \
+	tar \
+	wget \
+	gnupg \
 	pkg-config \
 	libopus-dev \
-	libopusfile-dev
+	&& wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg \
+	&& echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-20 main" > /etc/apt/sources.list.d/llvm.list \
+	&& apt-get update \
+	&& apt-get install -y --no-install-recommends clang-20 lld-20
+ENV BLOOD_CC=clang-20
 
-WORKDIR /src
+# Blood toolchain (SHA-256-verified installer) + precompiled std-store,
+# under /root/.blood; the Bloodcord dep is fetched from git at build time.
+RUN curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh" -o /tmp/install.sh \
+	&& sh /tmp/install.sh --version "$BLOOD_VERSION" \
+	&& rm /tmp/install.sh
+ENV PATH="/root/.blood/bin:${PATH}"
 
-COPY go.mod go.sum* ./
-RUN go mod download && \
-	CGO_ENABLED=1 go build -trimpath \
-		modernc.org/sqlite \
-		github.com/disgoorg/disgo \
-		github.com/disgoorg/disgo/bot \
-		github.com/disgoorg/disgo/cache \
-		github.com/disgoorg/disgo/discord \
-		github.com/disgoorg/disgo/events \
-		github.com/disgoorg/disgo/gateway \
-		github.com/disgoorg/disgo/voice \
-		github.com/disgoorg/snowflake/v2 \
-		github.com/thomas-vilte/dave-go/session \
-		github.com/coder/websocket
-
-COPY cmd ./cmd
-COPY internal ./internal
-RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/musicbot ./cmd/musicbot
+WORKDIR /src/blood
+COPY blood/package.blood blood/package.lock ./
+RUN blood pkg fetch
+COPY blood ./
+RUN blood build -o /out/musicbot
 
 FROM debian:bookworm-slim
 

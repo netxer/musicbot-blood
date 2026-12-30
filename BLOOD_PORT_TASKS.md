@@ -113,7 +113,11 @@ yet — they are listed last as blocked decisions, not silently dropped.
       wiring media playback into the queue/session runtime (start on queue,
       stop on `/stop`, advance on natural EOF) — live-unverified, no
       ffmpeg/yt-dlp/pacat on the Windows dev host.
-- [ ] 13. Remove Go, switch Dockerfile/CI to Blood build (only after remaining Go call sites are ported or explicitly accepted as permanent Go shims)
-
-Still Go-only: Discord voice PCM pump from Pulse, and external
-SoundCloud/YouTube media player process I/O.
+- [x] 13. Remove Go, switch Dockerfile/CI to Blood build — Go sources
+      (`cmd/`, `internal/`, `go.mod`, `go.sum`) removed; Dockerfile builder
+      stage now installs Blood 0.0.26 and runs `blood build`, CI runs
+      `blood check` + `blood test` (+ non-blocking lint). The Blood
+      replacement is verified by `blood check`/`test`/`build`; live
+      runtime behavior is still unverified on this Windows host, and
+      Task 12's queue/session wiring of `media_player.blood` remains
+      open. No permanent Go shims remain.

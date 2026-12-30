@@ -61,7 +61,7 @@ docker compose up -d --build
 
 #### Prebuilt Images & CI/CD (GHCR)
 
-GitHub Actions (`.github/workflows/ci-cd.yml`) runs `go vet ./...` and `go test -race -count=1 ./...` on pushes and pull requests to `main`, and automatically builds and publishes multi-arch (`linux/amd64`, `linux/arm64`) container images to GitHub Container Registry:
+GitHub Actions (`.github/workflows/ci-cd.yml`) runs `blood check` and `blood test` on pushes and pull requests to `main`, and automatically builds and publishes multi-arch (`linux/amd64`, `linux/arm64`) container images to GitHub Container Registry:
 
 ```bash
 docker pull ghcr.io/netxer/musicbot:latest
