@@ -114,6 +114,8 @@ test "enqueue item query and position helpers" {
     assert enqueue_idle_queue_position(false, 4) == 4
     assert enqueue_busy_queue_position(4, false) == 5
     assert enqueue_busy_queue_position(4, true) == 1
+    let yt = search_queries_for_track("One More Time (Official Audio)", "Daft Punk - Topic", true)
+    assert yt.0 == "One More Time" && yt.1 == "Daft Punk" && yt.2 == "One More Time Daft Punk"
     assert soundcloud_search_target("  daft  ") == "scsearch1:daft"
     assert non_empty(["", "  ", "hit"]) == "hit"
 }

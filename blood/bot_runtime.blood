@@ -814,10 +814,55 @@ priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std
     edit_text(cmd.interaction, leave_success_message(sess.audio_only))?
 }
 
+/// Fetch YouTube metadata for a single video, mirroring Go's
+/// `ResolveTrack`: oEmbed first, watch-page HTML on failure.
+/// Returns .None when no video ID is present or both fetches
+/// fail to parse (playlists have no single video ID).
+priv fn fetch_youtube_track(url: str) -> Option<ResolvedTrack> needs { http.Client } {
+    let .Some(video_id) = extract_youtube_video_id(url) else { return .None }
+    let canonical = canonical_youtube_url(video_id)
+    let oembed = try { http.Client.get("https://www.youtube.com/oembed?url=${query_escape(canonical)}&format=json", http.RequestOptions { max_response_bytes: .Some(1048576) })? } catch { err => return .None }
+    if oembed.status.to_i64() == 200 {
+        let parsed: Option<ResolvedTrack> = try { .Some(parse_youtube_oembed(client_body_text(oembed), canonical)?) } catch { err => .None }
+        if parsed is .Some(track) {
+            return .Some(track)
+        }
+    }
+    let watch = try { http.Client.get("https://www.youtube.com/watch?v=${query_escape(video_id)}", http.RequestOptions { max_response_bytes: .Some(8388608) })? } catch { err => return .None }
+    if watch.status.to_i64() >= 200 && watch.status.to_i64() < 400 {
+        try { .Some(parse_youtube_watch_html(client_body_text(watch), video_id, canonical)?) } catch { err => .None }
+    } else {
+        .None
+    }
+}
+
+/// Resolve a YouTube `/que` input like Go's `resolveYouTubeTrackToNonYouTube`:
+/// clean the fetched metadata and resolve through Spotify search.
+/// Falls back to a queue-only YouTube item only when the metadata
+/// or the Spotify match is unresolvable (no linked account, fetch
+/// failure, or no Spotify match).
+priv fn resolve_youtube_que_item(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, user_id: u64, url: str) -> (Option<QueueItem>, str) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let queue_only = QueueItem { id: 0, guild_id: "${guild_id}", source: "youtube", url: url.clone(), title: url.clone(), artist: "", duration_ms: 0, thumbnail_url: "", requested_by: "${user_id}", created_at_ns: 0 }
+    let .Some(track) = fetch_youtube_track(url) else { return (.Some(queue_only), "") }
+    let cleaned = search_queries_for_track(track.title, track.artist, true)
+    if cleaned.0.is_empty() {
+        return (.Some(queue_only), "")
+    }
+    let (cfg, owner, _device) = session_owner_token(state, guild_id)
+    if owner == 0 {
+        return (.Some(queue_only), "")
+    }
+    let token = try { access_token_for_user(cfg, "${owner}")? } catch { err => return (.Some(queue_only), "") }
+    let result = try { player_search_track(token, cleaned.0, cleaned.1, track.duration_ms)? } catch { err => return (.Some(queue_only), "") }
+    (.Some(queue_item_from_spotify("${guild_id}", result.uri.clone(), result.title.clone(), result.artists.clone(), result.duration_ms, result.thumbnail_url.clone(), "${user_id}")), "")
+}
+
 /// Build the QueueItem for a `/que` input. Spotify links must parse
 /// to a track/episode URI; free-text searches are resolved through
-/// Spotify search. Returns (.None, reason) instead of storing a
-/// memory-only item that could never play.
+/// Spotify search. YouTube links are resolved through cleaned
+/// metadata + Spotify search, falling back to queue-only. Returns
+/// (.None, reason) instead of storing a memory-only item that
+/// could never play.
 priv fn resolve_que_item(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, user_id: u64, classified: ClassifyResult) -> (Option<QueueItem>, str) needs { http.Client, std.sys.Fs, std.sys.Clock } {
     if classified.source == .Spotify {
         let parsed = try { parse_track_or_episode_uri(classified.normalized.clone())? } catch {
@@ -838,6 +883,9 @@ priv fn resolve_que_item(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, gui
             err => return (.None, spotify_http_error_text(err)),
         }
         return (.Some(queue_item_from_spotify("${guild_id}", result.uri.clone(), result.title.clone(), result.artists.clone(), result.duration_ms, result.thumbnail_url.clone(), "${user_id}")), "")
+    }
+    if classified.source == .YouTube {
+        return resolve_youtube_que_item(state, guild_id, user_id, classified.normalized.clone())
     }
     (.Some(QueueItem { id: 0, guild_id: "${guild_id}", source: source_key(classified.source), url: classified.normalized.clone(), title: classified.normalized.clone(), artist: "", duration_ms: 0, thumbnail_url: "", requested_by: "${user_id}", created_at_ns: 0 }), "")
 }
