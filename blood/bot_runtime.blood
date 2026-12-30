@@ -39,6 +39,7 @@ pub struct BotRuntime {
     pub chrome_guilds: Vec<u64>
     pub chromes: Vec<std.sys.IoChild>
     pub now_playing: Map<str, QueueItem>
+    pub pending_persists: Vec<PersistOp>
 }
 
 @derive(bloodcord.Options)
@@ -171,7 +172,7 @@ pub fn shutdown_runtime(move runtime: BotRuntime) -> () needs { std.sys.Process,
 
 pub fn bot_runtime_new(move cfg: Config) -> BotRuntime {
     let access = access_control(cfg.guild_ids.clone(), cfg.allowed_user_ids.clone(), cfg.allowed_role_ids.clone())
-    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0, pending_links: Map.new(), pending_states: Map.new(), chrome_sessions: Map.new(), player_tokens: Map.new(), stop_http: false, player_port: 0, chrome_base_env: [], capture_guilds: [], capture_bufs: [], captures: [], chrome_guilds: [], chromes: [], ws_conns: [], next_ws_token: 100, encoders: Map.new(), pending_destroy: [], media_stop: Map.new(), media_control: Map.new(), media_pipelines: [], next_queue_id: 0, now_playing: Map.new() }
+    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0, pending_links: Map.new(), pending_states: Map.new(), chrome_sessions: Map.new(), player_tokens: Map.new(), stop_http: false, player_port: 0, chrome_base_env: [], capture_guilds: [], capture_bufs: [], captures: [], chrome_guilds: [], chromes: [], ws_conns: [], next_ws_token: 100, encoders: Map.new(), pending_destroy: [], media_stop: Map.new(), media_control: Map.new(), media_pipelines: [], next_queue_id: 0, now_playing: Map.new(), pending_persists: [] }
 }
 
 priv fn drop_call(mut runtime: BotRuntime, guild_id: u64) {
@@ -216,6 +217,71 @@ priv fn mem_queue(runtime: BotRuntime, guild_id: str) -> Vec<QueueItem> {
 
 priv fn mem_set_queue(mut runtime: BotRuntime, guild_id: str, move items: Vec<QueueItem>) {
     runtime.queues.insert(guild_id.clone(), move items)
+}
+
+priv fn db_path_for(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> str {
+    std.path.join(std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.data_dir.clone() }, "musicbot.db")
+}
+
+/// Deferred SQLite mirror operations. Slash-command handlers run
+/// inside the MusicbotRuntime layer, which cannot hold sql.Db
+/// (not shareable), so handlers only record these ops; the audio
+/// pump (outside the layer) applies them. In-memory state stays
+/// the source of truth during a run.
+pub enum PersistOp {
+    Enqueue { guild_id: str, item: QueueItem, play_next: bool }
+    RemoveAt { guild_id: str, position: i64 }
+    Move { guild_id: str, from_pos: i64, to_pos: i64 }
+    Shuffle { guild_id: str, seed: u64 }
+    Clear { guild_id: str }
+    RemoveById { guild_id: str, id: i64 }
+    SaveLastPlayback { rec: LastPlayback }
+}
+
+priv fn apply_persist_op(db_path: str, op: PersistOp) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock } {
+    let _ = try { provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+        match op {
+            .Enqueue { item, play_next, .. } => { let _ = enqueue_with_id(item, play_next)?; },
+            .RemoveAt { guild_id, position } => { let _ = remove_queue_item_at(guild_id, position)?; },
+            .Move { guild_id, from_pos, to_pos } => { let _ = store_move_queue_item(guild_id, from_pos, to_pos)?; },
+            .Shuffle { guild_id, seed } => { let _ = store_shuffle_queue(guild_id, seed)?; },
+            .Clear { guild_id } => { let _ = store_clear_queue(guild_id)?; },
+            .RemoveById { guild_id, id } => { let _ = remove_queue_item_by_id(guild_id, id)?; },
+            .SaveLastPlayback { rec } => { let _ = save_last_playback(rec)?; },
+        }
+    } } catch { err => () }
+}
+
+priv fn load_queue_for(guild_id: str) -> Vec<QueueItem> needs { sql.Db } {
+    try { list_queue(guild_id)? } catch { err => [] }
+}
+
+priv fn load_last_playback_all() -> Vec<LastPlayback> needs { sql.Db, std.sys.Clock } {
+    try { list_last_playback()? } catch { err => [] }
+}
+
+/// Load persisted queues and last-playback records into a fresh
+/// runtime at startup (best effort; empty state on failure). Called
+/// from main inside its sql.sqlite.Open provide.
+pub fn load_persisted_state(state: view std.sync.Shared<std.sync.Mutex<BotRuntime>>) needs { sql.Db, std.sys.Clock } {
+    let guilds = try { list_queued_guild_ids()? } catch { err => [] }
+    let max_id: i64 = 0
+    for gid in guilds {
+        let q = load_queue_for(gid)
+        for item in q {
+            if item.id > max_id { max_id = item.id }
+        }
+        if !q.is_empty() {
+            std.sync.Shared.with_mutex(state) { mut runtime => mem_set_queue(mut runtime, gid, move q) }
+        }
+    }
+    for rec in load_last_playback_all() {
+        let owned = rec.clone()
+        std.sync.Shared.with_mutex(state) { mut runtime => runtime.last_playback.insert(owned.guild_id.clone(), owned) }
+    }
+    if max_id > 0 {
+        std.sync.Shared.with_mutex(state) { mut runtime => if max_id > runtime.next_queue_id { runtime.next_queue_id = max_id } }
+    }
 }
 
 priv fn guild_id_of(interaction: bloodcord.Interaction) -> Option<u64> {
@@ -784,7 +850,7 @@ priv fn handle_rejoin(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<st
     edit_text(cmd.interaction, rejoin_message("${channel_id}", rec, ""))?
 }
 
-priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, bloodcord.voice.Voice, std.sys.Process, std.sys.Fs } fails { bloodcord.ApiError } {
+priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, bloodcord.voice.Voice, std.sys.Process, std.sys.Fs, std.sys.Clock} fails { bloodcord.ApiError } {
     let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
     let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
     let .Some(user_id) = require_user(cmd.interaction)? else { return }
@@ -807,6 +873,18 @@ priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std
     let .Some(sess) = left else {
         edit_text(cmd.interaction, LEAVE_ALREADY_GONE_MSG)?
         return
+    }
+    let (head, chrome_volume, default_volume) = std.sync.Shared.with_mutex(state) { runtime =>
+        let head = mem_queue(runtime, "${guild_id}").get_cloned(0)
+        let chrome_volume = match runtime.chrome_sessions.get_cloned("${guild_id}") {
+            .Some(cs) => cs.volume,
+            .None => runtime.cfg.spotify_initial_volume,
+        }
+        (head, chrome_volume, runtime.cfg.spotify_initial_volume)
+    }
+    if head is .Some(item) {
+        let rec = build_last_playback(SessionSnapshot { guild_id: "${guild_id}", channel_id: "${sess.channel_id}", owner_user_id: "${sess.owner_user_id}", audio_only: sess.audio_only }, .None, default_volume, sess.audio_only, .None, .Some(item), chrome_volume)
+        std.sync.Shared.with_mutex(state) { mut runtime => runtime.pending_persists.push(.SaveLastPlayback { rec }) }
     }
     std.sync.Shared.with_mutex(state) { mut runtime =>
         let _ = runtime.queues.remove("${guild_id}")
@@ -916,7 +994,7 @@ priv fn start_external_media(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>,
     true
 }
 
-priv fn handle_que(cmd: bloodcord.SlashCommand<QueOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Clock, std.sys.Fs, http.Client, std.sys.Process } fails { bloodcord.ApiError } {
+priv fn handle_que(cmd: bloodcord.SlashCommand<QueOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Clock, std.sys.Fs, http.Client, std.sys.Process} fails { bloodcord.ApiError } {
     let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
     let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
     let .Some(user_id) = require_user(cmd.interaction)? else { return }
@@ -947,16 +1025,17 @@ priv fn handle_que(cmd: bloodcord.SlashCommand<QueOpts>, state: std.sync.Shared<
     }
     let stored = item.clone()
     let count = std.sync.Shared.with_mutex(state) { mut runtime =>
+        runtime.pending_persists.push(.Enqueue { guild_id: "${guild_id}", item: stored.clone(), play_next })
         let q = mem_queue(runtime, "${guild_id}")
         if play_next {
-            let next: Vec<QueueItem> = [item.clone()]
+            let next: Vec<QueueItem> = [stored.clone()]
             for existing in q {
                 next.push(existing.clone())
             }
             mem_set_queue(mut runtime, "${guild_id}", move next)
         } else {
             let q2 = q.clone()
-            q2.push(item.clone())
+            q2.push(stored.clone())
             mem_set_queue(mut runtime, "${guild_id}", move q2)
         }
         mem_queue(runtime, "${guild_id}").len().to_i64()
@@ -1021,7 +1100,7 @@ priv fn handle_history(cmd: bloodcord.SlashCommand<HistoryOpts>, state: std.sync
     edit_embed(cmd.interaction, bloodcord.Embed { title: text.title, description: text.description, color: .Some(SPOTIFY_GREEN), footer: .Some(bloodcord.EmbedFooter { text: text.footer }) })?
 }
 
-priv fn handle_remove(cmd: bloodcord.SlashCommand<RemoveOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+priv fn handle_remove(cmd: bloodcord.SlashCommand<RemoveOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest} fails { bloodcord.ApiError } {
     let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
     let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
     let .Some(user_id) = require_user(cmd.interaction)? else { return }
@@ -1035,10 +1114,13 @@ priv fn handle_remove(cmd: bloodcord.SlashCommand<RemoveOpts>, state: std.sync.S
         mem_set_queue(mut runtime, "${guild_id}", move rest)
         item
     }
+    if removed is .Some(_) {
+        std.sync.Shared.with_mutex(state) { mut runtime => runtime.pending_persists.push(.RemoveAt { guild_id: "${guild_id}", position: cmd.options.position }) }
+    }
     edit_text(cmd.interaction, remove_result_message(cmd.options.position, removed))?
 }
 
-priv fn handle_move(cmd: bloodcord.SlashCommand<MoveOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+priv fn handle_move(cmd: bloodcord.SlashCommand<MoveOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest} fails { bloodcord.ApiError } {
     let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
     let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
     let .Some(user_id) = require_user(cmd.interaction)? else { return }
@@ -1069,10 +1151,13 @@ priv fn handle_move(cmd: bloodcord.SlashCommand<MoveOpts>, state: std.sync.Share
         mem_set_queue(mut runtime, "${guild_id}", move inserted)
         .Some(moved_item)
     }
+    if moved is .Some(_) {
+        std.sync.Shared.with_mutex(state) { mut runtime => runtime.pending_persists.push(.Move { guild_id: "${guild_id}", from_pos: cmd.options.from, to_pos: cmd.options.to }) }
+    }
     edit_text(cmd.interaction, move_result_message(cmd.options.from, cmd.options.to, moved))?
 }
 
-priv fn handle_shuffle(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Clock } fails { bloodcord.ApiError } {
+priv fn handle_shuffle(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Clock} fails { bloodcord.ApiError } {
     let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
     let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
     let .Some(user_id) = require_user(cmd.interaction)? else { return }
@@ -1088,10 +1173,11 @@ priv fn handle_shuffle(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<s
         mem_set_queue(mut runtime, "${guild_id}", move shuffled)
         n
     }
+    std.sync.Shared.with_mutex(state) { mut runtime => runtime.pending_persists.push(.Shuffle { guild_id: "${guild_id}", seed }) }
     edit_text(cmd.interaction, shuffle_result_message(count))?
 }
 
-priv fn handle_clear(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest } fails { bloodcord.ApiError } {
+priv fn handle_clear(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest} fails { bloodcord.ApiError } {
     let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
     let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
     let .Some(user_id) = require_user(cmd.interaction)? else { return }
@@ -1104,6 +1190,9 @@ priv fn handle_clear(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std
         let n = mem_queue(runtime, "${guild_id}").len().to_i64()
         mem_set_queue(mut runtime, "${guild_id}", [])
         n
+    }
+    if cleared > 0 {
+        std.sync.Shared.with_mutex(state) { mut runtime => runtime.pending_persists.push(.Clear { guild_id: "${guild_id}" }) }
     }
     edit_text(cmd.interaction, clear_result_message(cleared))?
 }

@@ -27,6 +27,13 @@ pub fn main() -> u8 {
         let runtime = bot_runtime_new(move cfg)
         runtime.chrome_base_env = env
         let state = std.sync.Shared.new_mutex<BotRuntime>(runtime)
+        try {
+            provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
+                load_persisted_state(state)
+            }
+        } catch {
+            err => std.Log.error("failed to load persisted state: $err"),
+        }
         let bot = discord_bot_create(token)
         provide { bloodcord.Live(bot, discord_gateway_config()) } {
             provide { bloodcord.Cached(discord_cache_options()) } {
@@ -43,7 +50,13 @@ pub fn main() -> u8 {
                             }
                             let audio_task = fork {
                                 provide { OpusLib } {
-                                    pump_session_audio(state.share())
+                                    try {
+                                        provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
+                                            pump_session_audio(state.share())
+                                        }
+                                    } catch {
+                                        err => std.Log.error("failed to open SQLite persistence: $err"),
+                                    }
                                 }
                             }
                             serve_oauth_and_player(state)

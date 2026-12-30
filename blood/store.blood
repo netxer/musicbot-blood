@@ -349,6 +349,47 @@ pub fn enqueue_front(item: QueueItem) -> QueueItem needs { sql.Db, std.sys.Clock
     enqueue_with_order(item, true)?
 }
 
+/// Insert with the caller's id preserved (the runtime's in-memory
+/// queue owns ids; persistence mirrors it, it does not renumber).
+pub fn enqueue_with_id(item: QueueItem, front: bool) -> QueueItem needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> QueueItem {
+        let oq = sql.begin(1, 70)
+        if front { oq.lit("SELECT MIN(sort_order) AS sort_order FROM play_queue WHERE guild_id = ") } else { oq.lit("SELECT MAX(sort_order) AS sort_order FROM play_queue WHERE guild_id = ") }
+        oq.val(item.guild_id)
+        let ord_query = oq.finish()
+        let ord = tx.query_one<SortRow>(ord_query)?
+        let order = if front { front_sort_order(ord.sort_order) } else { next_sort_order(ord.sort_order) }
+        let created_ns = if item.created_at_ns == 0 { std.time.wall_ns() } else { item.created_at_ns }
+        let created_ms = created_ns / 1000000
+        let iq = sql.begin(11, 216)
+        iq.lit("INSERT INTO play_queue (id, guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at, sort_order) VALUES (")
+        iq.val(item.id)
+        iq.lit(", ")
+        iq.val(item.guild_id)
+        iq.lit(", ")
+        iq.val(item.source)
+        iq.lit(", ")
+        iq.val(item.url)
+        iq.lit(", ")
+        iq.val(item.title)
+        iq.lit(", ")
+        iq.val(item.artist)
+        iq.lit(", ")
+        iq.val(item.duration_ms)
+        iq.lit(", ")
+        iq.val(item.thumbnail_url)
+        iq.lit(", ")
+        iq.val(item.requested_by)
+        iq.lit(", ")
+        iq.val(created_ms)
+        iq.lit(", ")
+        iq.val(order)
+        iq.lit(")")
+        tx.exec(iq.finish())?
+        QueueItem { created_at_ns: created_ns, ..item.clone() }
+    })?
+}
+
 pub fn list_queue(guild_id: str) -> Vec<QueueItem> needs { sql.Db } fails { sql.Error } {
     let rows = sql.query_as<QueueRow>("SELECT id, guild_id, source, url, title, artist, duration_ms, thumbnail_url, requested_by, created_at FROM play_queue WHERE guild_id = ? ORDER BY sort_order ASC, id ASC", [sql.text(guild_id)])?
     let out: Vec<QueueItem> = Vec.new()
@@ -467,6 +508,34 @@ pub fn store_shuffle_queue(guild_id: str, seed: u64) -> u64 needs { sql.Db } fai
 
 pub fn store_clear_queue(guild_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.exec("DELETE FROM play_queue WHERE guild_id = ?", [sql.text(guild_id)])?
+}
+
+pub fn remove_queue_item_by_id(guild_id: str, id: i64) -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM play_queue WHERE guild_id = ? AND id = ?", [sql.text(guild_id), sql.int(id)])?
+    ()
+}
+
+@derive(sql.Row)
+struct GuildIdRow { guild_id: str }
+
+pub fn list_queued_guild_ids() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<GuildIdRow>("SELECT DISTINCT guild_id FROM play_queue ORDER BY guild_id ASC", [])?
+    let out: Vec<str> = Vec.new()
+    for row in rows { out.push(row.guild_id.clone()) }
+    out
+}
+
+pub fn list_last_playback() -> Vec<LastPlayback> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let rows = sql.query_as<LastPlaybackRow>("SELECT guild_id, owner_user_id, volume, audio_only, context_uri, track_uri, track_title, track_artist, position_ms, ext_source, ext_url, ext_title, ext_artist, ext_duration_ms, ext_thumbnail_url, ext_position_ms, left_at, expires_at FROM last_playback ORDER BY guild_id ASC", [])?
+    let now_ns = std.time.wall_ns()
+    let out: Vec<LastPlayback> = Vec.new()
+    for row in rows {
+        let rec = playback_from_row(row)
+        if !last_playback_expired(now_ns, rec.expires_at_ns) {
+            out.push(rec)
+        }
+    }
+    out
 }
 
 fn playback_from_row(row: LastPlaybackRow) -> LastPlayback {
@@ -626,6 +695,44 @@ test "store queue ordering front pop remove move clear" {
         let .Some(removed_item) = removed else { return }
         assert removed_item.id == a.id
         assert store_clear_queue("g")? == 1
+    }
+}
+
+test "store enqueue with caller id" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        store_init()?
+        let a = enqueue_with_id(QueueItem { id: 42, guild_id: "g", source: "spotify", url: "a", title: "a", artist: "", duration_ms: 1, thumbnail_url: "", requested_by: "u", created_at_ns: 0 }, false)?
+        let b = enqueue_with_id(QueueItem { id: 43, guild_id: "g", source: "spotify", url: "b", title: "b", artist: "", duration_ms: 1, thumbnail_url: "", requested_by: "u", created_at_ns: 0 }, true)?
+        assert a.id == 42 && b.id == 43
+        let rows = list_queue("g")?
+        assert rows.len() == 2 && rows[0].id == 43 && rows[1].id == 42
+    }
+}
+
+test "store remove by id and guild listing" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        store_init()?
+        let a = enqueue(store_test_item("a"))?
+        let b = enqueue(store_test_item("b"))?
+        assert list_queued_guild_ids()? == ["g"]
+        remove_queue_item_by_id("g", a.id)?
+        let rows = list_queue("g")?
+        assert rows.len() == 1 && rows[0].id == b.id
+        remove_queue_item_by_id("g", 999999)?
+        assert list_queue("g")?.len() == 1
+    }
+}
+
+test "store list last playback filters expired" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        store_init()?
+        let expiry = std.time.wall_ns() + 2000000000
+        let rec = LastPlayback { guild_id: "g", owner_user_id: "u", volume: 80, audio_only: false,
+            context_uri: "", track_uri: "uri", track_title: "title", track_artist: "artist", position_ms: 2,
+            ext_source: "", ext_url: "", ext_title: "", ext_artist: "", ext_duration_ms: 0,
+            ext_thumbnail_url: "", ext_position_ms: 0, left_at_ns: 0, expires_at_ns: expiry }
+        save_last_playback(rec)?
+        assert list_last_playback()?.len() == 1
     }
 }
 
