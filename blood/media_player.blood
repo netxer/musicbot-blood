@@ -1,0 +1,328 @@
+namespace musicbot
+
+// External media process I/O port of `internal/media/player_unix.go`
+// (PulsePlayer): pacat sink playback, direct ffmpeg HTTP streaming,
+// and the yt-dlp | ffmpeg pipe stage, with the PCM pump, gain, and
+// position tracking from Go's `pumpPCM`. The pure arg builders live
+// in `player_common.blood`.
+//
+// Blood has no OS pipe chaining between two children, so the pipe
+// stage is pumped by interleaving 5 ms reads from yt-dlp and ffmpeg
+// instead of wiring yt-dlp's stdout into ffmpeg's stdin directly.
+// `run_media_pipeline` is blocking and reports via `MediaResult`; the
+// caller owns spawning it (e.g. in a forked worker) and queue
+// advancement on `natural_eof`. No ffmpeg/yt-dlp/pacat exists on the
+// Windows dev host, so the live path is unverified there.
+
+@derive(Show)
+pub enum MediaPlayerError {
+    MissingSink
+    MissingTrack
+    YouTubeDisabled
+    Spawn { detail: str }
+}
+
+pub struct MediaStartOptions {
+    pub source: Option<Source>
+    pub sink_name: str
+    pub track_url: str
+    pub stream_url: str
+    pub http_headers: Map<str, str>
+    pub start_pos_ms: i64
+    pub initial_volume: i64
+    pub normalize_loudness: bool
+    pub cookies_path: str
+    pub cookies_exists: bool
+}
+
+pub struct MediaResult {
+    pub bytes_total: i64
+    pub position_ms: i64
+    pub natural_eof: bool
+    pub error_text: str
+}
+
+priv fn error_result(opts: MediaStartOptions, error_text: str) -> MediaResult {
+    MediaResult { bytes_total: 0, position_ms: calc_position_ms(opts.start_pos_ms, 0), natural_eof: false, error_text: error_text.clone() }
+}
+
+/// pacat playback arguments, matching Go's `StartWithOptions`.
+pub fn pacat_args(sink_name: str) -> Vec<str> {
+    ["--playback", "--raw", "--format=float32le", "--rate=48000", "--channels=2", "--latency-msec=120", "--process-time-msec=20", "--device=${sink_name}", "--client-name=musicbot-ext"]
+}
+
+/// Validate like Go's `StartWithOptions`: sink required, YouTube
+/// disabled, and a track or stream URL required.
+pub fn validate_media_start(opts: MediaStartOptions) -> () fails { MediaPlayerError } {
+    if opts.sink_name.trim().is_empty() {
+        fail .MissingSink
+    }
+    if is_youtube_target(opts.source, opts.track_url) {
+        fail .YouTubeDisabled
+    }
+    if opts.track_url.trim().is_empty() && opts.stream_url.trim().is_empty() {
+        fail .MissingTrack
+    }
+}
+
+priv fn to_start_options(opts: MediaStartOptions) -> StartOptions {
+    StartOptions { stream_url: opts.stream_url.clone(), track_url: opts.track_url.clone(), http_headers: opts.http_headers.clone(), start_pos_ms: opts.start_pos_ms, normalize_loudness: opts.normalize_loudness }
+}
+
+pub fn spawn_pacat(sink_name: str) -> std.sys.IoChild needs { std.sys.Process } fails { MediaPlayerError } {
+    let cmd = std.sys.command("pacat")
+    for a in pacat_args(sink_name) {
+        std.sys.arg(mut cmd, a)
+    }
+    try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    } catch {
+        err => fail .Spawn { detail: "start pacat: $err" },
+    }
+}
+
+pub fn spawn_ffmpeg_direct(opts: MediaStartOptions) -> std.sys.IoChild needs { std.sys.Process } fails { MediaPlayerError } {
+    let cmd = std.sys.command("ffmpeg")
+    for a in build_direct_ffmpeg_args(to_start_options(opts)) {
+        std.sys.arg(mut cmd, a)
+    }
+    try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    } catch {
+        err => fail .Spawn { detail: "start ffmpeg: $err" },
+    }
+}
+
+pub fn spawn_ffmpeg_pipe(opts: MediaStartOptions) -> std.sys.IoChild needs { std.sys.Process } fails { MediaPlayerError } {
+    let cmd = std.sys.command("ffmpeg")
+    for a in build_pipe_ffmpeg_args(to_start_options(opts)) {
+        std.sys.arg(mut cmd, a)
+    }
+    try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    } catch {
+        err => fail .Spawn { detail: "start ffmpeg: $err" },
+    }
+}
+
+pub fn spawn_yt_dlp(opts: MediaStartOptions) -> std.sys.IoChild needs { std.sys.Process } fails { MediaPlayerError } {
+    let cmd = std.sys.command("yt-dlp")
+    for a in build_yt_dlp_stream_args(opts.cookies_path, opts.cookies_exists, opts.track_url) {
+        std.sys.arg(mut cmd, a)
+    }
+    try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    } catch {
+        err => fail .Spawn { detail: "start yt-dlp: $err" },
+    }
+}
+
+priv fn take_bytes(mut buf: std.bytes.Bytes, n: u64) -> (Vec<u8>, std.bytes.Bytes) {
+    let view = buf.view_of()
+    let take = if n < buf.len() { n } else { buf.len() }
+    let out: Vec<u8> = []
+    for i in 0..take {
+        out.push(view[i])
+    }
+    let rest = std.bytes.Bytes.new()
+    if take < buf.len() {
+        rest.push_bytes(view[take..buf.len()])
+    }
+    (out, rest)
+}
+
+/// Scale one complete PCM chunk and write it to pacat. Returns the
+/// new byte total and whether the write failed.
+priv fn write_pcm_chunk(mut pacat: std.sys.IoChild, mut chunk: Vec<u8>, gain: f32, bytes_total: i64) -> (i64, bool) {
+    scale_float32_pcm(mut chunk, gain)
+    try {
+        pacat.write_all(chunk.view_of())?
+    } catch {
+        std.sys.IoError { .. } => return (bytes_total, true),
+    }
+    (bytes_total + chunk.len().to_i64(), false)
+}
+
+/// Flush the leftover partial chunk, trimmed to a stereo float32
+/// sample boundary (8 bytes), like Go's `aligned` handling.
+priv fn flush_remainder(mut pending: std.bytes.Bytes, mut pacat: std.sys.IoChild, gain: f32, bytes_total: i64) -> (i64, bool) {
+    let aligned = pending.len() - (pending.len() % 8)
+    if aligned == 0 {
+        return (bytes_total, false)
+    }
+    let (chunk, _rest) = take_bytes(mut pending, aligned)
+    write_pcm_chunk(mut pacat, mut chunk, gain, bytes_total)
+}
+
+/// Pump one ffmpeg child's stdout into pacat until EOF. Returns the
+/// byte total and whether a pacat write failed.
+pub fn pump_ffmpeg(mut ff: std.sys.IoChild, mut pacat: std.sys.IoChild, gain: f32) -> (i64, bool) {
+    let pending = std.bytes.Bytes.new()
+    let bytes_total: i64 = 0
+    loop {
+        let scratch = std.bytes.Bytes.new()
+        let n = try { ff.read_stdout_some(mut scratch)? } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0 {
+            break
+        }
+        pending.push_bytes(scratch.view_of())
+        while pending.len() >= PCM_FRAME_BYTES_48K_FLOAT32 {
+            let (chunk, rest) = take_bytes(mut pending, PCM_FRAME_BYTES_48K_FLOAT32)
+            pending = rest
+            let (next_total, failed) = write_pcm_chunk(mut pacat, mut chunk, gain, bytes_total)
+            bytes_total = next_total
+            if failed {
+                return (bytes_total, true)
+            }
+        }
+    }
+    flush_remainder(mut pending, mut pacat, gain, bytes_total)
+}
+
+/// Pump the yt-dlp | ffmpeg stage: interleaved 5 ms reads so neither
+/// child's pipe fills while the other is being read. Returns the byte
+/// total and whether a pacat write failed.
+pub fn pump_pipe_stage(mut yt: std.sys.IoChild, mut ff: std.sys.IoChild, mut pacat: std.sys.IoChild, gain: f32) -> (i64, bool) needs { std.sys.Process } {
+    let pending = std.bytes.Bytes.new()
+    let bytes_total: i64 = 0
+    let yt_done = false
+    loop {
+        if !yt_done {
+            let scratch = std.bytes.Bytes.new()
+            let n = try { yt.read_stdout_within(mut scratch, 5_000_000)? } catch {
+                std.sys.IoError { .. } => {
+                    yt_done = true
+                    ff.close_stdin()
+                    0
+                },
+            }
+            if n > 0 {
+                try {
+                    ff.write_all(scratch.view_of())?
+                } catch {
+                    std.sys.IoError { .. } => return (bytes_total, true),
+                }
+            }
+        }
+        let scratch = std.bytes.Bytes.new()
+        let n = try { ff.read_stdout_within(mut scratch, 5_000_000)? } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0 {
+            if yt_done {
+                break
+            }
+            continue
+        }
+        pending.push_bytes(scratch.view_of())
+        while pending.len() >= PCM_FRAME_BYTES_48K_FLOAT32 {
+            let (chunk, rest) = take_bytes(mut pending, PCM_FRAME_BYTES_48K_FLOAT32)
+            pending = rest
+            let (next_total, failed) = write_pcm_chunk(mut pacat, mut chunk, gain, bytes_total)
+            bytes_total = next_total
+            if failed {
+                return (bytes_total, true)
+            }
+        }
+    }
+    flush_remainder(mut pending, mut pacat, gain, bytes_total)
+}
+
+priv fn close_quiet(move child: std.sys.IoChild) -> () needs { std.sys.Process } {
+    let _ = try { child.close()? } catch {
+        std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" },
+    }
+}
+
+priv fn finish_result(opts: MediaStartOptions, bytes_total: i64, copy_failed: bool) -> MediaResult {
+    if copy_failed {
+        return MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, bytes_total), natural_eof: false, error_text: "failed writing PCM to pacat" }
+    }
+    if bytes_total == 0 {
+        return MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, 0), natural_eof: false, error_text: "stream produced no audio data" }
+    }
+    MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, bytes_total), natural_eof: true, error_text: "" }
+}
+
+/// Start external playback into `opts.sink_name`, blocking until
+/// the stream ends. Direct HTTP streaming is tried first when
+/// `stream_url` is set and falls back to the yt-dlp pipe stage when
+/// it yields zero bytes, matching Go's `StartWithOptions`.
+pub fn run_media_pipeline(opts: MediaStartOptions) -> MediaResult needs { std.sys.Process } {
+    try {
+        validate_media_start(opts)?
+    } catch {
+        err => return error_result(opts, "$err"),
+    }
+    let pacat = try { spawn_pacat(opts.sink_name)? } catch {
+        err => return error_result(opts, "$err"),
+    }
+    let gain = clamp_volume_percent(opts.initial_volume).to_f32() / 100.0
+    if !opts.stream_url.trim().is_empty() {
+        let ff = try { spawn_ffmpeg_direct(opts)? } catch {
+            err => {
+                (move pacat).abort()
+                return error_result(opts, "$err")
+            },
+        }
+        let (bytes_total, copy_failed) = pump_ffmpeg(mut ff, mut pacat, gain)
+        if bytes_total == 0 && !opts.track_url.trim().is_empty() {
+            close_quiet(ff)
+            return run_pipe_stage(opts, move pacat, gain)
+        }
+        close_quiet(ff)
+        pacat.close_stdin()
+        close_quiet(pacat)
+        return finish_result(opts, bytes_total, copy_failed)
+    }
+    run_pipe_stage(opts, move pacat, gain)
+}
+
+priv fn run_pipe_stage(opts: MediaStartOptions, move pacat: std.sys.IoChild, gain: f32) -> MediaResult needs { std.sys.Process } {
+    let yt = try { spawn_yt_dlp(opts)? } catch {
+        err => {
+            (move pacat).abort()
+            return error_result(opts, "$err")
+        },
+    }
+    let ff = try { spawn_ffmpeg_pipe(opts)? } catch {
+        err => {
+            (move yt).abort()
+            (move pacat).abort()
+            return error_result(opts, "$err")
+        },
+    }
+    let (bytes_total, copy_failed) = pump_pipe_stage(mut yt, mut ff, mut pacat, gain)
+    close_quiet(move yt)
+    close_quiet(ff)
+    pacat.close_stdin()
+    close_quiet(move pacat)
+    finish_result(opts, bytes_total, copy_failed)
+}
+
+test "pacat args match Go StartWithOptions" {
+    assert pacat_args("mb_guild_1") == ["--playback", "--raw", "--format=float32le", "--rate=48000", "--channels=2", "--latency-msec=120", "--process-time-msec=20", "--device=mb_guild_1", "--client-name=musicbot-ext"]
+}
+
+test "validate media start rejects bad inputs" {
+    let base = MediaStartOptions { source: .None, sink_name: "sink", track_url: "https://soundcloud.com/a/b", stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
+    validate_media_start(base)?
+    let no_sink = MediaStartOptions { source: .None, sink_name: "  ", track_url: "https://soundcloud.com/a/b", stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
+    assert try { validate_media_start(no_sink)?; false } catch { MediaPlayerError.MissingSink => true, err => false }
+    let no_track = MediaStartOptions { source: .None, sink_name: "sink", track_url: "", stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
+    assert try { validate_media_start(no_track)?; false } catch { MediaPlayerError.MissingTrack => true, err => false }
+    let yt = MediaStartOptions { source: .Some(.YouTube), sink_name: "sink", track_url: "https://www.youtube.com/watch?v=abc", stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
+    assert try { validate_media_start(yt)?; false } catch { MediaPlayerError.YouTubeDisabled => true, err => false }
+}
+
+test "finish result classifies bytes and copy failures" {
+    let opts = MediaStartOptions { source: .None, sink_name: "sink", track_url: "t", stream_url: "", http_headers: Map.new(), start_pos_ms: 1000, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
+    let ok = finish_result(opts, 384000, false)
+    assert ok.natural_eof && ok.bytes_total == 384000 && ok.position_ms == 2000 && ok.error_text.is_empty()
+    let empty = finish_result(opts, 0, false)
+    assert !empty.natural_eof && empty.error_text == "stream produced no audio data"
+    let failed = finish_result(opts, 10, true)
+    assert !failed.natural_eof && failed.error_text == "failed writing PCM to pacat"
+}
