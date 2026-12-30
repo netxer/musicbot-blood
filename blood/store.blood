@@ -727,12 +727,18 @@ test "store list last playback filters expired" {
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         store_init()?
         let expiry = std.time.wall_ns() + 2000000000
-        let rec = LastPlayback { guild_id: "g", owner_user_id: "u", volume: 80, audio_only: false,
+        let live = LastPlayback { guild_id: "g", owner_user_id: "u", volume: 80, audio_only: false,
             context_uri: "", track_uri: "uri", track_title: "title", track_artist: "artist", position_ms: 2,
             ext_source: "", ext_url: "", ext_title: "", ext_artist: "", ext_duration_ms: 0,
             ext_thumbnail_url: "", ext_position_ms: 0, left_at_ns: 0, expires_at_ns: expiry }
-        save_last_playback(rec)?
-        assert list_last_playback()?.len() == 1
+        save_last_playback(live)?
+        let expired = LastPlayback { guild_id: "stale", owner_user_id: "u", volume: 80, audio_only: false,
+            context_uri: "", track_uri: "uri", track_title: "title", track_artist: "artist", position_ms: 2,
+            ext_source: "", ext_url: "", ext_title: "", ext_artist: "", ext_duration_ms: 0,
+            ext_thumbnail_url: "", ext_position_ms: 0, left_at_ns: 1, expires_at_ns: 1 }
+        save_last_playback(expired)?
+        let rows = list_last_playback()?
+        assert rows.len() == 1 && rows[0].guild_id == "g"
     }
 }
 

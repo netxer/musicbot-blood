@@ -238,7 +238,7 @@ pub enum PersistOp {
     SaveLastPlayback { rec: LastPlayback }
 }
 
-priv fn apply_persist_op(db_path: str, op: PersistOp) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock } {
+priv fn apply_persist_op(db_path: str, op: PersistOp) -> () needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.Log } {
     let _ = try { provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
         match op {
             .Enqueue { item, play_next, .. } => { let _ = enqueue_with_id(item, play_next)?; },
@@ -249,7 +249,9 @@ priv fn apply_persist_op(db_path: str, op: PersistOp) -> () needs { sql.Db, sql.
             .RemoveById { guild_id, id } => { let _ = remove_queue_item_by_id(guild_id, id)?; },
             .SaveLastPlayback { rec } => { let _ = save_last_playback(rec)?; },
         }
-    } } catch { err => () }
+    } } catch {
+        err => std.Log.error("persist op failed: $err"),
+    }
 }
 
 priv fn load_queue_for(guild_id: str) -> Vec<QueueItem> needs { sql.Db } {
@@ -785,6 +787,17 @@ priv fn handle_join(cmd: bloodcord.SlashCommand<JoinOpts>, state: std.sync.Share
         edit_text(cmd.interaction, session_start_error_message(start_err.contains("expired"), start_err.contains("Premium"), start_err.contains("/link"), false, start_err))?
         return
     }
+    // Resume a restored (persisted) queue: /que only starts playback
+    // when the queue is empty before enqueue, so a queue loaded at
+    // startup would otherwise sit idle until the next /que.
+    let head = std.sync.Shared.with_mutex(state) { runtime => mem_queue(runtime, "${guild_id}").get_cloned(0) }
+    if head is .Some(item) {
+        if queue_item_spotify_uri(item) is .Some(uri) {
+            let _ = playback_control(state, guild_id, "play", 0, uri)
+        } else if item.source == "soundcloud" {
+            let _ = start_external_media(state, guild_id, item)
+        }
+    }
     let device = std.sync.Shared.with_mutex(state) { runtime => runtime.cfg.spotify_device_name.clone() }
     edit_text(cmd.interaction, join_spotify_message("${channel_id}", "${user_id}", device))?
 }
@@ -847,7 +860,19 @@ priv fn handle_rejoin(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<st
             return
         }
     }
-    edit_text(cmd.interaction, rejoin_message("${channel_id}", rec, ""))?
+    let resume_err = if !rec.ext_url.is_empty() {
+        let item = QueueItem { id: 0, guild_id: "${guild_id}", source: rec.ext_source.clone(), url: rec.ext_url.clone(), title: rec.ext_title.clone(), artist: rec.ext_artist.clone(), duration_ms: rec.ext_duration_ms, thumbnail_url: rec.ext_thumbnail_url.clone(), requested_by: rec.owner_user_id.clone(), created_at_ns: 0 }
+        if start_external_media_at(state, guild_id, item, rec.ext_position_ms) { "" } else { "could not start external playback" }
+    } else if !rec.track_uri.is_empty() {
+        let err = playback_control(state, guild_id, "play", 0, rec.track_uri.clone())
+        if err.is_empty() && rec.position_ms > 0 {
+            let _ = playback_control(state, guild_id, "seek", rec.position_ms, "")
+            ""
+        } else { err }
+    } else if !rec.context_uri.is_empty() {
+        playback_control(state, guild_id, "play", 0, rec.context_uri.clone())
+    } else { "" }
+    edit_text(cmd.interaction, rejoin_message("${channel_id}", rec, resume_err))?
 }
 
 priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, bloodcord.voice.Voice, std.sys.Process, std.sys.Fs, std.sys.Clock} fails { bloodcord.ApiError } {
@@ -863,6 +888,20 @@ priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std
         return
     }
     defer_public(cmd.interaction)?
+    // Capture playback state before stop_guild_chrome removes the
+    // chrome session (and with it the live volume/position).
+    let (head, chrome_volume, ext_pos) = std.sync.Shared.with_mutex(state) { runtime =>
+        let head = mem_queue(runtime, "${guild_id}").get_cloned(0)
+        let chrome_volume = match runtime.chrome_sessions.get_cloned("${guild_id}") {
+            .Some(cs) => cs.volume,
+            .None => runtime.cfg.spotify_initial_volume,
+        }
+        let ext_pos = match runtime.media_control.get_cloned(guild_id) {
+            .Some(mc) => mc.position_ms,
+            .None => 0,
+        }
+        (head, chrome_volume, ext_pos)
+    }
     stop_guild_chrome(state, guild_id)
     let left = std.sync.Shared.with_mutex(state) { mut runtime =>
         runtime.media_stop.insert(guild_id, true)
@@ -874,17 +913,15 @@ priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std
         edit_text(cmd.interaction, LEAVE_ALREADY_GONE_MSG)?
         return
     }
-    let (head, chrome_volume, default_volume) = std.sync.Shared.with_mutex(state) { runtime =>
-        let head = mem_queue(runtime, "${guild_id}").get_cloned(0)
-        let chrome_volume = match runtime.chrome_sessions.get_cloned("${guild_id}") {
-            .Some(cs) => cs.volume,
-            .None => runtime.cfg.spotify_initial_volume,
-        }
-        (head, chrome_volume, runtime.cfg.spotify_initial_volume)
-    }
     if head is .Some(item) {
-        let rec = build_last_playback(SessionSnapshot { guild_id: "${guild_id}", channel_id: "${sess.channel_id}", owner_user_id: "${sess.owner_user_id}", audio_only: sess.audio_only }, .None, default_volume, sess.audio_only, .None, .Some(item), chrome_volume)
-        std.sync.Shared.with_mutex(state) { mut runtime => runtime.pending_persists.push(.SaveLastPlayback { rec }) }
+        let ext: Option<ExternalNowPlaying> = if item.source != "spotify" {
+            .Some(ExternalNowPlaying { item: item.clone(), position_ms: ext_pos, volume: chrome_volume, paused: false })
+        } else { .None }
+        let rec = build_last_playback(SessionSnapshot { guild_id: "${guild_id}", channel_id: "${sess.channel_id}", owner_user_id: "${sess.owner_user_id}", audio_only: sess.audio_only }, .None, chrome_volume, sess.audio_only, ext, if ext.is_some() { .None } else { .Some(item) }, chrome_volume)
+        std.sync.Shared.with_mutex(state) { mut runtime =>
+            runtime.last_playback.insert("${guild_id}", rec.clone())
+            runtime.pending_persists.push(.SaveLastPlayback { rec })
+        }
     }
     std.sync.Shared.with_mutex(state) { mut runtime =>
         let _ = runtime.queues.remove("${guild_id}")
@@ -973,12 +1010,16 @@ priv fn resolve_que_item(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, gui
 /// pops the played head and clears the stop flag on natural EOF.
 /// Returns false when there is no sink yet or the spawn fails.
 priv fn start_external_media(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, item: QueueItem) -> bool needs { std.sys.Process } {
+    start_external_media_at(state, guild_id, item, 0)
+}
+
+priv fn start_external_media_at(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, item: QueueItem, start_pos_ms: i64) -> bool needs { std.sys.Process } {
     let sess = std.sync.Shared.with_mutex(state) { runtime => runtime.chrome_sessions.get_cloned("${guild_id}") }
     let .Some(sess) = sess else { return false }
     if sess.sink_name.is_empty() {
         return false
     }
-    let opts = MediaStartOptions { queue_id: item.id, source: .None, sink_name: sess.sink_name.clone(), track_url: item.url.clone(), stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: sess.volume, normalize_loudness: false, cookies_path: "", cookies_exists: false }
+    let opts = MediaStartOptions { queue_id: item.id, source: .None, sink_name: sess.sink_name.clone(), track_url: item.url.clone(), stream_url: "", http_headers: Map.new(), start_pos_ms, initial_volume: sess.volume, normalize_loudness: false, cookies_path: "", cookies_exists: false }
     let pipe = try { start_media_pipeline(guild_id, opts)? } catch {
         err => return false,
     }
@@ -1112,10 +1153,10 @@ priv fn handle_remove(cmd: bloodcord.SlashCommand<RemoveOpts>, state: std.sync.S
     let removed = std.sync.Shared.with_mutex(state) { mut runtime =>
         let (rest, item) = remove_at(mem_queue(runtime, "${guild_id}"), cmd.options.position.to_u64())
         mem_set_queue(mut runtime, "${guild_id}", move rest)
+        if item.is_some() {
+            runtime.pending_persists.push(.RemoveAt { guild_id: "${guild_id}", position: cmd.options.position })
+        }
         item
-    }
-    if removed is .Some(_) {
-        std.sync.Shared.with_mutex(state) { mut runtime => runtime.pending_persists.push(.RemoveAt { guild_id: "${guild_id}", position: cmd.options.position }) }
     }
     edit_text(cmd.interaction, remove_result_message(cmd.options.position, removed))?
 }
@@ -1149,10 +1190,8 @@ priv fn handle_move(cmd: bloodcord.SlashCommand<MoveOpts>, state: std.sync.Share
             inserted.push(moved_item.clone())
         }
         mem_set_queue(mut runtime, "${guild_id}", move inserted)
+        runtime.pending_persists.push(.Move { guild_id: "${guild_id}", from_pos: cmd.options.from, to_pos: cmd.options.to })
         .Some(moved_item)
-    }
-    if moved is .Some(_) {
-        std.sync.Shared.with_mutex(state) { mut runtime => runtime.pending_persists.push(.Move { guild_id: "${guild_id}", from_pos: cmd.options.from, to_pos: cmd.options.to }) }
     }
     edit_text(cmd.interaction, move_result_message(cmd.options.from, cmd.options.to, moved))?
 }
@@ -1171,9 +1210,9 @@ priv fn handle_shuffle(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<s
         let shuffled = shuffle_queue(mem_queue(runtime, "${guild_id}"), seed)
         let n = shuffled.len().to_i64()
         mem_set_queue(mut runtime, "${guild_id}", move shuffled)
+        runtime.pending_persists.push(.Shuffle { guild_id: "${guild_id}", seed })
         n
     }
-    std.sync.Shared.with_mutex(state) { mut runtime => runtime.pending_persists.push(.Shuffle { guild_id: "${guild_id}", seed }) }
     edit_text(cmd.interaction, shuffle_result_message(count))?
 }
 
@@ -1189,10 +1228,10 @@ priv fn handle_clear(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std
     let cleared = std.sync.Shared.with_mutex(state) { mut runtime =>
         let n = mem_queue(runtime, "${guild_id}").len().to_i64()
         mem_set_queue(mut runtime, "${guild_id}", [])
+        if n > 0 {
+            runtime.pending_persists.push(.Clear { guild_id: "${guild_id}" })
+        }
         n
-    }
-    if cleared > 0 {
-        std.sync.Shared.with_mutex(state) { mut runtime => runtime.pending_persists.push(.Clear { guild_id: "${guild_id}" }) }
     }
     edit_text(cmd.interaction, clear_result_message(cleared))?
 }
@@ -1284,7 +1323,10 @@ priv fn playback_control(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, gui
 /// are ignored (the Spotify `next` call already advanced playback).
 priv fn start_next_queued(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, cfg: Config, owner: u64, token: str, device: str) -> () needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let head_uri = std.sync.Shared.with_mutex(state) { mut runtime =>
-        let (rest, _popped) = pop_next(mem_queue(runtime, "${guild_id}"))
+        let (rest, popped) = pop_next(mem_queue(runtime, "${guild_id}"))
+        if popped is .Some(p) {
+            runtime.pending_persists.push(.RemoveById { guild_id: "${guild_id}", id: p.id })
+        }
         let head_uri: Option<str> = if rest.get_cloned(0) is .Some(head) { queue_item_spotify_uri(head) } else { .None }
         mem_set_queue(mut runtime, "${guild_id}", move rest)
         head_uri
@@ -1604,4 +1646,37 @@ test "runtime constants match Go slash replies" {
     assert GUILD_ONLY_MSG.contains("inside a server")
     assert GUILD_DISABLED_MSG.contains("not enabled")
     assert history_limit(.None) == 10 && history_limit(.Some(99)) == 25
+}
+
+test "load persisted state restores queues and last playback" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        store_init()?
+        let a = enqueue_with_id(QueueItem { id: 42, guild_id: "g", source: "spotify", url: "a", title: "a", artist: "", duration_ms: 1, thumbnail_url: "", requested_by: "u", created_at_ns: 0 }, false)?
+        let b = enqueue_with_id(QueueItem { id: 43, guild_id: "g", source: "spotify", url: "b", title: "b", artist: "", duration_ms: 1, thumbnail_url: "", requested_by: "u", created_at_ns: 0 }, false)?
+        let expiry = std.time.wall_ns() + 2000000000
+        let rec = LastPlayback { guild_id: "g", owner_user_id: "u", volume: 80, audio_only: false,
+            context_uri: "", track_uri: "uri", track_title: "title", track_artist: "artist", position_ms: 2,
+            ext_source: "", ext_url: "", ext_title: "", ext_artist: "", ext_duration_ms: 0,
+            ext_thumbnail_url: "", ext_position_ms: 0, left_at_ns: 0, expires_at_ns: expiry }
+        save_last_playback(rec)?
+        let cfg = Config {
+            discord_token: "t", guild_ids: [], allowed_user_ids: Set.new(), allowed_role_ids: Set.new(),
+            spotify_client_id: "cid", spotify_client_secret: "csec",
+            spotify_redirect_uri: "http://127.0.0.1:8080/callback",
+            spotify_oauth_listen_addr: ":8080", spotify_device_name: "Bot",
+            spotify_initial_volume: 80, chrome_bin: "chrome", chrome_display: ":99",
+            data_dir: "/data", log_level: .Info, idle_leave_timeout: 0,
+        }
+        let state = std.sync.Shared.new_mutex<BotRuntime>(bot_runtime_new(cfg))
+        load_persisted_state(state)
+        std.sync.Shared.with_mutex(state) { runtime =>
+            let q = mem_queue(runtime, "g")
+            assert q.len() == 2 && q[0].id == a.id && q[1].id == b.id
+            assert runtime.last_playback.get_cloned("g").is_some()
+            assert runtime.next_queue_id >= b.id
+        }
+        provide { std.sys.Process.Test, std.sys.Net.Live, std.sys.MemFs, OpusLib } {
+            std.sync.Shared.release_mutex_with(move state) { move runtime => shutdown_runtime(move runtime) }
+        }
+    }
 }
