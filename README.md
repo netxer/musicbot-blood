@@ -6,9 +6,9 @@ A Discord music bot written in Blood supporting **Spotify Connect** (via the off
 
 - **Spotify Connect (Web Playback SDK + Widevine DRM)**: Each Discord user can link their own Spotify Premium account via `/link` (OAuth2 tokens are stored per user under `/data/users/<discord_user_id>/oauth.json` and automatically refreshed). Uses Google Chrome's bundled Widevine CDM rather than legacy raw AES keys, so newly created and non-grandfathered Spotify Premium accounts work normally.
 - **SoundCloud playback (`yt-dlp` + `ffmpeg`)**: Queue SoundCloud tracks into a per-server PulseAudio sink via the `yt-dlp` | `ffmpeg` pipe stage (both production start sites pass no direct stream URL; a direct `ffmpeg` branch exists for when one is supplied). Volume and position are tracked live during playback.
-- **YouTube single-video matching**: A YouTube video link is resolved via oEmbed (watch-page HTML fallback), its metadata is cleaned, and it is matched through Spotify search when a Spotify account is linked. Unresolvable inputs — including YouTube playlists and unlinked sessions — stay queue-only; YouTube audio is never streamed directly.
+- **YouTube matching**: A YouTube video link is resolved via oEmbed (watch-page HTML fallback), its metadata is cleaned, and it is matched through Spotify search when a Spotify account is linked. YouTube playlists are parsed from the playlist page and each track is matched through Spotify search (unmatched tracks are skipped). Unresolvable inputs and unlinked sessions stay queue-only; YouTube audio is never streamed directly.
 - **Spotify-free `/join`**: `/join` works even if you have not linked a Spotify account — the bot joins in lightweight SoundCloud-only mode (isolated PulseAudio sink + Opus pipeline, no Chrome process or Spotify OAuth token required).
-- **In-memory queue**: The per-server FIFO playback queue lives in runtime memory and is lost on restart. The SQLite store at `/data/musicbot.db` is initialized at startup, but queue persistence is not yet wired into the runtime, and startup does not load `last_playback` — so restart / `/rejoin` position resume is not yet implemented. Supports play-next insertion (`play_next:true`), `/move`, `/remove`, `/shuffle`, and `/clear`.
+- **Persistent queue**: The per-server FIFO playback queue is mirrored to the SQLite store at `/data/musicbot.db` (best-effort, flushed by the audio pump) and restored at startup; `/join` resumes the restored head. `/leave` records the last played track and position, and `/rejoin` resumes it. Free-text `/que` searches fall back to a SoundCloud search when Spotify search misses. Supports play-next insertion (`play_next:true`), `/move`, `/remove`, `/shuffle`, and `/clear`.
 - **Audio quality & jitter resilience**:
   - End-to-end `48 kHz` stereo `float32le` PulseAudio (`soxr-hq` resampling) into `libopus` (fullband, complexity 10, music signal tuning).
   - **1-second audio prebuffer** (`50 × 20 ms` frames) with phase-locked RTP pacing to absorb network/decode jitter.
@@ -111,9 +111,9 @@ port status and known gaps are tracked in
 | `/link [callback_url]` | Generate a private Spotify OAuth link (or finish linking with a pasted `callback_url`) |
 | `/unlink` | Disconnect and delete your saved Spotify credentials |
 | `/join [force]` | Join your voice channel (uses your linked Spotify account if connected, or starts in SoundCloud-only mode; `force:true` switches host or moves your stream from another server) |
-| `/rejoin` | Resume the last song played before the bot left (not yet wired: startup does not load `last_playback`, so this currently reports no track) |
+| `/rejoin` | Resume the last song played before the bot left, at its saved position (loaded from SQLite on startup) |
 | `/leave` | Leave this server's voice channel and tear down the active playback session |
-| `/que <song> [play_next]` | Add a Spotify link/URI, SoundCloud track, YouTube video link (cleaned metadata resolved through Spotify search when linked, queue-only otherwise), or search query; set `play_next:true` to insert at the front |
+| `/que <song> [play_next]` | Add a Spotify link/URI, SoundCloud track, YouTube video or playlist link (cleaned metadata resolved through Spotify search when linked, queue-only otherwise), or search query (Spotify first, SoundCloud fallback); set `play_next:true` to insert at the front |
 | `/queue` | View the currently playing song and upcoming queue (with interactive control buttons) |
 | `/history [query] [limit]` | Show recently played songs in this server (with optional search filter) |
 | `/remove <position>` | Remove a song from the queue by its 1-based position number from `/queue` |
