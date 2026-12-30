@@ -28,6 +28,7 @@ pub enum MediaPlayerError {
 }
 
 pub struct MediaStartOptions {
+    pub queue_id: i64
     pub source: Option<Source>
     pub sink_name: str
     pub track_url: str
@@ -46,10 +47,11 @@ pub struct MediaResult {
     pub natural_eof: bool
     pub error_text: str
     pub track_url: str
+    pub queue_id: i64
 }
 
 priv fn error_result(opts: MediaStartOptions, error_text: str) -> MediaResult {
-    MediaResult { bytes_total: 0, position_ms: calc_position_ms(opts.start_pos_ms, 0), natural_eof: false, error_text: error_text.clone(), track_url: opts.track_url.clone() }
+    MediaResult { bytes_total: 0, position_ms: calc_position_ms(opts.start_pos_ms, 0), natural_eof: false, error_text: error_text.clone(), track_url: opts.track_url.clone(), queue_id: opts.queue_id }
 }
 
 /// pacat playback arguments, matching Go's `StartWithOptions`.
@@ -185,16 +187,16 @@ priv fn close_quiet(move child: std.sys.IoChild) -> () needs { std.sys.Process }
 
 priv fn finish_result(opts: MediaStartOptions, bytes_total: i64, error_text: str) -> MediaResult {
     if !error_text.is_empty() {
-        return MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, bytes_total), natural_eof: false, error_text: error_text.clone(), track_url: opts.track_url.clone() }
+        return MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, bytes_total), natural_eof: false, error_text: error_text.clone(), track_url: opts.track_url.clone(), queue_id: opts.queue_id }
     }
     if bytes_total == 0 {
-        return MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, 0), natural_eof: false, error_text: "stream produced no audio data", track_url: opts.track_url.clone() }
+        return MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, 0), natural_eof: false, error_text: "stream produced no audio data", track_url: opts.track_url.clone(), queue_id: opts.queue_id }
     }
-    MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, bytes_total), natural_eof: true, error_text: "", track_url: opts.track_url.clone() }
+    MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, bytes_total), natural_eof: true, error_text: "", track_url: opts.track_url.clone(), queue_id: opts.queue_id }
 }
 
-priv fn failed_result(total: i64, start_pos: i64, track_url: str, error_text: str) -> MediaResult {
-    MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: error_text.clone(), track_url: track_url.clone() }
+priv fn failed_result(total: i64, start_pos: i64, track_url: str, queue_id: i64, error_text: str) -> MediaResult {
+    MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: error_text.clone(), track_url: track_url.clone(), queue_id }
 }
 
 pub struct MediaPipeline {
@@ -313,8 +315,9 @@ priv fn pump_direct_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { 
             let total = pipe.bytes_total
             let start_pos = pipe.opts.start_pos_ms
             let track_url = pipe.opts.track_url.clone()
+            let queue_id = pipe.opts.queue_id
             abort_pipe(move pipe)
-            return .Finished(failed_result(total, start_pos, track_url, "ffmpeg read failed"))
+            return .Finished(failed_result(total, start_pos, track_url, queue_id, "ffmpeg read failed"))
         },
     }
     if timed_out {
@@ -328,11 +331,12 @@ priv fn pump_direct_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { 
         let guild_id = pipe.guild_id
         let start_pos = pipe.opts.start_pos_ms
         let track_url = pipe.opts.track_url.clone()
-        let fallback = MediaStartOptions { source: pipe.opts.source, sink_name: pipe.opts.sink_name.clone(), track_url: pipe.opts.track_url.clone(), stream_url: pipe.opts.stream_url.clone(), http_headers: pipe.opts.http_headers.clone(), start_pos_ms: pipe.opts.start_pos_ms, initial_volume: pipe.opts.initial_volume, normalize_loudness: pipe.opts.normalize_loudness, cookies_path: pipe.opts.cookies_path.clone(), cookies_exists: pipe.opts.cookies_exists }
+            let queue_id = pipe.opts.queue_id
+        let fallback = MediaStartOptions { queue_id: 0, source: pipe.opts.source, sink_name: pipe.opts.sink_name.clone(), track_url: pipe.opts.track_url.clone(), stream_url: pipe.opts.stream_url.clone(), http_headers: pipe.opts.http_headers.clone(), start_pos_ms: pipe.opts.start_pos_ms, initial_volume: pipe.opts.initial_volume, normalize_loudness: pipe.opts.normalize_loudness, cookies_path: pipe.opts.cookies_path.clone(), cookies_exists: pipe.opts.cookies_exists }
         close_pipe(move pipe)
         if result.bytes_total == 0 && !fallback.track_url.trim().is_empty() {
             let fresh = try { start_media_pipeline_stage(guild_id, fallback, true)? } catch {
-                err => return .Finished(failed_result(0, start_pos, track_url, "$err")),
+                err => return .Finished(failed_result(0, start_pos, track_url, queue_id, "$err")),
             }
             return .Replace(fresh)
         }
@@ -344,8 +348,9 @@ priv fn pump_direct_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { 
         let total = pipe.bytes_total
         let start_pos = pipe.opts.start_pos_ms
         let track_url = pipe.opts.track_url.clone()
+            let queue_id = pipe.opts.queue_id
         abort_pipe(move pipe)
-        return .Finished(failed_result(total, start_pos, track_url, err))
+        return .Finished(failed_result(total, start_pos, track_url, queue_id, err))
     }
     .Running(move pipe)
 }
@@ -381,6 +386,7 @@ priv fn pump_pipe_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { st
                 let total = pipe.bytes_total
                 let start_pos = pipe.opts.start_pos_ms
                 let track_url = pipe.opts.track_url.clone()
+            let queue_id = pipe.opts.queue_id
                 let _old = move pipe.yt
                 match move _old {
                     .Some(c) => (move c).abort(),
@@ -388,7 +394,7 @@ priv fn pump_pipe_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { st
                 }
                 pipe.yt = .Some(yt)
                 abort_pipe(move pipe)
-                return .Finished(failed_result(total, start_pos, track_url, "failed writing to ffmpeg"))
+                return .Finished(failed_result(total, start_pos, track_url, queue_id, "failed writing to ffmpeg"))
             }
         }
         let _old = move pipe.yt
@@ -409,8 +415,9 @@ priv fn pump_pipe_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { st
             let total = pipe.bytes_total
             let start_pos = pipe.opts.start_pos_ms
             let track_url = pipe.opts.track_url.clone()
+            let queue_id = pipe.opts.queue_id
             abort_pipe(move pipe)
-            return .Finished(failed_result(total, start_pos, track_url, "ffmpeg read failed"))
+            return .Finished(failed_result(total, start_pos, track_url, queue_id, "ffmpeg read failed"))
         },
     }
     if timed_out {
@@ -427,8 +434,9 @@ priv fn pump_pipe_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { st
         let total = pipe.bytes_total
         let start_pos = pipe.opts.start_pos_ms
         let track_url = pipe.opts.track_url.clone()
+            let queue_id = pipe.opts.queue_id
         abort_pipe(move pipe)
-        return .Finished(failed_result(total, start_pos, track_url, err))
+        return .Finished(failed_result(total, start_pos, track_url, queue_id, err))
     }
     .Running(move pipe)
 }
@@ -440,8 +448,9 @@ pub fn pump_media_pipeline(stopped: bool, move pipe: MediaPipeline) -> MediaPump
         let total = pipe.bytes_total
         let start_pos = pipe.opts.start_pos_ms
         let track_url = pipe.opts.track_url.clone()
+            let queue_id = pipe.opts.queue_id
         abort_pipe(move pipe)
-        return .Finished(failed_result(total, start_pos, track_url, "stopped"))
+        return .Finished(failed_result(total, start_pos, track_url, queue_id, "stopped"))
     }
     if pipe.use_direct {
         pump_direct_slice(move pipe)
@@ -455,18 +464,18 @@ test "pacat args match Go StartWithOptions" {
 }
 
 test "validate media start rejects bad inputs" {
-    let base = MediaStartOptions { source: .None, sink_name: "sink", track_url: "https://soundcloud.com/a/b", stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
+    let base = MediaStartOptions { queue_id: 0, source: .None, sink_name: "sink", track_url: "https://soundcloud.com/a/b", stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
     validate_media_start(base)?
-    let no_sink = MediaStartOptions { source: .None, sink_name: "  ", track_url: "https://soundcloud.com/a/b", stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
+    let no_sink = MediaStartOptions { queue_id: 0, source: .None, sink_name: "  ", track_url: "https://soundcloud.com/a/b", stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
     assert try { validate_media_start(no_sink)?; false } catch { MediaPlayerError.MissingSink => true, err => false }
-    let no_track = MediaStartOptions { source: .None, sink_name: "sink", track_url: "", stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
+    let no_track = MediaStartOptions { queue_id: 0, source: .None, sink_name: "sink", track_url: "", stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
     assert try { validate_media_start(no_track)?; false } catch { MediaPlayerError.MissingTrack => true, err => false }
-    let yt = MediaStartOptions { source: .Some(.YouTube), sink_name: "sink", track_url: "https://www.youtube.com/watch?v=abc", stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
+    let yt = MediaStartOptions { queue_id: 0, source: .Some(.YouTube), sink_name: "sink", track_url: "https://www.youtube.com/watch?v=abc", stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
     assert try { validate_media_start(yt)?; false } catch { MediaPlayerError.YouTubeDisabled => true, err => false }
 }
 
 test "finish result classifies bytes and errors" {
-    let opts = MediaStartOptions { source: .None, sink_name: "sink", track_url: "t", stream_url: "", http_headers: Map.new(), start_pos_ms: 1000, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
+    let opts = MediaStartOptions { queue_id: 0, source: .None, sink_name: "sink", track_url: "t", stream_url: "", http_headers: Map.new(), start_pos_ms: 1000, initial_volume: 100, normalize_loudness: false, cookies_path: "", cookies_exists: false }
     let ok = finish_result(opts, 384000, "")
     assert ok.natural_eof && ok.bytes_total == 384000 && ok.position_ms == 2000 && ok.error_text.is_empty()
     let empty = finish_result(opts, 0, "")

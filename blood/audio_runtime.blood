@@ -45,7 +45,7 @@ priv fn start_next_external(runtime: BotRuntime, guild_id: u64, item: QueueItem)
     if sess.sink_name.is_empty() {
         return .None
     }
-    let opts = MediaStartOptions { source: .None, sink_name: sess.sink_name.clone(), track_url: item.url.clone(), stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: sess.volume, normalize_loudness: false, cookies_path: "", cookies_exists: false }
+    let opts = MediaStartOptions { queue_id: item.id, source: .None, sink_name: sess.sink_name.clone(), track_url: item.url.clone(), stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: sess.volume, normalize_loudness: false, cookies_path: "", cookies_exists: false }
     let pipe = try { start_media_pipeline(guild_id, opts)? } catch {
         err => return .None,
     }
@@ -117,14 +117,14 @@ priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () need
         for (gid, result) in finished {
             let _ = runtime.media_stop.remove(gid)
             if result.natural_eof {
-                // Remove the played item by identity, not by head
-                // position: a --play-next insert may have put an
-                // unplayed item ahead of it.
+                // Remove the played item by its unique queue id,
+                // not by URL or head position: a --play-next insert
+                // may have put an unplayed duplicate ahead of it.
                 let q = mem_queue(runtime, "${gid}")
                 let rebuilt_q: Vec<QueueItem> = []
                 let removed = false
                 for it in q {
-                    if !removed && it.url == result.track_url {
+                    if !removed && it.id == result.queue_id {
                         removed = true
                     } else {
                         rebuilt_q.push(it.clone())

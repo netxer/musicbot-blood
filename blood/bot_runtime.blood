@@ -34,6 +34,7 @@ pub struct BotRuntime {
     pub pending_destroy: Vec<OpusEncoder>
     pub media_stop: Map<u64, bool>
     pub media_pipelines: Vec<MediaPipeline>
+    pub next_queue_id: i64
     pub chrome_guilds: Vec<u64>
     pub chromes: Vec<std.sys.IoChild>
     pub now_playing: Map<str, QueueItem>
@@ -169,7 +170,7 @@ pub fn shutdown_runtime(move runtime: BotRuntime) -> () needs { std.sys.Process,
 
 pub fn bot_runtime_new(move cfg: Config) -> BotRuntime {
     let access = access_control(cfg.guild_ids.clone(), cfg.allowed_user_ids.clone(), cfg.allowed_role_ids.clone())
-    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0, pending_links: Map.new(), pending_states: Map.new(), chrome_sessions: Map.new(), player_tokens: Map.new(), stop_http: false, player_port: 0, chrome_base_env: [], capture_guilds: [], capture_bufs: [], captures: [], chrome_guilds: [], chromes: [], ws_conns: [], next_ws_token: 100, encoders: Map.new(), pending_destroy: [], media_stop: Map.new(), media_pipelines: [], now_playing: Map.new() }
+    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0, pending_links: Map.new(), pending_states: Map.new(), chrome_sessions: Map.new(), player_tokens: Map.new(), stop_http: false, player_port: 0, chrome_base_env: [], capture_guilds: [], capture_bufs: [], captures: [], chrome_guilds: [], chromes: [], ws_conns: [], next_ws_token: 100, encoders: Map.new(), pending_destroy: [], media_stop: Map.new(), media_pipelines: [], next_queue_id: 0, now_playing: Map.new() }
 }
 
 priv fn drop_call(mut runtime: BotRuntime, guild_id: u64) {
@@ -850,7 +851,7 @@ priv fn start_external_media(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>,
     if sess.sink_name.is_empty() {
         return false
     }
-    let opts = MediaStartOptions { source: .None, sink_name: sess.sink_name.clone(), track_url: item.url.clone(), stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: sess.volume, normalize_loudness: false, cookies_path: "", cookies_exists: false }
+    let opts = MediaStartOptions { queue_id: item.id, source: .None, sink_name: sess.sink_name.clone(), track_url: item.url.clone(), stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: sess.volume, normalize_loudness: false, cookies_path: "", cookies_exists: false }
     let pipe = try { start_media_pipeline(guild_id, opts)? } catch {
         err => return false,
     }
@@ -886,6 +887,10 @@ priv fn handle_que(cmd: bloodcord.SlashCommand<QueOpts>, state: std.sync.Shared<
         return
     }
     let play_next = cmd.options.play_next ?? false
+    item.id = std.sync.Shared.with_mutex(state) { mut runtime =>
+        runtime.next_queue_id += 1
+        runtime.next_queue_id
+    }
     let stored = item.clone()
     let count = std.sync.Shared.with_mutex(state) { mut runtime =>
         let q = mem_queue(runtime, "${guild_id}")
