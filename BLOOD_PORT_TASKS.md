@@ -121,3 +121,17 @@ yet — they are listed last as blocked decisions, not silently dropped.
       replacement is verified by `blood check`/`test`/`build`; live
       runtime behavior is still unverified on this Windows host.
       No permanent Go shims remain.
+
+## Hardening (post-port)
+
+- [x] 2. Live Docker verification — image builds locally and in CI;
+      the no-token startup path is verified (Widevine ok, fails fast
+      on `DISCORD_TOKEN`). Live Discord checks (`/join`, `/que`,
+      `/next`, `/leave`) are blocked on credentials; see
+      `SMOKE_TEST.md`.
+- [x] 3. Live gain/position for external media playback —
+      per-guild `MediaControl`: `/volume` applies during playback,
+      position is published from the pump (`7622851`, `cef0097`).
+- [x] 4. YouTube -> Spotify resolution in `/que` — oEmbed/watch
+      metadata, cleaned, resolved via `player_search_track`,
+      queue-only only when unresolvable (`8c9c78d`, `799abf0`).
