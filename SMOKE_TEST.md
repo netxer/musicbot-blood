@@ -39,8 +39,13 @@ PulseAudio, then the bot exits with a config error for the missing
 `DISCORD_TOKEN`. It must not hang or panic. Capture the log:
 
 ```bash
+set -o pipefail
 docker run --rm musicbot 2>&1 | tee smoke-no-token.log
+echo "exit=$?"
 ```
+
+Expect exit status `1` from the container (missing token), not a
+pipeline success from `tee`.
 
 ## 3. Start with credentials
 
@@ -51,7 +56,9 @@ docker compose logs -f musicbot
 
 Expect: bot connects to Discord, slash commands register, no crash loop.
 Leave the log capture running; paste the relevant section into the
-report for each failure below. Stop it with:
+report for each failure below. Detach from the log stream with
+`Ctrl+C` — do not run `docker compose down` yet, or the bot stops
+before the Discord checks. Stop the container only after section 4:
 
 ```bash
 docker compose down
@@ -70,12 +77,16 @@ Record pass/fail for each, with the log lines around it.
 4. `/que <YouTube video URL>` — expect it to queue and play
    (metadata cleaned and resolved; record what source it actually
    plays from).
-5. `/next` — expect playback to advance to the next queued item.
+5. `/next` — queue at least two tracks, wait until the first is
+   playing, then run `/next`; expect playback to advance to the second
+   queued item.
 6. `/leave` — expect the bot to leave the voice channel and tear down
    the session.
 7. (Optional, restart resume) Queue a track, play part of it, run
-   `docker compose restart`, then `/rejoin` — expect the bot to resume
-   the same track at a similar position.
+   `docker compose restart` — expect automatic recovery to resume the
+   same track at a similar position without `/rejoin`. Then `/leave`
+   and run `/rejoin` separately; expect the bot to rejoin and resume
+   the last played track.
 
 ## Reporting
 
