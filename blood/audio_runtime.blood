@@ -41,7 +41,9 @@ pub fn pump_session_audio(move state: std.sync.Shared<std.sync.Mutex<BotRuntime>
 priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Process, bloodcord.voice.Voice, OpusLib } {
     // Pass 1: read each capture into its per-guild accumulator, split
     // complete 20 ms frames, and rebuild captures/buffers in order.
-    let pending: Vec<PendingFrame> = std.sync.Shared.with_mutex(state) { mut runtime =>
+    let (pending, stale_encoders) = std.sync.Shared.with_mutex(state) { mut runtime =>
+        let stale = move runtime.pending_destroy
+        runtime.pending_destroy = []
         let old = move runtime.captures
         let old_bufs = move runtime.capture_bufs
         let guilds = runtime.capture_guilds.clone()
@@ -82,7 +84,10 @@ priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () need
         std.Vec.drain_with(move done_bufs) { move _buf => () }
         runtime.captures = rebuilt
         runtime.capture_bufs = rebuilt_bufs
-        pending
+        (pending, stale)
+    }
+    for enc in stale_encoders {
+        OpusLib.destroy(enc)
     }
     if pending.len() == 0 {
         return
@@ -115,6 +120,7 @@ priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () need
                                         let _ = try { discord_send_silence(call)? } catch {
                                             err => (),
                                         }
+                                        i += 1
                                         continue
                                     },
                                 },

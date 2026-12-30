@@ -31,6 +31,7 @@ pub struct BotRuntime {
     pub ws_conns: Vec<WsConn>
     pub next_ws_token: u64
     pub encoders: Map<u64, OpusEncoder>
+    pub pending_destroy: Vec<OpusEncoder>
     pub chrome_guilds: Vec<u64>
     pub chromes: Vec<std.sys.IoChild>
     pub now_playing: Map<str, QueueItem>
@@ -146,6 +147,9 @@ pub fn shutdown_runtime(move runtime: BotRuntime) -> () needs { std.sys.Process,
         std.sys.Net.close_quiet(move conn.fd)
     }
     provide { OpusLib } {
+        for enc in held.pending_destroy {
+            OpusLib.destroy(enc)
+        }
         let keys: Vec<u64> = []
         for k in held.encoders.keys_view() {
             keys.push(k)
@@ -160,7 +164,7 @@ pub fn shutdown_runtime(move runtime: BotRuntime) -> () needs { std.sys.Process,
 
 pub fn bot_runtime_new(move cfg: Config) -> BotRuntime {
     let access = access_control(cfg.guild_ids.clone(), cfg.allowed_user_ids.clone(), cfg.allowed_role_ids.clone())
-    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0, pending_links: Map.new(), pending_states: Map.new(), chrome_sessions: Map.new(), player_tokens: Map.new(), stop_http: false, player_port: 0, chrome_base_env: [], capture_guilds: [], capture_bufs: [], captures: [], chrome_guilds: [], chromes: [], ws_conns: [], next_ws_token: 100, encoders: Map.new(), now_playing: Map.new() }
+    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0, pending_links: Map.new(), pending_states: Map.new(), chrome_sessions: Map.new(), player_tokens: Map.new(), stop_http: false, player_port: 0, chrome_base_env: [], capture_guilds: [], capture_bufs: [], captures: [], chrome_guilds: [], chromes: [], ws_conns: [], next_ws_token: 100, encoders: Map.new(), pending_destroy: [], now_playing: Map.new() }
 }
 
 priv fn drop_call(mut runtime: BotRuntime, guild_id: u64) {
@@ -183,6 +187,13 @@ priv fn drop_call(mut runtime: BotRuntime, guild_id: u64) {
             runtime.call_guilds.push(gid)
             runtime.calls.push(move call)
         }
+    }
+    // Park the guild's encoder for destruction by the audio pump
+    // (the only layer holding `OpusLib`); drop_call itself cannot
+    // destroy it, and leaving it in `encoders` would leak it until
+    // process exit.
+    if runtime.encoders.remove(guild_id) is .Some(enc) {
+        runtime.pending_destroy.push(enc)
     }
 }
 
