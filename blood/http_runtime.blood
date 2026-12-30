@@ -209,45 +209,56 @@ priv fn handle_oauth_callback(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>
         .Some(uid) => std.sync.Shared.with_mutex(state) { runtime => runtime.pending_links.get_cloned(uid) },
         .None => .None,
     }
-    if pending_link is .Some(p) {
-        std.sync.Shared.with_mutex(state) { mut runtime =>
-            let _ = runtime.pending_links.remove(p.user_id)
-            let _ = runtime.pending_states.remove(p.state)
-        }
-    }
     let now = now_ns()
     let result = try { complete_oauth_params(cfg.clone(), "", params, pending_link.clone(), now)? } catch {
         err => {
             return HttpReply { status: 400, content_type: "text/html; charset=utf-8", body: callback_html(callback_failure_page(cfg.spotify_device_name, link_flow_error_text(err))) }
         },
     }
+    if pending_link is .Some(p) {
+        std.sync.Shared.with_mutex(state) { mut runtime =>
+            let _ = runtime.pending_links.remove(p.user_id)
+            let _ = runtime.pending_states.remove(p.state)
+        }
+    }
     HttpReply { status: 200, content_type: "text/html; charset=utf-8", body: callback_html(callback_success_page(cfg.spotify_device_name, result)) }
 }
 
-priv fn handle_player_ws(fd: std.os.Fd, move leftover: std.bytes.Bytes, token: str, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Net, http.Client, std.sys.Fs, std.sys.Clock } {
-    let rx = leftover
+/// One upgraded player WebSocket, pumped non-blockingly from the
+/// serve loop so a persistent connection cannot stall accepts.
+pub struct WsConn {
+    pub fd: std.os.Fd
+    pub rx: std.bytes.Bytes
+    pub token: str
+    pub poll_token: u64
+}
+
+/// Read one batch from a readable WS connection and dispatch every
+/// complete frame. Returns false when the connection is dead.
+priv fn ws_pump_step(mut conn: WsConn, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> bool needs { std.sys.Net, http.Client, std.sys.Fs, std.sys.Clock } {
+    let n = try { std.sys.Net.recv_upto(conn.fd, mut conn.rx, 4096)? } catch {
+        err => return false,
+    }
+    if n == 0 {
+        return false
+    }
     loop {
-        let decoded = http.ws_decode_frame(rx.view_of(), 1048576)
+        let decoded = http.ws_decode_frame(conn.rx.view_of(), 1048576)
         match decoded {
-            .Incomplete => {
-                let n = try { std.sys.Net.recv_upto(fd, mut rx, 4096)? } catch { err => return }
-                if n == 0 {
-                    return
-                }
-            },
-            .TooLarge { .. } => return,
-            .Malformed => return,
+            .Incomplete => return true,
+            .TooLarge { .. } => return false,
+            .Malformed => return false,
             .Frame { frame, consumed } => {
-                let rest = if consumed < rx.len() { rx.view_of()[consumed..rx.len()] } else { [] }
+                let rest = if consumed < conn.rx.len() { conn.rx.view_of()[consumed..conn.rx.len()] } else { [] }
                 let next = std.bytes.Bytes.new()
                 next.push_bytes(rest)
-                rx = next
+                conn.rx = next
                 if frame.opcode == http.WS_OPCODE_CLOSE {
-                    return
+                    return false
                 }
                 if frame.opcode == http.WS_OPCODE_PING {
                     let pong = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
-                    let _ = try { std.sys.Net.send(fd, pong.view_of())? } catch { err => return }
+                    let _ = try { std.sys.Net.send(conn.fd, pong.view_of())? } catch { err => return false }
                     continue
                 }
                 if frame.opcode != http.WS_OPCODE_TEXT {
@@ -255,7 +266,7 @@ priv fn handle_player_ws(fd: std.os.Fd, move leftover: std.bytes.Bytes, token: s
                 }
                 let text = std.text.from_utf8_lossy(frame.payload.view_of())
                 let msg = try { decode_ws_inbound(text)? } catch { err => continue }
-                handle_ws_player_msg(fd, token, msg, state)
+                handle_ws_player_msg(conn.fd, conn.token, msg, state)
             },
         }
     }
@@ -437,8 +448,11 @@ priv fn handle_client_mode(move fd: std.os.Fd, state: std.sync.Shared<std.sync.M
                 leftover.push_bytes(buf.view_of()[end..buf.len()])
             }
         }
-        handle_player_ws(fd, move leftover, reply.body, state)
-        std.sys.Net.close_quiet(move fd)
+        std.sync.Shared.with_mutex(state) { mut runtime =>
+            let poll_token = runtime.next_ws_token
+            runtime.next_ws_token += 1
+            runtime.ws_conns.push(WsConn { fd, rx: leftover, token: reply.body, poll_token })
+        }
         return
     }
     let extra = if reply.status == 302 { "Location: ${reply.body}\r\n" } else { "" }
@@ -481,11 +495,13 @@ pub fn serve_oauth_and_player(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>
     let interest = std.sys.Interest.of(.Readable)
     try { std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, interest)? } catch { err => () }
     try { std.sys.Poll.register_fd(mut poller, player_ln.borrow(), std.sys.Token { raw: 2 }, interest)? } catch { err => () }
+    let registered: Vec<u64> = []
     loop {
         let stop = std.sync.Shared.with_mutex(state) { runtime => runtime.stop_http }
         if stop {
             break
         }
+        register_new_ws_conns(mut poller, state, mut registered)
         let events: Vec<std.sys.PollEvent> = []
         let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(100000000))? } catch { err => 0 }
         for ev in events {
@@ -493,6 +509,8 @@ pub fn serve_oauth_and_player(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>
                 accept_ready(listener, state, false)
             } else if ev.token.raw == 2 {
                 accept_ready(player_ln, state, true)
+            } else {
+                pump_ws_by_token(state, ev.token.raw)
             }
         }
         if events.is_empty() {
@@ -500,9 +518,68 @@ pub fn serve_oauth_and_player(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>
             accept_ready(player_ln, state, true)
         }
     }
+    close_all_ws_conns(state)
     try { std.sys.Poll.close(mut poller)? } catch { err => () }
     std.sys.Net.close_quiet(move listener)
     std.sys.Net.close_quiet(move player_ln)
+}
+
+/// Register upgraded WebSocket fds with the poller exactly once.
+priv fn register_new_ws_conns(mut poller: std.sys.Poller, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, mut registered: Vec<u64>) -> () needs { std.sys.Poll, std.sys.Net } {
+    std.sync.Shared.with_mutex(state) { mut runtime =>
+        let old = move runtime.ws_conns
+        let rebuilt: Vec<WsConn> = []
+        let done: Vec<WsConn> = []
+        while old.len() > 0 {
+            let conn = try { old.pop()? } catch { NotFound => break }
+            if !registered.contains(conn.poll_token) {
+                registered.push(conn.poll_token)
+                let _ = try { std.sys.Poll.register_fd(mut poller, conn.fd.borrow(), std.sys.Token { raw: conn.poll_token }, std.sys.Interest.of(.Readable))? } catch { err => () }
+            }
+            done.push(conn)
+        }
+        std.Vec.drain_with(move old) { move conn => std.sys.Net.close_quiet(move conn.fd) }
+        while done.len() > 0 {
+            let conn = try { done.pop()? } catch { NotFound => break }
+            rebuilt.push(conn)
+        }
+        std.Vec.drain_with(move done) { move conn => std.sys.Net.close_quiet(move conn.fd) }
+        runtime.ws_conns = rebuilt
+    }
+}
+
+/// Pump one readable WebSocket connection; drop it when dead.
+/// Pumping happens outside the mutex because message handlers
+/// take the lock themselves.
+priv fn pump_ws_by_token(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, poll_token: u64) -> () needs { std.sys.Net, std.sys.Poll, http.Client, std.sys.Fs, std.sys.Clock } {
+    let old = std.sync.Shared.with_mutex(state) { mut runtime =>
+        let old = move runtime.ws_conns
+        runtime.ws_conns = []
+        old
+    }
+    let rebuilt: Vec<WsConn> = []
+    let done: Vec<WsConn> = []
+    while old.len() > 0 {
+        let conn = try { old.pop()? } catch { NotFound => break }
+        if conn.poll_token == poll_token {
+            if !ws_pump_step(mut conn, state) {
+                std.sys.Net.close_quiet(move conn.fd)
+                continue
+            }
+        }
+        done.push(conn)
+    }
+    std.Vec.drain_with(move old) { move conn => std.sys.Net.close_quiet(move conn.fd) }
+    while done.len() > 0 {
+        let conn = try { done.pop()? } catch { NotFound => break }
+        rebuilt.push(conn)
+    }
+    std.Vec.drain_with(move done) { move conn => std.sys.Net.close_quiet(move conn.fd) }
+    std.sync.Shared.with_mutex(state) { mut runtime =>
+        let _old = move runtime.ws_conns
+        std.Vec.drain_with(move _old) { move conn => std.sys.Net.close_quiet(move conn.fd) }
+        runtime.ws_conns = rebuilt
+    }
 }
 
 priv fn accept_ready(listener: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, player_only: bool) -> () needs { std.sys.Net, http.Client, std.sys.Fs, std.sys.Clock } {
@@ -513,6 +590,14 @@ priv fn accept_ready(listener: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<
         handle_player_client(move fd, state)
     } else {
         handle_oauth_client(move fd, state)
+    }
+}
+
+priv fn close_all_ws_conns(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Net } {
+    std.sync.Shared.with_mutex(state) { mut runtime =>
+        let old = move runtime.ws_conns
+        std.Vec.drain_with(move old) { move conn => std.sys.Net.close_quiet(move conn.fd) }
+        runtime.ws_conns = []
     }
 }
 

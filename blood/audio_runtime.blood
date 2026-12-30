@@ -26,7 +26,7 @@ pub fn take_pcm_frame(mut buf: std.bytes.Bytes) -> Option<Vec<u8>> {
     .Some(frame)
 }
 
-pub fn pump_session_audio(move state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Process, std.sys.Clock, std.sys.Fs, bloodcord.voice.Voice } {
+pub fn pump_session_audio(move state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, bloodcord.voice.Voice } {
     loop {
         let stop = std.sync.Shared.with_mutex(state) { runtime => runtime.stop_http }
         if stop {
@@ -39,37 +39,57 @@ pub fn pump_session_audio(move state: std.sync.Shared<std.sync.Mutex<BotRuntime>
 }
 
 priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { std.sys.Process, bloodcord.voice.Voice } {
-    let active = std.sync.Shared.with_mutex(state) { mut runtime =>
+    // Pass 1: read each capture into its per-guild accumulator, split
+    // complete 20 ms frames, and rebuild captures/buffers in order.
+    let pending: Vec<PendingFrame> = std.sync.Shared.with_mutex(state) { mut runtime =>
         let old = move runtime.captures
+        let old_bufs = move runtime.capture_bufs
         let guilds = runtime.capture_guilds.clone()
         let done: Vec<std.sys.IoChild> = []
-        let active: Vec<u64> = []
+        let done_bufs: Vec<std.bytes.Bytes> = []
+        let pending: Vec<PendingFrame> = []
         while old.len() > 0 {
             let idx = old.len() - 1
             let child = try { old.pop()? } catch { NotFound => break }
-            let buf = std.bytes.Bytes.new()
-            let n = try { child.read_stdout_some(mut buf)? } catch {
+            let buf = if old_bufs.len() > idx { try { old_bufs.pop()? } catch { NotFound => std.bytes.Bytes.new() } } else { std.bytes.Bytes.new() }
+            let scratch = std.bytes.Bytes.new()
+            let _n = try { child.read_stdout_some(mut scratch)? } catch {
                 std.sys.IoError { .. } => 0,
             }
-            if n > 0 && idx < guilds.len() {
-                active.push(guilds[idx])
+            buf.push_bytes(scratch.view_of())
+            if idx < guilds.len() {
+                let gid = guilds[idx]
+                while take_pcm_frame(mut buf) is .Some(frame) {
+                    pending.push(PendingFrame { guild_id: gid, frame })
+                }
             }
             done.push(child)
+            done_bufs.push(buf)
         }
         let rebuilt: Vec<std.sys.IoChild> = []
+        let rebuilt_bufs: Vec<std.bytes.Bytes> = []
         while done.len() > 0 {
             let child = try { done.pop()? } catch { NotFound => break }
             rebuilt.push(child)
+            if done_bufs.len() > 0 {
+                let buf = try { done_bufs.pop()? } catch { NotFound => break }
+                rebuilt_bufs.push(buf)
+            }
         }
         std.Vec.drain_with(move old) { move child => (move child).abort() }
+        std.Vec.drain_with(move old_bufs) { move _buf => () }
         std.Vec.drain_with(move done) { move child => (move child).abort() }
+        std.Vec.drain_with(move done_bufs) { move _buf => () }
         runtime.captures = rebuilt
-        active
+        runtime.capture_bufs = rebuilt_bufs
+        pending
     }
-    if active.len() == 0 {
+    if pending.len() == 0 {
         return
     }
-    // Silence pass: rebuild the calls vec in original order.
+    // Pass 2: send each complete frame to its guild's call. With no
+    // Opus encoder linked, encode_pcm_frame returns .None and a
+    // silence keepalive goes out instead of audio.
     std.sync.Shared.with_mutex(state) { mut runtime =>
         let old_calls = move runtime.calls
         let call_guilds = runtime.call_guilds.clone()
@@ -80,12 +100,17 @@ priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () need
             if idx < call_guilds.len() {
                 let gid = call_guilds[idx]
                 let i: u64 = 0
-                while i < active.len() {
-                    if active[i] == gid {
-                        let _ = try { discord_send_silence(call)? } catch {
-                            err => (),
+                while i < pending.len() {
+                    if pending[i].guild_id == gid {
+                        if encode_pcm_frame(pending[i].frame.clone()) is .Some(encoded) {
+                            let _ = try { discord_send_opus(call, encoded.view_of())? } catch {
+                                err => (),
+                            }
+                        } else {
+                            let _ = try { discord_send_silence(call)? } catch {
+                                err => (),
+                            }
                         }
-                        break
                     }
                     i += 1
                 }
@@ -95,6 +120,11 @@ priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () need
         std.Vec.drain_with(move old_calls) { move call => discord_leave_voice(move call) }
         runtime.calls = rebuilt
     }
+}
+
+pub struct PendingFrame {
+    pub guild_id: u64
+    pub frame: Vec<u8>
 }
 
 test "pcm frame splitter waits for a full 20ms frame" {

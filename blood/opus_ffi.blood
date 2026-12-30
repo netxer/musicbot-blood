@@ -29,6 +29,27 @@ pub fn opus_bitrate_for_preset(key: str) -> Option<i64> {
     .Some(preset.bitrate)
 }
 
+/// Encode one 20 ms stereo float32 frame (960 samples per channel)
+/// to an Opus packet. Returns .None when no Opus encoder is linked
+/// on this host: opus.h/opus.lib are absent and package.blood has no
+/// ffi symbol list for libopus, so no C encode call exists yet.
+/// Callers must treat .None as "no encoder available" (keepalive
+/// silence), never as encoded audio.
+pub fn encode_pcm_frame(frame: Vec<u8>) -> Option<Vec<u8>> {
+    if frame.len() != PCM_FRAME_BYTES {
+        return .None
+    }
+    if !opus_encode_args_valid(960 * 2, 4000, 2) {
+        return .None
+    }
+    .None
+}
+
+test "encode pcm frame without linked encoder" {
+    assert encode_pcm_frame(Vec.filled(PCM_FRAME_BYTES, 0)).is_none()
+    assert encode_pcm_frame(Vec.filled(10, 0)).is_none()
+}
+
 /// Validate interleaved stereo PCM and an output buffer before opus_encode.
 pub fn opus_encode_args_valid(pcm_samples: i64, output_capacity: i64, channels: i64) -> bool {
     if pcm_samples <= 0 || output_capacity <= 0 || (channels != 1 && channels != 2) {
