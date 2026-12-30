@@ -16,10 +16,10 @@ RUN --mount=type=cache,id=apt-cache-builder-${TARGETARCH},target=/var/cache/apt,
 	pkg-config \
 	libopus-dev \
 	&& wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg \
-	&& echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-20 main" > /etc/apt/sources.list.d/llvm.list \
+	&& echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-23 main" > /etc/apt/sources.list.d/llvm.list \
 	&& apt-get update \
-	&& apt-get install -y --no-install-recommends clang-20 lld-20
-ENV BLOOD_CC=clang-20
+	&& apt-get install -y --no-install-recommends clang-23 lld-23
+ENV BLOOD_CC=clang-23
 
 # Blood toolchain (SHA-256-verified installer) + precompiled std-store,
 # under /root/.blood; the Bloodcord dep is fetched from git at build time.

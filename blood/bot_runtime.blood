@@ -32,6 +32,8 @@ pub struct BotRuntime {
     pub next_ws_token: u64
     pub encoders: Map<u64, OpusEncoder>
     pub pending_destroy: Vec<OpusEncoder>
+    pub media_stop: Map<u64, bool>
+    pub media_pipelines: Vec<MediaPipeline>
     pub chrome_guilds: Vec<u64>
     pub chromes: Vec<std.sys.IoChild>
     pub now_playing: Map<str, QueueItem>
@@ -140,6 +142,9 @@ pub fn shutdown_runtime(move runtime: BotRuntime) -> () needs { std.sys.Process,
     std.Vec.drain_with(move held.chromes) { move child =>
         (move child).abort()
     }
+    std.Vec.drain_with(move held.media_pipelines) { move pipe =>
+        abort_pipe(move pipe)
+    }
     std.Vec.drain_with(move held.calls) { move call =>
         discord_leave_voice(move call)
     }
@@ -164,7 +169,7 @@ pub fn shutdown_runtime(move runtime: BotRuntime) -> () needs { std.sys.Process,
 
 pub fn bot_runtime_new(move cfg: Config) -> BotRuntime {
     let access = access_control(cfg.guild_ids.clone(), cfg.allowed_user_ids.clone(), cfg.allowed_role_ids.clone())
-    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0, pending_links: Map.new(), pending_states: Map.new(), chrome_sessions: Map.new(), player_tokens: Map.new(), stop_http: false, player_port: 0, chrome_base_env: [], capture_guilds: [], capture_bufs: [], captures: [], chrome_guilds: [], chromes: [], ws_conns: [], next_ws_token: 100, encoders: Map.new(), pending_destroy: [], now_playing: Map.new() }
+    BotRuntime { cfg, access, sessions: registry_new(), call_guilds: [], calls: [], queues: Map.new(), history: Map.new(), last_playback: Map.new(), benchmarks: Map.new(), app_id: 0, pending_links: Map.new(), pending_states: Map.new(), chrome_sessions: Map.new(), player_tokens: Map.new(), stop_http: false, player_port: 0, chrome_base_env: [], capture_guilds: [], capture_bufs: [], captures: [], chrome_guilds: [], chromes: [], ws_conns: [], next_ws_token: 100, encoders: Map.new(), pending_destroy: [], media_stop: Map.new(), media_pipelines: [], now_playing: Map.new() }
 }
 
 priv fn drop_call(mut runtime: BotRuntime, guild_id: u64) {
@@ -792,6 +797,7 @@ priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std
     defer_public(cmd.interaction)?
     stop_guild_chrome(state, guild_id)
     let left = std.sync.Shared.with_mutex(state) { mut runtime =>
+        runtime.media_stop.insert(guild_id, true)
         let sess = registry_pop_by_guild(mut runtime.sessions, guild_id)
         drop_call(mut runtime, guild_id)
         sess
@@ -834,7 +840,28 @@ priv fn resolve_que_item(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, gui
     (.Some(QueueItem { id: 0, guild_id: "${guild_id}", source: source_key(classified.source), url: classified.normalized.clone(), title: classified.normalized.clone(), artist: "", duration_ms: 0, thumbnail_url: "", requested_by: "${user_id}", created_at_ns: 0 }), "")
 }
 
-priv fn handle_que(cmd: bloodcord.SlashCommand<QueOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Clock, std.sys.Fs, http.Client } fails { bloodcord.ApiError } {
+/// Start external media playback for a queued SoundCloud item into
+/// the guild's Pulse sink. The audio pump drives the pipeline; it
+/// pops the played head and clears the stop flag on natural EOF.
+/// Returns false when there is no sink yet or the spawn fails.
+priv fn start_external_media(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>, guild_id: u64, item: QueueItem) -> bool needs { std.sys.Process } {
+    let sess = std.sync.Shared.with_mutex(state) { runtime => runtime.chrome_sessions.get_cloned("${guild_id}") }
+    let .Some(sess) = sess else { return false }
+    if sess.sink_name.is_empty() {
+        return false
+    }
+    let opts = MediaStartOptions { source: .None, sink_name: sess.sink_name.clone(), track_url: item.url.clone(), stream_url: "", http_headers: Map.new(), start_pos_ms: 0, initial_volume: sess.volume, normalize_loudness: false, cookies_path: "", cookies_exists: false }
+    let pipe = try { start_media_pipeline(guild_id, opts)? } catch {
+        err => return false,
+    }
+    std.sync.Shared.with_mutex(state) { mut runtime =>
+        runtime.media_stop.insert(guild_id, false)
+        runtime.media_pipelines.push(pipe)
+    }
+    true
+}
+
+priv fn handle_que(cmd: bloodcord.SlashCommand<QueOpts>, state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () needs { bloodcord.Rest, std.sys.Clock, std.sys.Fs, http.Client, std.sys.Process } fails { bloodcord.ApiError } {
     let access = std.sync.Shared.with_mutex(state) { runtime => runtime.access.clone() }
     let .Some(guild_id) = require_guild(cmd.interaction, access.clone())? else { return }
     let .Some(user_id) = require_user(cmd.interaction)? else { return }
@@ -875,9 +902,11 @@ priv fn handle_que(cmd: bloodcord.SlashCommand<QueOpts>, state: std.sync.Shared<
         }
         mem_queue(runtime, "${guild_id}").len().to_i64()
     }
-    let started_now = if count == 1 && !sess.audio_only {
-        if queue_item_spotify_uri(stored) is .Some(uri) {
+    let started_now = if count == 1 {
+        if !sess.audio_only && queue_item_spotify_uri(stored) is .Some(uri) {
             playback_control(state, guild_id, "play", 0, uri).is_empty()
+        } else if stored.source == "soundcloud" {
+            start_external_media(state, guild_id, stored)
         } else {
             false
         }

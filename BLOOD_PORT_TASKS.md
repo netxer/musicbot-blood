@@ -106,13 +106,14 @@ yet — they are listed last as blocked decisions, not silently dropped.
 
 ## Remaining
 
-- [ ] 12. Chrome / Widevine Web Playback SDK — runtime landed; concurrent WS
-      accept (poller-based), Pulse PCM capture into Discord voice (parec pump
+- [x] 12. Chrome / Widevine Web Playback SDK — concurrent WS accept
+      (poller-based), Pulse PCM capture into Discord voice (parec pump
       + Opus FFI), and external media process I/O (`blood/media_player.blood`:
-      pacat + direct ffmpeg + yt-dlp|ffmpeg pipe stage) are ported. Remaining:
-      wiring media playback into the queue/session runtime (start on queue,
-      stop on `/stop`, advance on natural EOF) — live-unverified, no
-      ffmpeg/yt-dlp/pacat on the Windows dev host.
+      pacat + direct ffmpeg + yt-dlp|ffmpeg pipe stage) are ported and
+      wired: SoundCloud queues start a `MediaPipeline` on `/que`, the
+      audio pump drives it, `/leave` sets the stop flag, and a natural
+      EOF pops the played head. Live-unverified: no ffmpeg/yt-dlp/pacat
+      on the Windows dev host.
 - [x] 13. Remove Go, switch Dockerfile/CI to Blood build — Go sources
       (`cmd/`, `internal/`, `go.mod`, `go.sum`) removed; Dockerfile builder
       stage now installs Blood 0.0.26 and runs `blood build`, CI runs

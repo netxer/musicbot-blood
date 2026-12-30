@@ -84,6 +84,28 @@ priv fn pump_once(state: std.sync.Shared<std.sync.Mutex<BotRuntime>>) -> () need
         std.Vec.drain_with(move done_bufs) { move _buf => () }
         runtime.captures = rebuilt
         runtime.capture_bufs = rebuilt_bufs
+        let old_pipes = move runtime.media_pipelines
+        let rebuilt_pipes: Vec<MediaPipeline> = []
+        let finished: Vec<(u64, MediaResult)> = []
+        while old_pipes.len() > 0 {
+            let pipe = try { old_pipes.pop()? } catch { NotFound => break }
+            let stopped = runtime.media_stop.get_cloned(pipe.guild_id) ?? false
+            let gid = pipe.guild_id
+            match pump_media_pipeline(stopped, move pipe) {
+                .Running(pipe) => rebuilt_pipes.push(pipe),
+                .Replace(fresh) => rebuilt_pipes.push(fresh),
+                .Finished(result) => finished.push((gid, result)),
+            }
+        }
+        std.Vec.drain_with(move old_pipes) { move pipe => abort_pipe(move pipe) }
+        runtime.media_pipelines = rebuilt_pipes
+        for (gid, result) in finished {
+            let _ = runtime.media_stop.remove(gid)
+            if result.natural_eof {
+                let (rest, _popped) = pop_next(mem_queue(runtime, "${gid}"))
+                mem_set_queue(mut runtime, "${gid}", move rest)
+            }
+        }
         (pending, stale)
     }
     for enc in stale_encoders {

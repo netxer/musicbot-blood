@@ -9,14 +9,15 @@ namespace musicbot
 // Blood has no OS pipe chaining between two children, so the pipe
 // stage is pumped by interleaving 5 ms reads from yt-dlp and ffmpeg
 // instead of wiring yt-dlp's stdout into ffmpeg's stdin directly.
-// `run_media_pipeline` is blocking and reports via `MediaResult`; the
-// caller owns spawning it (e.g. in a forked worker) and queue
-// advancement on `natural_eof`. Gain is fixed at startup and position
-// is reported only in the returned `MediaResult` — live volume and
-// position updates (Go reads the handle's current volume and tracks
-// position during the pump) need a shared control state that the
-// queue wiring will add. No ffmpeg/yt-dlp/pacat exists on the
-// Windows dev host, so the live path is unverified there.
+// Pipelines are stateful (`MediaPipeline`) and pumped one
+// timeout-bounded slice at a time by the audio pump loop; the
+// caller advances the queue on `Finished` with `natural_eof`.
+// Gain is fixed at startup and position is reported only in the
+// finished `MediaResult` — live volume and position updates (Go
+// reads the handle's current volume and tracks position during
+// the pump) need a shared control state that is not wired yet.
+// No ffmpeg/yt-dlp/pacat exists on the Windows dev host, so the
+// live path is unverified there.
 
 @derive(Show)
 pub enum MediaPlayerError {
@@ -158,114 +159,6 @@ priv fn flush_remainder(mut pending: std.bytes.Bytes, mut pacat: std.sys.IoChild
     write_pcm_chunk(mut pacat, mut chunk, gain, bytes_total)
 }
 
-/// Pump one ffmpeg child's stdout into pacat until EOF. Returns the
-/// byte total and an error string ("" on a clean EOF). Read errors
-/// are reported, not treated as EOF.
-pub fn pump_ffmpeg(mut ff: std.sys.IoChild, mut pacat: std.sys.IoChild, gain: f32) -> (i64, str) {
-    let pending = std.bytes.Bytes.new()
-    let bytes_total: i64 = 0
-    loop {
-        let scratch = std.bytes.Bytes.new()
-        let n = try { ff.read_stdout_some(mut scratch)? } catch {
-            std.sys.IoError { .. } => return (bytes_total, "ffmpeg read failed"),
-        }
-        if n == 0 {
-            break
-        }
-        pending.push_bytes(scratch.view_of())
-        while pending.len() >= PCM_FRAME_BYTES_48K_FLOAT32 {
-            let (chunk, rest) = take_bytes(mut pending, PCM_FRAME_BYTES_48K_FLOAT32)
-            pending = rest
-            let (next_total, failed) = write_pcm_chunk(mut pacat, mut chunk, gain, bytes_total)
-            bytes_total = next_total
-            if failed {
-                return (bytes_total, "failed writing PCM to pacat")
-            }
-        }
-    }
-    let (total, failed) = flush_remainder(mut pending, mut pacat, gain, bytes_total)
-    if failed {
-        (total, "failed writing PCM to pacat")
-    } else {
-        (total, "")
-    }
-}
-
-/// Pump the yt-dlp | ffmpeg stage: interleaved 5 ms reads so neither
-/// child's pipe fills while the other is being read. Returns the byte
-/// total and an error string ("" on a clean EOF). A read timeout
-/// (`IoKind.TimedOut`) is not EOF: only a successful read returning
-/// 0 or a non-timeout error ends a child's stream.
-pub fn pump_pipe_stage(mut yt: std.sys.IoChild, mut ff: std.sys.IoChild, mut pacat: std.sys.IoChild, gain: f32) -> (i64, str) needs { std.sys.Process } {
-    let pending = std.bytes.Bytes.new()
-    let bytes_total: i64 = 0
-    let yt_done = false
-    let read_err = ""
-    loop {
-        if !yt_done {
-            let scratch = std.bytes.Bytes.new()
-            let yt_timeout = false
-            let n = try { yt.read_stdout_within(mut scratch, 5_000_000)? } catch {
-                std.sys.IoError { kind: .TimedOut, .. } => {
-                    yt_timeout = true
-                    0
-                },
-                std.sys.IoError { .. } => {
-                    yt_done = true
-                    ff.close_stdin()
-                    0
-                },
-            }
-            if n == 0 && !yt_timeout && !yt_done {
-                yt_done = true
-                ff.close_stdin()
-            }
-            if n > 0 {
-                try {
-                    ff.write_all(scratch.view_of())?
-                } catch {
-                    std.sys.IoError { .. } => return (bytes_total, "failed writing to ffmpeg"),
-                }
-            }
-        }
-        let scratch = std.bytes.Bytes.new()
-        let ff_timeout = false
-        let n = try { ff.read_stdout_within(mut scratch, 5_000_000)? } catch {
-            std.sys.IoError { kind: .TimedOut, .. } => {
-                ff_timeout = true
-                0
-            },
-            std.sys.IoError { .. } => {
-                read_err = "ffmpeg read failed"
-                break
-            },
-        }
-        if n == 0 && !ff_timeout {
-            break
-        }
-        if n > 0 {
-            pending.push_bytes(scratch.view_of())
-            while pending.len() >= PCM_FRAME_BYTES_48K_FLOAT32 {
-                let (chunk, rest) = take_bytes(mut pending, PCM_FRAME_BYTES_48K_FLOAT32)
-                pending = rest
-                let (next_total, failed) = write_pcm_chunk(mut pacat, mut chunk, gain, bytes_total)
-                bytes_total = next_total
-                if failed {
-                    return (bytes_total, "failed writing PCM to pacat")
-                }
-            }
-        }
-    }
-    if !read_err.is_empty() {
-        return (bytes_total, read_err)
-    }
-    let (total, failed) = flush_remainder(mut pending, mut pacat, gain, bytes_total)
-    if failed {
-        (total, "failed writing PCM to pacat")
-    } else {
-        (total, "")
-    }
-}
 
 priv fn close_quiet(move child: std.sys.IoChild) -> () needs { std.sys.Process } {
     let _ = try { child.close()? } catch {
@@ -283,60 +176,254 @@ priv fn finish_result(opts: MediaStartOptions, bytes_total: i64, error_text: str
     MediaResult { bytes_total, position_ms: calc_position_ms(opts.start_pos_ms, bytes_total), natural_eof: true, error_text: "" }
 }
 
-/// Start external playback into `opts.sink_name`, blocking until
-/// the stream ends. Direct HTTP streaming is tried first when
-/// `stream_url` is set and falls back to the yt-dlp pipe stage when
-/// it yields zero bytes, matching Go's `StartWithOptions`.
-pub fn run_media_pipeline(opts: MediaStartOptions) -> MediaResult needs { std.sys.Process } {
-    try {
-        validate_media_start(opts)?
-    } catch {
-        err => return error_result(opts, "$err"),
-    }
-    let pacat = try { spawn_pacat(opts.sink_name)? } catch {
-        err => return error_result(opts, "$err"),
-    }
+pub struct MediaPipeline {
+    pub guild_id: u64
+    pub pacat: std.sys.IoChild
+    pub ff: std.sys.IoChild
+    pub yt: Option<std.sys.IoChild>
+    pub pending: std.bytes.Bytes
+    pub bytes_total: i64
+    pub gain: f32
+    pub use_direct: bool
+    pub yt_done: bool
+    pub opts: MediaStartOptions
+}
+
+pub enum MediaPumpOutcome {
+    Running(MediaPipeline)
+    Replace(MediaPipeline)
+    Finished(MediaResult)
+}
+
+/// Start external playback into `opts.sink_name`. The caller owns
+/// the pipeline and pumps it with `pump_media_pipeline` (the audio
+/// pump loop does this every 20 ms); a direct-stream pipeline that
+/// yields zero bytes switches to the yt-dlp pipe stage on its EOF.
+pub fn start_media_pipeline(guild_id: u64, move opts: MediaStartOptions) -> MediaPipeline needs { std.sys.Process } fails { MediaPlayerError } {
+    start_media_pipeline_stage(guild_id, opts, false)?
+}
+
+/// Start a pipeline; `force_pipe` skips the direct ffmpeg stage
+/// (used when the direct stage already produced zero bytes).
+priv fn start_media_pipeline_stage(guild_id: u64, move opts: MediaStartOptions, force_pipe: bool) -> MediaPipeline needs { std.sys.Process } fails { MediaPlayerError } {
+    validate_media_start(opts)?
+    let pacat = spawn_pacat(opts.sink_name)?
     let gain = clamp_volume_percent(opts.initial_volume).to_f32() / 100.0
-    if !opts.stream_url.trim().is_empty() {
+    if !force_pipe && !opts.stream_url.trim().is_empty() {
         let ff = try { spawn_ffmpeg_direct(opts)? } catch {
             err => {
                 (move pacat).abort()
-                return error_result(opts, "$err")
+                fail err
             },
         }
-        let (bytes_total, pump_err) = pump_ffmpeg(mut ff, mut pacat, gain)
-        if bytes_total == 0 && !opts.track_url.trim().is_empty() {
-            close_quiet(ff)
-            return run_pipe_stage(opts, move pacat, gain)
-        }
-        close_quiet(ff)
-        pacat.close_stdin()
-        close_quiet(pacat)
-        return finish_result(opts, bytes_total, pump_err)
+        return MediaPipeline { guild_id, pacat, ff, yt: .None, pending: std.bytes.Bytes.new(), bytes_total: 0, gain, use_direct: true, yt_done: false, opts }
     }
-    run_pipe_stage(opts, move pacat, gain)
-}
-
-priv fn run_pipe_stage(opts: MediaStartOptions, move pacat: std.sys.IoChild, gain: f32) -> MediaResult needs { std.sys.Process } {
     let yt = try { spawn_yt_dlp(opts)? } catch {
         err => {
             (move pacat).abort()
-            return error_result(opts, "$err")
+            fail err
         },
     }
     let ff = try { spawn_ffmpeg_pipe(opts)? } catch {
         err => {
             (move yt).abort()
             (move pacat).abort()
-            return error_result(opts, "$err")
+            fail err
         },
     }
-    let (bytes_total, pump_err) = pump_pipe_stage(mut yt, mut ff, mut pacat, gain)
-    close_quiet(move yt)
-    close_quiet(ff)
-    pacat.close_stdin()
-    close_quiet(move pacat)
-    finish_result(opts, bytes_total, pump_err)
+    MediaPipeline { guild_id, pacat, ff, yt: .Some(yt), pending: std.bytes.Bytes.new(), bytes_total: 0, gain, use_direct: false, yt_done: false, opts }
+}
+
+priv fn abort_pipe(move pipe: MediaPipeline) -> () needs { std.sys.Process } {
+    match move pipe.yt {
+        .Some(child) => (move child).abort(),
+        .None => (),
+    }
+    (move pipe.ff).abort()
+    (move pipe.pacat).abort()
+}
+
+priv fn close_pipe(move pipe: MediaPipeline) -> () needs { std.sys.Process } {
+    match move pipe.yt {
+        .Some(child) => close_quiet(move child),
+        .None => (),
+    }
+    close_quiet(move pipe.ff)
+    pipe.pacat.close_stdin()
+    close_quiet(move pipe.pacat)
+}
+
+/// Drain complete 20 ms frames from `pipe.pending` into pacat.
+/// Returns an error string, or "" when the slice is clean.
+priv fn drain_pending(mut pipe: MediaPipeline) -> str {
+    while pipe.pending.len() >= PCM_FRAME_BYTES_48K_FLOAT32 {
+        let (chunk, rest) = take_bytes(mut pipe.pending, PCM_FRAME_BYTES_48K_FLOAT32)
+        pipe.pending = rest
+        let (next_total, failed) = write_pcm_chunk(mut pipe.pacat, mut chunk, pipe.gain, pipe.bytes_total)
+        pipe.bytes_total = next_total
+        if failed {
+            return "failed writing PCM to pacat"
+        }
+    }
+    ""
+}
+
+priv fn flush_and_finish(mut pipe: MediaPipeline, error_text: str) -> MediaResult {
+    let (total, failed) = flush_remainder(mut pipe.pending, mut pipe.pacat, pipe.gain, pipe.bytes_total)
+    if failed && error_text.is_empty() {
+        finish_result(pipe.opts, total, "failed writing PCM to pacat")
+    } else {
+        finish_result(pipe.opts, total, error_text)
+    }
+}
+
+/// Pump one slice (one timeout-bounded read) of a direct ffmpeg
+/// pipeline. A read timeout is not EOF: only a successful read
+/// returning 0 or a non-timeout error ends the stream.
+priv fn pump_direct_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { std.sys.Process } {
+    let scratch = std.bytes.Bytes.new()
+    let timed_out = false
+    let n = try { pipe.ff.read_stdout_within(mut scratch, 20_000_000)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => {
+            timed_out = true
+            0
+        },
+        std.sys.IoError { .. } => {
+            let total = pipe.bytes_total
+            let start_pos = pipe.opts.start_pos_ms
+            abort_pipe(move pipe)
+            return .Finished(MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: "ffmpeg read failed" })
+        },
+    }
+    if timed_out {
+        return .Running(move pipe)
+    }
+    if n == 0 {
+        // EOF: flush the remainder, then fall back to a fresh
+        // yt-dlp pipe-stage pipeline when the direct stream
+        // produced no audio.
+        let result = flush_and_finish(mut pipe, "")
+        let guild_id = pipe.guild_id
+        let start_pos = pipe.opts.start_pos_ms
+        let fallback = MediaStartOptions { source: pipe.opts.source, sink_name: pipe.opts.sink_name.clone(), track_url: pipe.opts.track_url.clone(), stream_url: pipe.opts.stream_url.clone(), http_headers: pipe.opts.http_headers.clone(), start_pos_ms: pipe.opts.start_pos_ms, initial_volume: pipe.opts.initial_volume, normalize_loudness: pipe.opts.normalize_loudness, cookies_path: pipe.opts.cookies_path.clone(), cookies_exists: pipe.opts.cookies_exists }
+        close_pipe(move pipe)
+        if result.bytes_total == 0 && !fallback.track_url.trim().is_empty() {
+            let fresh = try { start_media_pipeline_stage(guild_id, fallback, true)? } catch {
+                err => return .Finished(MediaResult { bytes_total: 0, position_ms: calc_position_ms(start_pos, 0), natural_eof: false, error_text: "$err" }),
+            }
+            return .Replace(fresh)
+        }
+        return .Finished(result)
+    }
+    pipe.pending.push_bytes(scratch.view_of())
+    let err = drain_pending(mut pipe)
+    if !err.is_empty() {
+        let total = pipe.bytes_total
+        let start_pos = pipe.opts.start_pos_ms
+        abort_pipe(move pipe)
+        return .Finished(MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: err })
+    }
+    .Running(move pipe)
+}
+
+/// Pump one slice of the yt-dlp | ffmpeg stage: one timeout-bounded
+/// read from each child, interleaved so neither pipe fills while
+/// the other is being read.
+priv fn pump_pipe_slice(move pipe: MediaPipeline) -> MediaPumpOutcome needs { std.sys.Process } {
+    if !pipe.yt_done {
+        let yt = match pipe.yt.take() {
+            .Some(child) => child,
+            .None => return .Running(move pipe),
+        }
+        let scratch = std.bytes.Bytes.new()
+        let timed_out = false
+        let n = try { yt.read_stdout_within(mut scratch, 5_000_000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                timed_out = true
+                0
+            },
+            std.sys.IoError { .. } => {
+                pipe.yt_done = true
+                pipe.ff.close_stdin()
+                0
+            },
+        }
+        if n == 0 && !timed_out {
+            pipe.yt_done = true
+            pipe.ff.close_stdin()
+        }
+        if n > 0 {
+            try {
+                pipe.ff.write_all(scratch.view_of())?
+            } catch {
+                std.sys.IoError { .. } => {
+                    let total = pipe.bytes_total
+                    let start_pos = pipe.opts.start_pos_ms
+                    let _old = move pipe.yt
+                    match move _old {
+                        .Some(c) => (move c).abort(),
+                        .None => (),
+                    }
+                    pipe.yt = .Some(yt)
+                    abort_pipe(move pipe)
+                    return .Finished(MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: "failed writing to ffmpeg" })
+                },
+            }
+        }
+        let _old = move pipe.yt
+        match move _old {
+            .Some(c) => (move c).abort(),
+            .None => (),
+        }
+        pipe.yt = .Some(yt)
+    }
+    let scratch = std.bytes.Bytes.new()
+    let timed_out = false
+    let n = try { pipe.ff.read_stdout_within(mut scratch, 5_000_000)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => {
+            timed_out = true
+            0
+        },
+        std.sys.IoError { .. } => {
+            let total = pipe.bytes_total
+            let start_pos = pipe.opts.start_pos_ms
+            abort_pipe(move pipe)
+            return .Finished(MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: "ffmpeg read failed" })
+        },
+    }
+    if timed_out {
+        return .Running(move pipe)
+    }
+    if n == 0 {
+        let result = flush_and_finish(mut pipe, "")
+        close_pipe(move pipe)
+        return .Finished(result)
+    }
+    pipe.pending.push_bytes(scratch.view_of())
+    let err = drain_pending(mut pipe)
+    if !err.is_empty() {
+        let total = pipe.bytes_total
+        let start_pos = pipe.opts.start_pos_ms
+        abort_pipe(move pipe)
+        return .Finished(MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: err })
+    }
+    .Running(move pipe)
+}
+
+/// Pump one slice of a media pipeline. `stopped` is the guild's
+/// stop flag (read by the caller under the runtime mutex).
+pub fn pump_media_pipeline(stopped: bool, move pipe: MediaPipeline) -> MediaPumpOutcome needs { std.sys.Process } {
+    if stopped {
+        let total = pipe.bytes_total
+        let start_pos = pipe.opts.start_pos_ms
+        abort_pipe(move pipe)
+        return .Finished(MediaResult { bytes_total: total, position_ms: calc_position_ms(start_pos, total), natural_eof: false, error_text: "stopped" })
+    }
+    if pipe.use_direct {
+        pump_direct_slice(move pipe)
+    } else {
+        pump_pipe_slice(move pipe)
+    }
 }
 
 test "pacat args match Go StartWithOptions" {
