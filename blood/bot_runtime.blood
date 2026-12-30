@@ -890,17 +890,22 @@ priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std
     defer_public(cmd.interaction)?
     // Capture playback state before stop_guild_chrome removes the
     // chrome session (and with it the live volume/position).
-    let (head, chrome_volume, ext_pos) = std.sync.Shared.with_mutex(state) { runtime =>
+    let (head, chrome_volume, ext_pos, chrome_pos) = std.sync.Shared.with_mutex(state) { runtime =>
         let head = mem_queue(runtime, "${guild_id}").get_cloned(0)
-        let chrome_volume = match runtime.chrome_sessions.get_cloned("${guild_id}") {
-            .Some(cs) => cs.volume,
+        let cs = runtime.chrome_sessions.get_cloned("${guild_id}")
+        let chrome_volume = match cs {
+            .Some(session) => session.volume,
             .None => runtime.cfg.spotify_initial_volume,
+        }
+        let chrome_pos = match cs {
+            .Some(session) => session.position_ms,
+            .None => 0,
         }
         let ext_pos = match runtime.media_control.get_cloned(guild_id) {
             .Some(mc) => mc.position_ms,
             .None => 0,
         }
-        (head, chrome_volume, ext_pos)
+        (head, chrome_volume, ext_pos, chrome_pos)
     }
     stop_guild_chrome(state, guild_id)
     let left = std.sync.Shared.with_mutex(state) { mut runtime =>
@@ -917,7 +922,11 @@ priv fn handle_leave(cmd: bloodcord.SlashCommand<()>, state: std.sync.Shared<std
         let ext: Option<ExternalNowPlaying> = if item.source != "spotify" {
             .Some(ExternalNowPlaying { item: item.clone(), position_ms: ext_pos, volume: chrome_volume, paused: false })
         } else { .None }
+        let is_spotify = item.source == "spotify"
         let rec = build_last_playback(SessionSnapshot { guild_id: "${guild_id}", channel_id: "${sess.channel_id}", owner_user_id: "${sess.owner_user_id}", audio_only: sess.audio_only }, .None, chrome_volume, sess.audio_only, ext, if ext.is_some() { .None } else { .Some(item) }, chrome_volume)
+        if is_spotify && chrome_pos > 0 {
+            rec.position_ms = chrome_pos
+        }
         std.sync.Shared.with_mutex(state) { mut runtime =>
             runtime.last_playback.insert("${guild_id}", rec.clone())
             runtime.pending_persists.push(.SaveLastPlayback { rec })
